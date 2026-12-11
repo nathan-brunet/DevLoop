@@ -1,0 +1,113 @@
+from __future__ import annotations
+
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from jsonschema.validators import validator_for
+
+from devloop.agents.reviewer import ReviewerAgent, reviewer_schema, validate_review_target
+from devloop.models import CodexRunResult, CodexUsage, RunPaths, RunStatus
+from devloop.tasks import DevelopmentTask
+
+
+class FakeClient:
+    def __init__(self, result: CodexRunResult) -> None:
+        self.result = result
+        self.calls: list[dict[str, object]] = []
+
+    def run(self, prompt: str, project_dir: Path, **kwargs: object) -> CodexRunResult:
+        self.calls.append({"prompt": prompt, "project_dir": project_dir, **kwargs})
+        return self.result
+
+
+class ReviewerAgentTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+        self.project = self.root / "target"
+        self.project.mkdir()
+        self.task = DevelopmentTask("review-feature", "Revoir une fonctionnalité", "Vérifier le comportement.",
+                                    ("Les données persistent.",), ("Sans dépendance.",))
+        self.report = {
+            "status": "approved", "summary": "Revue satisfaisante.",
+            "acceptance_criteria": [{"criterion": "Les données persistent.", "status": "passed", "evidence": "repository.py écrit le fichier."}],
+            "issues": [], "tests": [{"command": "python -m unittest", "status": "passed", "details": "1 test."}],
+            "recommendations": [], "limitations": [],
+        }
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def _result(self, status: RunStatus = RunStatus.SUCCEEDED, report: object | None = None) -> CodexRunResult:
+        run_dir = self.root / "runs" / "one"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        paths = RunPaths(run_dir, run_dir / "prompt.md", run_dir / "events.jsonl", run_dir / "stderr.log",
+                         run_dir / "response.txt", run_dir / "metadata.json")
+        return CodexRunResult(status, None, 0, 1.25, paths, structured_response=report, usage=CodexUsage(3, 1, 0, 2, 1))
+
+    def _git_target(self) -> patch:
+        return patch("devloop.agents.developer.subprocess.run", return_value=subprocess.CompletedProcess([], 0, " M app.py\n?? new.py\n", ""))
+
+    def test_prompt_includes_original_criteria_and_read_only(self) -> None:
+        client = FakeClient(self._result(report=self.report))
+        with self._git_target():
+            execution = ReviewerAgent(client, runs_dir=self.root / "devloop-runs").review(
+                self.task, self.project, base_ref="main", model="test-model", timeout_seconds=42
+            )
+        call = client.calls[0]
+        self.assertEqual(call["sandbox"], "read-only")
+        self.assertEqual(call["runs_dir"], self.root / "devloop-runs")
+        self.assertEqual(call["model"], "test-model")
+        self.assertEqual(call["timeout_seconds"], 42)
+        self.assertIn("Les données persistent.", call["prompt"])
+        self.assertIn("main", call["prompt"])
+        self.assertEqual(execution.report.status, "approved")
+
+    def test_optional_developer_report_is_included_as_declarative_context(self) -> None:
+        client = FakeClient(self._result(report=self.report))
+        with self._git_target():
+            ReviewerAgent(client).review(self.task, self.project, developer_report={"status": "implemented"})
+        self.assertIn('"implemented"', client.calls[0]["prompt"])
+        self.assertIn("n’est pas une preuve", client.calls[0]["prompt"])
+
+    def test_schema_accepts_statuses_and_rejects_extra_property(self) -> None:
+        validator = validator_for(reviewer_schema())(reviewer_schema())
+        for status in ("approved", "changes_required", "blocked"):
+            self.assertEqual(list(validator.iter_errors({**self.report, "status": status})), [])
+        self.assertTrue(list(validator.iter_errors({**self.report, "unexpected": True})))
+
+    def test_rejects_incoherent_approved_verdict(self) -> None:
+        invalid = {**self.report, "issues": [{"id": "REV-001", "severity": "high", "category": "bug", "blocking": True,
+                  "file": "app.py", "description": "Erreur.", "evidence": "Preuve.", "suggested_fix": "Corriger."}]}
+        client = FakeClient(self._result(report=invalid))
+        with self._git_target(), self.assertRaisesRegex(ValueError, "approved review"):
+            ReviewerAgent(client).review(self.task, self.project)
+        invalid = {**self.report, "acceptance_criteria": [{"criterion": "Les données persistent.", "status": "unverified", "evidence": "Non vérifié."}]}
+        client = FakeClient(self._result(report=invalid))
+        with self._git_target(), self.assertRaisesRegex(ValueError, "approved review"):
+            ReviewerAgent(client).review(self.task, self.project)
+
+    def test_allows_dirty_and_untracked_target_but_rejects_invalid_or_own_project(self) -> None:
+        with self._git_target():
+            self.assertEqual(validate_review_target(self.project), self.project.resolve())
+        with self.assertRaisesRegex(ValueError, "not a directory"):
+            validate_review_target(self.root / "missing")
+        with patch("devloop.agents.developer.subprocess.run", return_value=subprocess.CompletedProcess([], 128, "", "bad")):
+            with self.assertRaisesRegex(ValueError, "not a Git repository"):
+                validate_review_target(self.project)
+        with self.assertRaisesRegex(ValueError, "DevLoop itself"):
+            validate_review_target(Path(__file__).resolve().parents[1])
+
+    def test_technical_error_has_no_report(self) -> None:
+        client = FakeClient(self._result(status=RunStatus.CODEX_ERROR))
+        with self._git_target():
+            execution = ReviewerAgent(client).review(self.task, self.project)
+        self.assertFalse(execution.technical_succeeded)
+        self.assertIsNone(execution.report)
+
+
+if __name__ == "__main__":
+    unittest.main()

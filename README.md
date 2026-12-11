@@ -8,6 +8,22 @@ Le premier agent implémente une tâche dans un dépôt Git cible distinct, expl
 python -m devloop develop --project ../devloop-playground --task ../devloop-playground/TASK.md --timeout 600
 ```
 
+## Reviewer Agent
+
+Le Reviewer examine indépendamment un dépôt Git cible, y compris les modifications indexées, non indexées et les fichiers non suivis. Il utilise une nouvelle session Codex en sandbox `read-only`, avec l’approbation `never`, et ne modifie jamais le dépôt. Contrairement au Developer, le dépôt peut être sale : c’est précisément le travail évalué. Les logs restent dans `runs/` de DevLoop.
+
+```powershell
+python -m devloop review --project ../DevLoop-Playground --task ../DevLoop-Playground/TASK.md --timeout 600
+```
+
+Un rapport JSON déclaratif du Developer peut être fourni pour contexte, sans être considéré comme une preuve :
+
+```powershell
+python -m devloop review --project ../DevLoop-Playground --task ../DevLoop-Playground/TASK.md --developer-report ../developer-report.json --base-ref HEAD
+```
+
+La sortie distingue le statut technique de l’invocation et le verdict (`approved`, `changes_required` ou `blocked`). Elle détaille les critères, les problèmes avec leur sévérité, les corrections proposées, la consommation et le chemin des logs. Un verdict `approved` est refusé localement s’il contient un problème bloquant, un critère échoué ou non vérifié.
+
 Exemple de `TASK.md` :
 
 ```markdown

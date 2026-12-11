@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "status": {"type": "string", "enum": ["approved", "changes_required", "blocked"]},
+    "summary": {"type": "string", "minLength": 1},
+    "acceptance_criteria": {"type": "array", "items": {"type": "object", "properties": {"criterion": {"type": "string", "minLength": 1}, "status": {"type": "string", "enum": ["passed", "failed", "unverified"]}, "evidence": {"type": "string"}}, "required": ["criterion", "status", "evidence"], "additionalProperties": false}},
+    "issues": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string", "minLength": 1}, "severity": {"type": "string", "enum": ["critical", "high", "medium", "low"]}, "category": {"type": "string", "enum": ["bug", "security", "specification", "regression", "testing", "maintainability", "documentation"]}, "blocking": {"type": "boolean"}, "file": {"type": "string"}, "description": {"type": "string", "minLength": 1}, "evidence": {"type": "string", "minLength": 1}, "suggested_fix": {"type": "string", "minLength": 1}}, "required": ["id", "severity", "category", "blocking", "file", "description", "evidence", "suggested_fix"], "additionalProperties": false}},
+    "tests": {"type": "array", "items": {"type": "object", "properties": {"command": {"type": "string"}, "status": {"type": "string", "enum": ["passed", "failed", "not_run"]}, "details": {"type": "string"}}, "required": ["command", "status", "details"], "additionalProperties": false}},
+    "recommendations": {"type": "array", "items": {"type": "string"}},
+    "limitations": {"type": "array", "items": {"type": "string"}}
+  },
+  "required": ["status", "summary", "acceptance_criteria", "issues", "tests", "recommendations", "limitations"],
+  "additionalProperties": false
+}

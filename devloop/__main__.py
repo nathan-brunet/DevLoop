@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 from .agents.developer import DeveloperAgent
+from .agents.reviewer import ReviewerAgent
 from .codex_client import CodexClient
 from .models import RunStatus
 from .tasks import load_task
@@ -46,6 +48,13 @@ def build_parser() -> argparse.ArgumentParser:
     develop.add_argument("--task", type=Path, required=True, help="Markdown task file")
     develop.add_argument("--timeout", type=float, default=300.0, help="timeout in seconds (default: 300)")
     develop.add_argument("--model", help="optional Codex model override")
+    review = subcommands.add_parser("review", help="review a task implementation without modifying it")
+    review.add_argument("--project", type=Path, required=True, help="Git project to review")
+    review.add_argument("--task", type=Path, required=True, help="original Markdown task file")
+    review.add_argument("--developer-report", type=Path, help="optional Developer JSON report")
+    review.add_argument("--base-ref", default="HEAD", help="Git reference used for comparison (default: HEAD)")
+    review.add_argument("--timeout", type=float, default=300.0, help="timeout in seconds (default: 300)")
+    review.add_argument("--model", help="optional Codex model override")
     return parser
 
 
@@ -112,7 +121,48 @@ def main(argv: list[str] | None = None) -> int:
         elif result.error_message:
             print(result.error_message)
         return 0 if execution.technical_succeeded else 1
+    if args.command == "review":
+        try:
+            task = load_task(args.task)
+            developer_report = _load_developer_report(args.developer_report) if args.developer_report else None
+            execution = ReviewerAgent(CodexClient()).review(task, args.project, developer_report=developer_report,
+                base_ref=args.base_ref, model=args.model, timeout_seconds=args.timeout)
+        except ValueError as exc:
+            print(f"Review failed before Codex execution: {exc}")
+            return 2
+        result = execution.codex_result
+        print(f"Projet cible : {Path(args.project).resolve()}")
+        print(f"Tâche : {args.task.resolve()}")
+        print(f"Statut technique : {result.status}")
+        print(f"Verdict Reviewer : {execution.report.status if execution.report else 'indisponible'}")
+        if execution.report:
+            report = execution.report
+            print(f"Résumé : {report.summary}")
+            for criterion in report.acceptance_criteria:
+                print(f"Critère [{criterion.status}] : {criterion.criterion} — {criterion.evidence}")
+            for issue in report.issues:
+                print(f"Problème {issue.id} [{issue.severity}] : {issue.description}")
+                print(f"  Correction : {issue.suggested_fix}")
+            print("Recommandations : " + ("; ".join(report.recommendations) or "aucune"))
+            print("Limites : " + ("; ".join(report.limitations) or "aucune"))
+        print(f"Durée : {result.duration_seconds:.1f} s")
+        usage = result.usage
+        print(f"Consommation : entrée={usage.input_tokens}, cache={usage.cached_input_tokens}, sortie={usage.output_tokens}")
+        print(f"Logs : {result.paths.run_dir}")
+        if not execution.report and result.error_message:
+            print(result.error_message)
+        return 0 if execution.technical_succeeded else 1
     return 2
+
+
+def _load_developer_report(path: Path) -> dict[str, object]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"unable to read developer report: {path}") from exc
+    if not isinstance(value, dict):
+        raise ValueError("developer report must be a JSON object")
+    return value
 
 
 if __name__ == "__main__":

@@ -89,6 +89,12 @@ def developer_schema() -> dict[str, JsonValue]:
 
 
 def validate_target_project(project_dir: Path | str) -> Path:
+    """Validate the clean, distinct target required by the Developer."""
+    return validate_git_target_project(project_dir, require_clean=True)
+
+
+def validate_git_target_project(project_dir: Path | str, *, require_clean: bool) -> Path:
+    """Validate a Git target while optionally allowing work in progress."""
     project = Path(project_dir).expanduser().resolve()
     if not project.is_dir():
         raise ValueError(f"target project is not a directory: {project}")
@@ -98,7 +104,7 @@ def validate_target_project(project_dir: Path | str) -> Path:
                                encoding="utf-8", errors="replace", capture_output=True, check=False)
     if completed.returncode != 0:
         raise ValueError(f"target project is not a Git repository: {project}")
-    if completed.stdout.strip():
+    if require_clean and completed.stdout.strip():
         raise ValueError(f"target project has uncommitted changes: {project}")
     return project
 

@@ -1,0 +1,142 @@
+"""Independent read-only review agent backed by :class:`CodexClient`."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from importlib.resources import files
+from pathlib import Path
+
+from ..config import JsonValue
+from ..models import CodexRunResult, RunStatus
+from ..tasks import DevelopmentTask
+from .developer import CodexRunner, validate_git_target_project
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewCriterion:
+    criterion: str
+    status: str
+    evidence: str
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewIssue:
+    id: str
+    severity: str
+    category: str
+    blocking: bool
+    file: str
+    description: str
+    evidence: str
+    suggested_fix: str
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewTest:
+    command: str
+    status: str
+    details: str
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewerReport:
+    status: str
+    summary: str
+    acceptance_criteria: tuple[ReviewCriterion, ...]
+    issues: tuple[ReviewIssue, ...]
+    tests: tuple[ReviewTest, ...]
+    recommendations: tuple[str, ...]
+    limitations: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewerRun:
+    codex_result: CodexRunResult
+    report: ReviewerReport | None
+
+    @property
+    def technical_succeeded(self) -> bool:
+        return self.codex_result.status is RunStatus.SUCCEEDED
+
+
+class ReviewerAgent:
+    """Assess a target project independently, without changing it."""
+
+    def __init__(self, client: CodexRunner, *, runs_dir: Path | str | None = None) -> None:
+        self._client = client
+        self._runs_dir = Path(runs_dir) if runs_dir is not None else _default_runs_dir()
+
+    def review(
+        self,
+        task: DevelopmentTask,
+        project_dir: Path | str,
+        *,
+        developer_report: JsonValue | None = None,
+        base_ref: str = "HEAD",
+        model: str | None = None,
+        timeout_seconds: float = 300.0,
+    ) -> ReviewerRun:
+        if not base_ref.strip():
+            raise ValueError("base_ref must not be empty")
+        project = validate_review_target(project_dir)
+        prompt = self._build_prompt(task, developer_report, base_ref)
+        result = self._client.run(
+            prompt, project, sandbox="read-only", timeout_seconds=timeout_seconds, model=model,
+            runs_dir=self._runs_dir, output_schema=reviewer_schema(),
+        )
+        report = _report_from_response(result.structured_response) if result.status is RunStatus.SUCCEEDED else None
+        return ReviewerRun(result, report)
+
+    @staticmethod
+    def _build_prompt(task: DevelopmentTask, developer_report: JsonValue | None, base_ref: str) -> str:
+        source = files("devloop").joinpath("prompts", "reviewer.md").read_text(encoding="utf-8")
+        criteria = "\n".join(f"- {item}" for item in task.acceptance_criteria)
+        constraints = "\n".join(f"- {item}" for item in task.constraints) or "- Aucune contrainte supplémentaire."
+        declarative_report = (
+            json.dumps(developer_report, ensure_ascii=False, indent=2)
+            if developer_report is not None else "Aucun rapport Developer fourni."
+        )
+        return source.format(
+            identifier=task.identifier, title=task.title, description=task.description,
+            acceptance_criteria=criteria, constraints=constraints, base_ref=base_ref,
+            developer_report=declarative_report,
+        )
+
+
+def reviewer_schema() -> dict[str, JsonValue]:
+    """Return a fresh strict schema compatible with Codex CLI."""
+    return json.loads(files("devloop").joinpath("schemas", "reviewer.json").read_text(encoding="utf-8"))
+
+
+def validate_review_target(project_dir: Path | str) -> Path:
+    """The Reviewer permits dirty targets because they are its subject."""
+    return validate_git_target_project(project_dir, require_clean=False)
+
+
+def _report_from_response(value: JsonValue | None) -> ReviewerReport:
+    if not isinstance(value, dict):
+        raise ValueError("Codex returned no reviewer report")
+    criteria = tuple(ReviewCriterion(item["criterion"], item["status"], item["evidence"])
+                     for item in value["acceptance_criteria"])
+    issues = tuple(ReviewIssue(item["id"], item["severity"], item["category"], item["blocking"], item["file"],
+                               item["description"], item["evidence"], item["suggested_fix"])
+                   for item in value["issues"])
+    tests = tuple(ReviewTest(item["command"], item["status"], item["details"]) for item in value["tests"])
+    report = ReviewerReport(value["status"], value["summary"], criteria, issues, tests,
+                            tuple(value["recommendations"]), tuple(value["limitations"]))
+    _validate_report_decisions(report)
+    return report
+
+
+def _validate_report_decisions(report: ReviewerReport) -> None:
+    if report.status != "approved":
+        return
+    if any(issue.blocking for issue in report.issues):
+        raise ValueError("an approved review cannot contain blocking issues")
+    if any(criterion.status in {"failed", "unverified"} for criterion in report.acceptance_criteria):
+        raise ValueError("an approved review cannot contain failed or unverified acceptance criteria")
+
+
+def _default_runs_dir() -> Path:
+    return Path(__file__).resolve().parents[2] / "runs"
