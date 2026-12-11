@@ -15,8 +15,9 @@ from devloop.test_runner import TestReport, TestRunPaths, TestStatus, project_fi
 
 
 class FakeDeveloper:
-    def __init__(self, root: Path, *, fail: bool = False, change_task: Path | None = None) -> None:
-        self.root, self.fail, self.change_task = root, fail, change_task
+    def __init__(self, root: Path, *, fail: bool = False, change_task: Path | None = None,
+                 change_test: Path | None = None) -> None:
+        self.root, self.fail, self.change_task, self.change_test = root, fail, change_task, change_test
         self.implement_calls = self.correction_calls = 0
 
     def implement(self, task, project_dir, *, model, timeout_seconds):
@@ -27,6 +28,8 @@ class FakeDeveloper:
 
     def _correct_controlled(self, task, problems, project_dir, **kwargs):
         self.correction_calls += 1
+        if self.change_test:
+            self.change_test.write_text("weakened", encoding="utf-8")
         return _developer_run(self.root)
 
 
@@ -148,6 +151,41 @@ class OrchestratorTests(unittest.TestCase):
                            FakeTests(self.root, [TestStatus.PASSED]))
         self.assertEqual(result.status, WorkflowStatus.INTERRUPTED)
         self.assertTrue(result.paths.report.is_file())
+
+    def test_repair_approves_existing_implementation_without_developer(self) -> None:
+        developer = FakeDeveloper(self.root)
+        result = self._run(developer, FakeReviewer(self.root, [_report("approved")]),
+                           FakeTests(self.root, [TestStatus.PASSED]), mode="repair")
+        self.assertEqual(result.status, WorkflowStatus.SUCCEEDED)
+        self.assertEqual(developer.implement_calls, 0)
+        self.assertEqual(developer.correction_calls, 0)
+        config = json.loads(result.paths.config.read_text(encoding="utf-8"))
+        self.assertEqual(config["mode"], "repair")
+
+    def test_repair_corrects_failed_tests_and_enforces_limit(self) -> None:
+        developer = FakeDeveloper(self.root)
+        result = self._run(developer, FakeReviewer(self.root, [_report("changes_required", True), _report("approved")]),
+                           FakeTests(self.root, [TestStatus.FAILED, TestStatus.PASSED]), mode="repair")
+        self.assertEqual(result.status, WorkflowStatus.SUCCEEDED)
+        self.assertEqual(developer.correction_calls, 1)
+        result = self._run(FakeDeveloper(self.root), FakeReviewer(self.root, [_report("changes_required", True)]),
+                           FakeTests(self.root, [TestStatus.FAILED]), mode="repair", max_corrections=0)
+        self.assertEqual(result.status, WorkflowStatus.MAX_CORRECTIONS_REACHED)
+
+    def test_repair_rejects_changes_to_preexisting_tests(self) -> None:
+        protected = self.project / "tests" / "test_existing.py"
+        protected.parent.mkdir()
+        protected.write_text("original", encoding="utf-8")
+        result = self._run(FakeDeveloper(self.root, change_test=protected),
+                           FakeReviewer(self.root, [_report("changes_required", True)]),
+                           FakeTests(self.root, [TestStatus.PASSED]), mode="repair")
+        self.assertEqual(result.status, WorkflowStatus.FAILED)
+        self.assertIn("protected pre-existing tests", result.reason)
+
+    def test_repair_stops_on_reviewer_technical_error(self) -> None:
+        result = self._run(FakeDeveloper(self.root), FakeReviewer(self.root, [_report("approved")], fail=True),
+                           FakeTests(self.root, [TestStatus.PASSED]), mode="repair")
+        self.assertEqual(result.status, WorkflowStatus.FAILED)
 
 
 if __name__ == "__main__":

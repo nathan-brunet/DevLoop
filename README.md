@@ -105,6 +105,30 @@ La commande `run` orchestre une implémentation, les tests indépendants, une re
 python -m devloop run --project ../DevLoop-Playground --task ../DevLoop-Playground/TASK.md --test-preset python-unittest --allow-local-test-execution --max-corrections 3 --timeout 600 --test-timeout 300 --run-timeout 1800
 ```
 
+Le mode par défaut est `develop`. Utilisez `--mode repair` pour partir d’une implémentation existante : DevLoop exécute alors d’abord les tests et le Reviewer, puis appelle le Developer uniquement pour des corrections applicatives nécessaires. Chaque intervention du Developer compte comme une correction.
+
+```powershell
+python -m devloop run --mode repair --project ../repair-playground --task ../repair-playground/TASK.md --test-preset python-unittest --allow-local-test-execution
+```
+
+En mode réparation, DevLoop protège la tâche originale et tous les fichiers préexistants de `tests/` pendant les corrections. Toute modification de ces tests arrête la boucle et est signalée, sans annuler les changements effectués.
+
+### Exemple de réparation
+
+`examples/repair_playground/` contient une fonction `normalize_title` volontairement incorrecte et deux tests unittest initiaux en échec. Copiez ce dossier dans un emplacement distinct, initialisez-y un dépôt Git propre, puis lancez le mode réparation :
+
+```powershell
+Copy-Item -Recurse examples\repair_playground ..\repair-playground
+Push-Location ..\repair-playground
+git init
+git add .
+git commit -m "initial broken example"
+Pop-Location
+python -m devloop run --mode repair --project ../repair-playground --task ../repair-playground/TASK.md --test-preset python-unittest --allow-local-test-execution
+```
+
+N’exécutez pas cette commande automatiquement : les tests locaux ne sont pas un sandbox de sécurité.
+
 Chaque exécution globale possède son propre dossier sous `runs/`, avec la copie de la tâche, la configuration, les états atomiques, les événements et le rapport final. Le rapport référence les journaux des agents et du TestRunner. Une modification externe du HEAD, du contenu de la tâche ou de l’empreinte attendue interrompt la boucle ; le verrou ne peut toutefois pas empêcher un processus externe de modifier le dépôt.
 
 L’option `--allow-local-test-execution` conserve les limites de sécurité du TestRunner : les tests locaux ne sont pas isolés et ne doivent pas être lancés sur du code non fiable.

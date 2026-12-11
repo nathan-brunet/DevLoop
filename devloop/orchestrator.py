@@ -49,10 +49,13 @@ class OrchestratorConfig:
     developer_model: str | None = None
     reviewer_model: str | None = None
     base_ref: str = "HEAD"
+    mode: str = "develop"
 
     def __post_init__(self) -> None:
         if self.max_corrections < 0 or self.agent_timeout_seconds <= 0 or self.test_timeout_seconds <= 0 or self.run_timeout_seconds <= 0:
             raise ValueError("orchestrator limits must be positive (max_corrections may be zero)")
+        if self.mode not in {"develop", "repair"}:
+            raise ValueError("mode must be develop or repair")
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +111,7 @@ class Orchestrator:
         task = load_task(config.task_path)
         store = RunStateStore(self._runs_dir, task_text, _config_json(config, project))
         initial_head, initial_fingerprint = _git_head(project), project_fingerprint(project)
+        protected_tests = _tree_fingerprint(project / "tests") if config.mode == "repair" else None
         iterations = corrections = 0
         history: list[dict[str, object]] = []
         final_reviewer: ReviewerRun | None = None
@@ -117,15 +121,21 @@ class Orchestrator:
         self._save(store, "started", iterations, corrections, initial_head, initial_fingerprint, history)
         try:
             with ProjectLock(self._runs_dir / "locks", project):
-                self._announce("implementation started")
-                developer_run = self._developer.implement(task, project, model=config.developer_model,
-                                                           timeout_seconds=config.agent_timeout_seconds)
-                iterations = 1
-                _require_agent(developer_run.technical_succeeded, "Developer implementation failed")
-                expected_fingerprint = self._verify(project, initial_head, config.task_path, task_text)
-                history.append(_developer_event("implementation", developer_run))
-                store.event("developer_finished", iteration=iterations, logs=str(developer_run.codex_result.paths.run_dir))
-                self._save(store, "implemented", iterations, corrections, initial_head, expected_fingerprint, history)
+                developer_run: DeveloperRun | None = None
+                expected_fingerprint = initial_fingerprint
+                if config.mode == "develop":
+                    self._announce("implementation started")
+                    developer_run = self._developer.implement(task, project, model=config.developer_model,
+                                                               timeout_seconds=config.agent_timeout_seconds)
+                    iterations = 1
+                    _require_agent(developer_run.technical_succeeded, "Developer implementation failed")
+                    expected_fingerprint = self._verify(project, initial_head, config.task_path, task_text)
+                    history.append(_developer_event("implementation", developer_run))
+                    store.event("developer_finished", iteration=iterations, logs=str(developer_run.codex_result.paths.run_dir))
+                    self._save(store, "implemented", iterations, corrections, initial_head, expected_fingerprint, history)
+                else:
+                    store.event("repair_started", iteration=iterations, protected_tests=protected_tests)
+                    self._save(store, "repair_started", iterations, corrections, initial_head, expected_fingerprint, history)
                 while True:
                     self._check_timeout(started, config)
                     self._announce(f"tests started (iteration {iterations})")
@@ -146,7 +156,7 @@ class Orchestrator:
                     self._save(store, "tested", iterations, corrections, initial_head, expected_fingerprint, history)
                     self._announce(f"review started (iteration {iterations})")
                     final_reviewer = self._reviewer.review(task, project,
-                        developer_report=_developer_json(developer_run), test_report=final_test, base_ref=config.base_ref,
+                        developer_report=_developer_json(developer_run) if developer_run else None, test_report=final_test, base_ref=config.base_ref,
                         model=config.reviewer_model, timeout_seconds=config.agent_timeout_seconds)
                     _require_agent(final_reviewer.technical_succeeded, "Reviewer failed")
                     expected_fingerprint = self._verify(project, initial_head, config.task_path, task_text)
@@ -173,12 +183,16 @@ class Orchestrator:
                     self._check_timeout(started, config)
                     self._announce(f"correction {corrections + 1} started")
                     corrections += 1
+                    history.append({"stage": "correction_requested", "problems": problems})
+                    store.event("correction_requested", iteration=iterations + 1, problems=problems)
                     developer_run = self._developer._correct_controlled(task, tuple(problems), project,
                         expected_head=initial_head, expected_fingerprint=expected_fingerprint,
                         model=config.developer_model, timeout_seconds=config.agent_timeout_seconds)
                     iterations += 1
                     _require_agent(developer_run.technical_succeeded, "Developer correction failed")
                     expected_fingerprint = self._verify(project, initial_head, config.task_path, task_text)
+                    if protected_tests is not None and _tree_fingerprint(project / "tests") != protected_tests:
+                        raise ValueError("protected pre-existing tests changed during correction")
                     history.append(_developer_event("correction", developer_run))
                     self._save(store, "corrected", iterations, corrections, initial_head, expected_fingerprint, history)
         except KeyboardInterrupt:
@@ -189,7 +203,7 @@ class Orchestrator:
             status, reason = WorkflowStatus.FAILED, str(exc)
         duration = time.monotonic() - started
         final_fingerprint = project_fingerprint(project)
-        report_json = _final_report(status, reason, duration, iterations, corrections, initial_head, _git_head(project),
+        report_json = _final_report(status, reason, duration, iterations, corrections, config.mode, initial_head, _git_head(project),
                                     initial_fingerprint, final_fingerprint, _git_status(project), history,
                                     final_reviewer, final_test)
         store.save_report(report_json)
@@ -242,7 +256,7 @@ def _require_agent(condition: bool, message: str) -> None:
         raise RuntimeError(message)
 
 
-def _developer_json(run: DeveloperRun) -> dict[str, object] | None:
+def _developer_json(run: DeveloperRun | None) -> dict[str, object] | None:
     if run.report is None:
         return None
     return {"status": run.report.status, "summary": run.report.summary, "files_changed": list(run.report.files_changed),
@@ -259,7 +273,8 @@ def _actionable_problems(report: object, tests: TestReport) -> list[str]:
 
 def _developer_event(stage: str, run: DeveloperRun) -> dict[str, object]:
     return {"stage": stage, "technical_status": str(run.codex_result.status), "report_status": run.report.status if run.report else None,
-            "logs": str(run.codex_result.paths.run_dir), "usage": _usage(run.codex_result.usage)}
+            "logs": str(run.codex_result.paths.run_dir), "usage": _usage(run.codex_result.usage),
+            "report": _developer_json(run)}
 
 
 def _test_event(report: TestReport) -> dict[str, object]:
@@ -269,21 +284,22 @@ def _test_event(report: TestReport) -> dict[str, object]:
 
 def _review_event(run: ReviewerRun) -> dict[str, object]:
     return {"stage": "review", "technical_status": str(run.codex_result.status), "report_status": run.report.status if run.report else None,
-            "logs": str(run.codex_result.paths.run_dir), "usage": _usage(run.codex_result.usage)}
+            "logs": str(run.codex_result.paths.run_dir), "usage": _usage(run.codex_result.usage),
+            "report": _review_json(run)}
 
 
 def _usage(usage: CodexUsage) -> dict[str, int | None]:
     return {name: getattr(usage, name) for name in ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens")}
 
 
-def _final_report(status: WorkflowStatus, reason: str, duration: float, iterations: int, corrections: int,
+def _final_report(status: WorkflowStatus, reason: str, duration: float, iterations: int, corrections: int, mode: str,
                   initial_head: str, final_head: str, initial_fingerprint: str, final_fingerprint: str,
                   final_status: list[str], history: list[dict[str, object]], reviewer: ReviewerRun | None,
                   tests: TestReport | None) -> dict[str, object]:
     usage_rows = [item["usage"] for item in history if "usage" in item]
     usage = {key: (sum(row[key] for row in usage_rows if row[key] is not None) if any(row[key] is not None for row in usage_rows) else None)
              for key in ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens")}
-    return {"status": status, "reason": reason, "duration_seconds": duration, "iterations": iterations,
+    return {"status": status, "reason": reason, "mode": mode, "duration_seconds": duration, "iterations": iterations,
             "corrections": corrections, "steps": history, "usage": usage,
             "last_reviewer_verdict": reviewer.report.status if reviewer and reviewer.report else None,
             "last_test_status": tests.status if tests else None, "initial_head": initial_head, "final_head": final_head,
@@ -297,4 +313,30 @@ def _config_json(config: OrchestratorConfig, project: Path) -> dict[str, object]
     return {"project": str(project), "task": str(config.task_path.resolve()), "test_preset": config.test_preset,
             "max_corrections": config.max_corrections, "agent_timeout_seconds": config.agent_timeout_seconds,
             "test_timeout_seconds": config.test_timeout_seconds, "run_timeout_seconds": config.run_timeout_seconds,
-            "developer_model": config.developer_model, "reviewer_model": config.reviewer_model}
+            "developer_model": config.developer_model, "reviewer_model": config.reviewer_model, "mode": config.mode}
+
+
+def _tree_fingerprint(path: Path) -> str:
+    """Hash pre-existing tests without including Git metadata or generated directories."""
+    digest = hashlib.sha256()
+    if not path.is_dir():
+        return digest.hexdigest()
+    for item in sorted((candidate for candidate in path.rglob("*") if candidate.is_file() and "__pycache__" not in candidate.parts),
+                       key=lambda candidate: candidate.relative_to(path).as_posix()):
+        relative = item.relative_to(path).as_posix().encode("utf-8")
+        digest.update(relative + b"\0")
+        digest.update(item.read_bytes())
+    return digest.hexdigest()
+
+
+def _review_json(run: ReviewerRun) -> dict[str, object] | None:
+    if run.report is None:
+        return None
+    return {"status": run.report.status, "summary": run.report.summary,
+            "acceptance_criteria": [{"criterion": criterion.criterion, "status": criterion.status,
+                                      "evidence": criterion.evidence} for criterion in run.report.acceptance_criteria],
+            "issues": [{"id": issue.id, "blocking": issue.blocking, "description": issue.description,
+                        "suggested_fix": issue.suggested_fix} for issue in run.report.issues],
+            "tests": [{"command": test.command, "status": test.status, "details": test.details}
+                      for test in run.report.tests], "recommendations": list(run.report.recommendations),
+            "limitations": list(run.report.limitations)}

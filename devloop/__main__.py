@@ -63,6 +63,7 @@ def build_parser() -> argparse.ArgumentParser:
     run = subcommands.add_parser("run", help="develop, test, review and correct a task autonomously")
     run.add_argument("--project", type=Path, required=True, help="clean Git project to modify")
     run.add_argument("--task", type=Path, required=True, help="original Markdown task file")
+    run.add_argument("--mode", choices=["develop", "repair"], default="develop")
     run.add_argument("--test-preset", choices=[TestRunner.PYTHON_UNITTEST], required=True)
     run.add_argument("--allow-local-test-execution", action="store_true")
     run.add_argument("--max-corrections", type=int, default=3)
@@ -179,7 +180,8 @@ def main(argv: list[str] | None = None) -> int:
         config = OrchestratorConfig(args.project, args.task, args.test_preset, args.allow_local_test_execution,
                                     max_corrections=args.max_corrections, agent_timeout_seconds=args.timeout,
                                     test_timeout_seconds=args.test_timeout, run_timeout_seconds=args.run_timeout,
-                                    developer_model=args.developer_model, reviewer_model=args.reviewer_model)
+                                    developer_model=args.developer_model, reviewer_model=args.reviewer_model,
+                                    mode=args.mode)
         orchestrator = Orchestrator(DeveloperAgent(CodexClient()), ReviewerAgent(CodexClient()), TestRunner(),
                                     progress=lambda message: print(f"[DevLoop] {message}"))
         try:
