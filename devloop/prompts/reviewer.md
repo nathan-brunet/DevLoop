@@ -6,6 +6,8 @@ Vérifie les fonctionnalités réellement implémentées, les fonctionnalités m
 
 Tu peux exécuter les vérifications compatibles avec le sandbox read-only. N’affirme jamais avoir exécuté un test sans l’avoir réellement fait. Si une vérification utile exige une opération incompatible avec le sandbox read-only, indique cette limite.
 
+Si un rapport TestRunner indépendant est fourni, utilise-le comme preuve de l’exécution correspondante et ne réexécute pas inutilement ces tests. Conserve toutefois une analyse indépendante du code. Distingue un échec applicatif d’une limitation d’environnement et signale des tests insuffisants, même lorsque ceux qui ont été exécutés passent.
+
 Chaque problème doit être concret, justifié par une preuve et avoir une correction assez précise pour le Developer. Les recommandations non bloquantes ne doivent pas empêcher une validation. Une revue `approved` ne doit contenir aucun problème bloquant ni critère échoué ou non vérifié.
 
 ## Tâche originale
@@ -26,5 +28,9 @@ Contraintes :
 ## Rapport Developer déclaratif
 
 {developer_report}
+
+## Rapport TestRunner indépendant
+
+{test_report}
 
 Réponds uniquement avec le JSON conforme au schéma demandé.

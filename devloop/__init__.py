@@ -4,6 +4,7 @@ from .agents import DeveloperAgent, DeveloperReport, DeveloperRun, ReviewerAgent
 from .codex_client import CodexClient
 from .models import CodexRunResult, CodexUsage, RunStatus
 from .tasks import DevelopmentTask, load_task
+from .test_runner import TestReport, TestRunner, TestStatus
 
 __all__ = [
     "CodexClient",
@@ -17,6 +18,9 @@ __all__ = [
     "ReviewerRun",
     "DevelopmentTask",
     "RunStatus",
+    "TestReport",
+    "TestRunner",
+    "TestStatus",
     "load_task",
 ]
 __version__ = "0.1.0"

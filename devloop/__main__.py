@@ -11,6 +11,7 @@ from .agents.reviewer import ReviewerAgent
 from .codex_client import CodexClient
 from .models import RunStatus
 from .tasks import load_task
+from .test_runner import TestRunner
 
 SMOKE_PROMPT = "Reply with exactly DEVLOOP_OK and no other text."
 SMOKE_JSON_SCHEMA = {
@@ -54,6 +55,9 @@ def build_parser() -> argparse.ArgumentParser:
     review.add_argument("--developer-report", type=Path, help="optional Developer JSON report")
     review.add_argument("--base-ref", default="HEAD", help="Git reference used for comparison (default: HEAD)")
     review.add_argument("--timeout", type=float, default=300.0, help="timeout in seconds (default: 300)")
+    review.add_argument("--test-preset", choices=[TestRunner.PYTHON_UNITTEST], help="independent test preset")
+    review.add_argument("--test-timeout", type=float, default=300.0, help="test timeout in seconds (default: 300)")
+    review.add_argument("--allow-local-test-execution", action="store_true", help="explicitly run trusted local test code")
     review.add_argument("--model", help="optional Codex model override")
     return parser
 
@@ -125,8 +129,12 @@ def main(argv: list[str] | None = None) -> int:
         try:
             task = load_task(args.task)
             developer_report = _load_developer_report(args.developer_report) if args.developer_report else None
+            test_report = None
+            if args.test_preset:
+                test_report = TestRunner().run_preset(args.project, args.test_preset,
+                    allow_local_execution=args.allow_local_test_execution, timeout_seconds=args.test_timeout)
             execution = ReviewerAgent(CodexClient()).review(task, args.project, developer_report=developer_report,
-                base_ref=args.base_ref, model=args.model, timeout_seconds=args.timeout)
+                test_report=test_report, base_ref=args.base_ref, model=args.model, timeout_seconds=args.timeout)
         except ValueError as exc:
             print(f"Review failed before Codex execution: {exc}")
             return 2
@@ -135,6 +143,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Tâche : {args.task.resolve()}")
         print(f"Statut technique : {result.status}")
         print(f"Verdict Reviewer : {execution.report.status if execution.report else 'indisponible'}")
+        if test_report:
+            print(f"Tests indépendants : {test_report.status}, tests={test_report.tests_run}, code={test_report.exit_code}")
+            print(f"Logs tests : {test_report.paths.run_dir}")
         if execution.report:
             report = execution.report
             print(f"Résumé : {report.summary}")

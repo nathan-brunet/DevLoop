@@ -11,6 +11,7 @@ from jsonschema.validators import validator_for
 from devloop.agents.reviewer import ReviewerAgent, reviewer_schema, validate_review_target
 from devloop.models import CodexRunResult, CodexUsage, RunPaths, RunStatus
 from devloop.tasks import DevelopmentTask
+from devloop.test_runner import TestReport, TestRunPaths, TestStatus, project_fingerprint
 
 
 class FakeClient:
@@ -51,6 +52,14 @@ class ReviewerAgentTests(unittest.TestCase):
     def _git_target(self) -> patch:
         return patch("devloop.agents.developer.subprocess.run", return_value=subprocess.CompletedProcess([], 0, " M app.py\n?? new.py\n", ""))
 
+    def _test_report(self, status: TestStatus = TestStatus.PASSED, fingerprint: str | None = None) -> TestReport:
+        run_dir = self.root / "test-run"
+        run_dir.mkdir(exist_ok=True)
+        paths = TestRunPaths(run_dir, run_dir / "stdout.log", run_dir / "stderr.log", run_dir / "report.json")
+        return TestReport(status, ("python", "-m", "unittest"), 0 if status is TestStatus.PASSED else 1,
+                          1.0, 1, paths.stdout_log, paths.stderr_log, None, "test-one",
+                          fingerprint or project_fingerprint(self.project), paths)
+
     def test_prompt_includes_original_criteria_and_read_only(self) -> None:
         client = FakeClient(self._result(report=self.report))
         with self._git_target():
@@ -72,6 +81,13 @@ class ReviewerAgentTests(unittest.TestCase):
             ReviewerAgent(client).review(self.task, self.project, developer_report={"status": "implemented"})
         self.assertIn('"implemented"', client.calls[0]["prompt"])
         self.assertIn("n’est pas une preuve", client.calls[0]["prompt"])
+
+    def test_independent_test_report_is_transmitted_to_reviewer(self) -> None:
+        client = FakeClient(self._result(report=self.report))
+        with self._git_target():
+            ReviewerAgent(client).review(self.task, self.project, test_report=self._test_report())
+        self.assertIn('"run_id": "test-one"', client.calls[0]["prompt"])
+        self.assertIn('"tests_run": 1', client.calls[0]["prompt"])
 
     def test_schema_accepts_statuses_and_rejects_extra_property(self) -> None:
         validator = validator_for(reviewer_schema())(reviewer_schema())
@@ -107,6 +123,20 @@ class ReviewerAgentTests(unittest.TestCase):
             execution = ReviewerAgent(client).review(self.task, self.project)
         self.assertFalse(execution.technical_succeeded)
         self.assertIsNone(execution.report)
+
+    def test_rejects_approved_verdict_with_failed_independent_tests(self) -> None:
+        client = FakeClient(self._result(report=self.report))
+        with self._git_target(), self.assertRaisesRegex(ValueError, "failed or unverified tests"):
+            ReviewerAgent(client).review(self.task, self.project, test_report=self._test_report(TestStatus.FAILED))
+
+    def test_rejects_stale_test_evidence_and_missing_criteria(self) -> None:
+        client = FakeClient(self._result(report=self.report))
+        with self._git_target(), self.assertRaisesRegex(ValueError, "stale"):
+            ReviewerAgent(client).review(self.task, self.project, test_report=self._test_report(fingerprint="obsolete"))
+        missing = {**self.report, "acceptance_criteria": []}
+        client = FakeClient(self._result(report=missing))
+        with self._git_target(), self.assertRaisesRegex(ValueError, "every original"):
+            ReviewerAgent(client).review(self.task, self.project)
 
 
 if __name__ == "__main__":

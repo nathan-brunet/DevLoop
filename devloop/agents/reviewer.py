@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
@@ -10,6 +11,7 @@ from pathlib import Path
 from ..config import JsonValue
 from ..models import CodexRunResult, RunStatus
 from ..tasks import DevelopmentTask
+from ..test_runner import TestReport, TestStatus, project_fingerprint
 from .developer import CodexRunner, validate_git_target_project
 
 
@@ -73,6 +75,7 @@ class ReviewerAgent:
         project_dir: Path | str,
         *,
         developer_report: JsonValue | None = None,
+        test_report: TestReport | None = None,
         base_ref: str = "HEAD",
         model: str | None = None,
         timeout_seconds: float = 300.0,
@@ -80,16 +83,19 @@ class ReviewerAgent:
         if not base_ref.strip():
             raise ValueError("base_ref must not be empty")
         project = validate_review_target(project_dir)
-        prompt = self._build_prompt(task, developer_report, base_ref)
+        if test_report is not None and test_report.project_fingerprint != project_fingerprint(project):
+            raise ValueError("test report is stale: the target project changed after test execution")
+        prompt = self._build_prompt(task, developer_report, test_report, base_ref)
         result = self._client.run(
             prompt, project, sandbox="read-only", timeout_seconds=timeout_seconds, model=model,
             runs_dir=self._runs_dir, output_schema=reviewer_schema(),
         )
-        report = _report_from_response(result.structured_response) if result.status is RunStatus.SUCCEEDED else None
+        report = _report_from_response(result.structured_response, task, test_report) if result.status is RunStatus.SUCCEEDED else None
         return ReviewerRun(result, report)
 
     @staticmethod
-    def _build_prompt(task: DevelopmentTask, developer_report: JsonValue | None, base_ref: str) -> str:
+    def _build_prompt(task: DevelopmentTask, developer_report: JsonValue | None, test_report: TestReport | None,
+                      base_ref: str) -> str:
         source = files("devloop").joinpath("prompts", "reviewer.md").read_text(encoding="utf-8")
         criteria = "\n".join(f"- {item}" for item in task.acceptance_criteria)
         constraints = "\n".join(f"- {item}" for item in task.constraints) or "- Aucune contrainte supplémentaire."
@@ -97,10 +103,14 @@ class ReviewerAgent:
             json.dumps(developer_report, ensure_ascii=False, indent=2)
             if developer_report is not None else "Aucun rapport Developer fourni."
         )
+        test_evidence = json.dumps(test_report.as_evidence(), ensure_ascii=False, indent=2) if test_report else (
+            "Aucun rapport TestRunner indépendant fourni."
+        )
         return source.format(
             identifier=task.identifier, title=task.title, description=task.description,
             acceptance_criteria=criteria, constraints=constraints, base_ref=base_ref,
             developer_report=declarative_report,
+            test_report=test_evidence,
         )
 
 
@@ -114,7 +124,8 @@ def validate_review_target(project_dir: Path | str) -> Path:
     return validate_git_target_project(project_dir, require_clean=False)
 
 
-def _report_from_response(value: JsonValue | None) -> ReviewerReport:
+def _report_from_response(value: JsonValue | None, task: DevelopmentTask,
+                          test_report: TestReport | None) -> ReviewerReport:
     if not isinstance(value, dict):
         raise ValueError("Codex returned no reviewer report")
     criteria = tuple(ReviewCriterion(item["criterion"], item["status"], item["evidence"])
@@ -125,17 +136,22 @@ def _report_from_response(value: JsonValue | None) -> ReviewerReport:
     tests = tuple(ReviewTest(item["command"], item["status"], item["details"]) for item in value["tests"])
     report = ReviewerReport(value["status"], value["summary"], criteria, issues, tests,
                             tuple(value["recommendations"]), tuple(value["limitations"]))
-    _validate_report_decisions(report)
+    _validate_report_decisions(report, task, test_report)
     return report
 
 
-def _validate_report_decisions(report: ReviewerReport) -> None:
+def _validate_report_decisions(report: ReviewerReport, task: DevelopmentTask, test_report: TestReport | None) -> None:
+    reported_criteria = Counter(item.criterion for item in report.acceptance_criteria)
+    if reported_criteria != Counter(task.acceptance_criteria):
+        raise ValueError("review report must contain every original acceptance criterion exactly once")
     if report.status != "approved":
         return
     if any(issue.blocking for issue in report.issues):
         raise ValueError("an approved review cannot contain blocking issues")
     if any(criterion.status in {"failed", "unverified"} for criterion in report.acceptance_criteria):
         raise ValueError("an approved review cannot contain failed or unverified acceptance criteria")
+    if test_report is not None and (test_report.status is not TestStatus.PASSED or test_report.tests_run in (None, 0)):
+        raise ValueError("an approved review cannot rely on failed or unverified tests")
 
 
 def _default_runs_dir() -> Path:

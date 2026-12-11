@@ -8,6 +8,16 @@ Le premier agent implémente une tâche dans un dépôt Git cible distinct, expl
 python -m devloop develop --project ../devloop-playground --task ../devloop-playground/TASK.md --timeout 600
 ```
 
+## TestRunner local déterministe
+
+DevLoop peut exécuter le preset strictement autorisé `python-unittest` (`python -B -m unittest discover -s tests -v`) avant une revue. L’exécution est indépendante des agents, sans shell, et son rapport, ses sorties et son empreinte de tous les fichiers du projet (y compris non suivis) sont conservés dans `runs/` de DevLoop. Si le projet change ensuite, la preuve est refusée.
+
+```powershell
+python -m devloop review --project ../DevLoop-Playground --task ../DevLoop-Playground/TASK.md --test-preset python-unittest --allow-local-test-execution --test-timeout 300 --timeout 600
+```
+
+`--allow-local-test-execution` est obligatoire : cette exécution n’est pas isolée par un sandbox système. L’absence de shell ne constitue pas une isolation de sécurité ; n’utilisez cette option que pour un projet de confiance ou expérimental, jamais comme mécanisme d’exécution de code non fiable. DevLoop n’exécute jamais une commande proposée par un agent.
+
 ## Reviewer Agent
 
 Le Reviewer examine indépendamment un dépôt Git cible, y compris les modifications indexées, non indexées et les fichiers non suivis. Il utilise une nouvelle session Codex en sandbox `read-only`, avec l’approbation `never`, et ne modifie jamais le dépôt. Contrairement au Developer, le dépôt peut être sale : c’est précisément le travail évalué. Les logs restent dans `runs/` de DevLoop.

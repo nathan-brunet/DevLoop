@@ -10,3 +10,4 @@
 - Keep user-facing documentation in French unless a task requests another language.
 - The Developer Agent must receive an explicit, clean Git target distinct from this repository; keep its run logs outside that target.
 - The Reviewer Agent may inspect a dirty Git target distinct from this repository; it always uses read-only sandboxing and keeps its run logs outside that target.
+- Local TestRunner execution is explicitly opt-in and is not a system sandbox; use it only with trusted or experimental projects. Its reports are DevLoop-generated evidence, never agent-supplied evidence.
