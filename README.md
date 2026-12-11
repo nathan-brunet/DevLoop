@@ -97,6 +97,18 @@ Passez un dictionnaire JSON Schema à `output_schema` pour demander une réponse
 
 `result.usage` expose les compteurs réellement présents dans le dernier événement JSONL `turn.completed` : `input_tokens`, `cached_input_tokens`, `cache_write_input_tokens`, `output_tokens` et `reasoning_output_tokens`. Les valeurs absentes sont `None`; elles ne sont ni estimées ni additionnées. `result.thread_id` contient l’identifiant du thread lorsque Codex l’émet.
 
+## Boucle autonome
+
+La commande `run` orchestre une implémentation, les tests indépendants, une revue, puis au plus trois corrections ciblées. Elle exige un dépôt Git initialement propre et maintient un verrou consultatif par dépôt dans les artefacts DevLoop. Elle ne crée aucun commit et n’utilise jamais `reset`, `clean` ou `stash`.
+
+```powershell
+python -m devloop run --project ../DevLoop-Playground --task ../DevLoop-Playground/TASK.md --test-preset python-unittest --allow-local-test-execution --max-corrections 3 --timeout 600 --test-timeout 300 --run-timeout 1800
+```
+
+Chaque exécution globale possède son propre dossier sous `runs/`, avec la copie de la tâche, la configuration, les états atomiques, les événements et le rapport final. Le rapport référence les journaux des agents et du TestRunner. Une modification externe du HEAD, du contenu de la tâche ou de l’empreinte attendue interrompt la boucle ; le verrou ne peut toutefois pas empêcher un processus externe de modifier le dépôt.
+
+L’option `--allow-local-test-execution` conserve les limites de sécurité du TestRunner : les tests locaux ne sont pas isolés et ne doivent pas être lancés sur du code non fiable.
+
 ## Smoke tests manuels
 
 Les smoke tests effectuent volontairement une vraie invocation Codex et ne font pas partie des tests unitaires :

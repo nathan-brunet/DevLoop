@@ -13,6 +13,7 @@ from ..codex_client import CodexClient
 from ..config import JsonValue
 from ..models import CodexRunResult, RunStatus
 from ..tasks import DevelopmentTask
+from ..test_runner import project_fingerprint
 
 
 class CodexRunner(Protocol):
@@ -63,6 +64,20 @@ class DeveloperAgent:
             raise ValueError("at least one non-empty problem is required for correction")
         return self._run(task, project_dir, template="correction.md", problems=tuple(problems), model=model,
                          timeout_seconds=timeout_seconds)
+
+    def _correct_controlled(
+        self, task: DevelopmentTask, problems: tuple[str, ...], project_dir: Path | str, *, expected_head: str,
+        expected_fingerprint: str, model: str | None, timeout_seconds: float,
+    ) -> DeveloperRun:
+        """Internal orchestrator-only correction for a verified dirty target."""
+        project = validate_git_target_project(project_dir, require_clean=False)
+        if _git_head(project) != expected_head or project_fingerprint(project) != expected_fingerprint:
+            raise ValueError("controlled correction target changed unexpectedly")
+        prompt = self._build_prompt(task, "correction.md", problems)
+        result = self._client.run(prompt, project, sandbox="workspace-write", timeout_seconds=timeout_seconds,
+                                  model=model, runs_dir=self._runs_dir, output_schema=developer_schema())
+        report = _report_from_response(result.structured_response) if result.status is RunStatus.SUCCEEDED else None
+        return DeveloperRun(result, report)
 
     def _run(self, task: DevelopmentTask, project_dir: Path | str, *, template: str, problems: tuple[str, ...],
              model: str | None, timeout_seconds: float) -> DeveloperRun:
@@ -124,3 +139,11 @@ def _devloop_root() -> Path:
 
 def _default_runs_dir() -> Path:
     return _devloop_root() / "runs"
+
+
+def _git_head(project: Path) -> str:
+    completed = subprocess.run(["git", "-C", str(project), "rev-parse", "HEAD"], text=True, encoding="utf-8",
+                               errors="replace", capture_output=True, check=False)
+    if completed.returncode != 0:
+        raise ValueError("target project has no readable HEAD")
+    return completed.stdout.strip()

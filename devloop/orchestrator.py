@@ -1,0 +1,300 @@
+"""Deterministic develop/test/review/correct workflow."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Protocol
+
+from .agents.developer import DeveloperAgent, DeveloperRun, validate_target_project
+from .agents.reviewer import ReviewerAgent, ReviewerRun
+from .models import CodexUsage, RunStatus
+from .run_state import RunPaths, RunStateStore, WorkflowStatus
+from .tasks import DevelopmentTask, load_task
+from .test_runner import TestReport, TestRunner, TestStatus, project_fingerprint
+
+
+class DeveloperWorkflowAgent(Protocol):
+    def implement(self, task: DevelopmentTask, project_dir: Path, *, model: str | None, timeout_seconds: float) -> DeveloperRun: ...
+    def _correct_controlled(self, task: DevelopmentTask, problems: tuple[str, ...], project_dir: Path, *,
+                            expected_head: str, expected_fingerprint: str, model: str | None,
+                            timeout_seconds: float) -> DeveloperRun: ...
+
+
+class ReviewerWorkflowAgent(Protocol):
+    def review(self, task: DevelopmentTask, project_dir: Path, *, developer_report: object | None,
+               test_report: TestReport | None, base_ref: str, model: str | None,
+               timeout_seconds: float) -> ReviewerRun: ...
+
+
+class TestWorkflowRunner(Protocol):
+    def run_preset(self, project_dir: Path, preset: str, *, allow_local_execution: bool,
+                   timeout_seconds: float) -> TestReport: ...
+
+
+@dataclass(frozen=True, slots=True)
+class OrchestratorConfig:
+    project_dir: Path
+    task_path: Path
+    test_preset: str
+    allow_local_test_execution: bool
+    max_corrections: int = 3
+    agent_timeout_seconds: float = 600.0
+    test_timeout_seconds: float = 300.0
+    run_timeout_seconds: float = 1800.0
+    developer_model: str | None = None
+    reviewer_model: str | None = None
+    base_ref: str = "HEAD"
+
+    def __post_init__(self) -> None:
+        if self.max_corrections < 0 or self.agent_timeout_seconds <= 0 or self.test_timeout_seconds <= 0 or self.run_timeout_seconds <= 0:
+            raise ValueError("orchestrator limits must be positive (max_corrections may be zero)")
+
+
+@dataclass(frozen=True, slots=True)
+class OrchestratorResult:
+    status: WorkflowStatus
+    reason: str
+    duration_seconds: float
+    iterations: int
+    corrections: int
+    paths: RunPaths
+    final_reviewer_status: str | None
+    final_test_status: TestStatus | None
+
+
+class ProjectLock:
+    """Advisory lock held outside the target repository for one local process."""
+
+    def __init__(self, locks_dir: Path, project: Path) -> None:
+        name = hashlib.sha256(str(project).encode("utf-8")).hexdigest() + ".lock"
+        self.path = locks_dir / name
+
+    def __enter__(self) -> "ProjectLock":
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self.path.open("x", encoding="utf-8").close()
+        except FileExistsError as exc:
+            raise ValueError("another DevLoop run already holds this target project lock") from exc
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+        try:
+            self.path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+class Orchestrator:
+    """Coordinates existing agents without weakening their individual sandboxes."""
+
+    def __init__(self, developer: DeveloperWorkflowAgent, reviewer: ReviewerWorkflowAgent,
+                 test_runner: TestWorkflowRunner, *, runs_dir: Path | str | None = None,
+                 progress: Callable[[str], None] | None = None) -> None:
+        self._developer = developer
+        self._reviewer = reviewer
+        self._test_runner = test_runner
+        self._runs_dir = Path(runs_dir) if runs_dir is not None else Path(__file__).resolve().parents[1] / "runs"
+        self._progress = progress or (lambda message: None)
+
+    def run(self, config: OrchestratorConfig) -> OrchestratorResult:
+        started = time.monotonic()
+        project = validate_target_project(config.project_dir)
+        task_text = _read_task(config.task_path)
+        task = load_task(config.task_path)
+        store = RunStateStore(self._runs_dir, task_text, _config_json(config, project))
+        initial_head, initial_fingerprint = _git_head(project), project_fingerprint(project)
+        iterations = corrections = 0
+        history: list[dict[str, object]] = []
+        final_reviewer: ReviewerRun | None = None
+        final_test: TestReport | None = None
+        status = WorkflowStatus.FAILED
+        reason = "workflow did not complete"
+        self._save(store, "started", iterations, corrections, initial_head, initial_fingerprint, history)
+        try:
+            with ProjectLock(self._runs_dir / "locks", project):
+                self._announce("implementation started")
+                developer_run = self._developer.implement(task, project, model=config.developer_model,
+                                                           timeout_seconds=config.agent_timeout_seconds)
+                iterations = 1
+                _require_agent(developer_run.technical_succeeded, "Developer implementation failed")
+                expected_fingerprint = self._verify(project, initial_head, config.task_path, task_text)
+                history.append(_developer_event("implementation", developer_run))
+                store.event("developer_finished", iteration=iterations, logs=str(developer_run.codex_result.paths.run_dir))
+                self._save(store, "implemented", iterations, corrections, initial_head, expected_fingerprint, history)
+                while True:
+                    self._check_timeout(started, config)
+                    self._announce(f"tests started (iteration {iterations})")
+                    final_test = self._test_runner.run_preset(project, config.test_preset,
+                        allow_local_execution=config.allow_local_test_execution, timeout_seconds=config.test_timeout_seconds)
+                    if final_test.status in {TestStatus.TIMEOUT, TestStatus.ERROR, TestStatus.UNVERIFIED}:
+                        status, reason = WorkflowStatus.BLOCKED, f"TestRunner {final_test.status}"
+                        history.append(_test_event(final_test))
+                        break
+                    if final_test.project_fingerprint != expected_fingerprint:
+                        status, reason = WorkflowStatus.FAILED, "project changed while tests were running"
+                        history.append(_test_event(final_test))
+                        break
+                    expected_fingerprint = self._verify(project, initial_head, config.task_path, task_text)
+                    history.append(_test_event(final_test))
+                    store.event("tests_finished", iteration=iterations, status=final_test.status,
+                                logs=str(final_test.paths.run_dir))
+                    self._save(store, "tested", iterations, corrections, initial_head, expected_fingerprint, history)
+                    self._announce(f"review started (iteration {iterations})")
+                    final_reviewer = self._reviewer.review(task, project,
+                        developer_report=_developer_json(developer_run), test_report=final_test, base_ref=config.base_ref,
+                        model=config.reviewer_model, timeout_seconds=config.agent_timeout_seconds)
+                    _require_agent(final_reviewer.technical_succeeded, "Reviewer failed")
+                    expected_fingerprint = self._verify(project, initial_head, config.task_path, task_text)
+                    history.append(_review_event(final_reviewer))
+                    report = final_reviewer.report
+                    if report is None:
+                        raise ValueError("Reviewer returned no report")
+                    store.event("review_finished", iteration=iterations, verdict=report.status,
+                                logs=str(final_reviewer.codex_result.paths.run_dir))
+                    self._save(store, "reviewed", iterations, corrections, initial_head, expected_fingerprint, history)
+                    if report.status == "approved" and final_test.status is TestStatus.PASSED:
+                        status, reason = WorkflowStatus.SUCCEEDED, "approved with independent passing tests"
+                        break
+                    if report.status == "blocked":
+                        status, reason = WorkflowStatus.BLOCKED, "Reviewer blocked"
+                        break
+                    problems = _actionable_problems(report, final_test)
+                    if not problems:
+                        status, reason = WorkflowStatus.BLOCKED, "no actionable application correction"
+                        break
+                    if corrections >= config.max_corrections:
+                        status, reason = WorkflowStatus.MAX_CORRECTIONS_REACHED, "maximum corrections reached"
+                        break
+                    self._check_timeout(started, config)
+                    self._announce(f"correction {corrections + 1} started")
+                    corrections += 1
+                    developer_run = self._developer._correct_controlled(task, tuple(problems), project,
+                        expected_head=initial_head, expected_fingerprint=expected_fingerprint,
+                        model=config.developer_model, timeout_seconds=config.agent_timeout_seconds)
+                    iterations += 1
+                    _require_agent(developer_run.technical_succeeded, "Developer correction failed")
+                    expected_fingerprint = self._verify(project, initial_head, config.task_path, task_text)
+                    history.append(_developer_event("correction", developer_run))
+                    self._save(store, "corrected", iterations, corrections, initial_head, expected_fingerprint, history)
+        except KeyboardInterrupt:
+            status, reason = WorkflowStatus.INTERRUPTED, "interrupted by user"
+        except TimeoutError as exc:
+            status, reason = WorkflowStatus.TIMED_OUT, str(exc)
+        except (ValueError, RuntimeError) as exc:
+            status, reason = WorkflowStatus.FAILED, str(exc)
+        duration = time.monotonic() - started
+        final_fingerprint = project_fingerprint(project)
+        report_json = _final_report(status, reason, duration, iterations, corrections, initial_head, _git_head(project),
+                                    initial_fingerprint, final_fingerprint, _git_status(project), history,
+                                    final_reviewer, final_test)
+        store.save_report(report_json)
+        self._save(store, status, iterations, corrections, initial_head, final_fingerprint, history)
+        self._announce(f"workflow finished: {status}")
+        return OrchestratorResult(status, reason, duration, iterations, corrections, store.paths,
+                                  final_reviewer.report.status if final_reviewer and final_reviewer.report else None,
+                                  final_test.status if final_test else None)
+
+    def _verify(self, project: Path, expected_head: str, task_path: Path, task_text: str) -> str:
+        if _git_head(project) != expected_head:
+            raise ValueError("target HEAD changed unexpectedly")
+        if _read_task(task_path) != task_text:
+            raise ValueError("original task changed unexpectedly")
+        return project_fingerprint(project)
+
+    def _check_timeout(self, started: float, config: OrchestratorConfig) -> None:
+        if time.monotonic() - started > config.run_timeout_seconds:
+            raise TimeoutError("global run timeout reached")
+
+    def _save(self, store: RunStateStore, phase: object, iterations: int, corrections: int, head: str,
+              fingerprint: str, history: list[dict[str, object]]) -> None:
+        store.save_state({"phase": str(phase), "iterations": iterations, "corrections": corrections,
+                          "expected_head": head, "expected_fingerprint": fingerprint, "history": history})
+
+    def _announce(self, message: str) -> None:
+        self._progress(message)
+
+
+def _read_task(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def _git_head(project: Path) -> str:
+    completed = subprocess.run(["git", "-C", str(project), "rev-parse", "HEAD"], text=True, encoding="utf-8",
+                               errors="replace", capture_output=True, check=False)
+    if completed.returncode != 0:
+        raise ValueError("unable to read target HEAD")
+    return completed.stdout.strip()
+
+
+def _git_status(project: Path) -> list[str]:
+    completed = subprocess.run(["git", "-C", str(project), "status", "--porcelain"], text=True, encoding="utf-8",
+                               errors="replace", capture_output=True, check=False)
+    return completed.stdout.splitlines() if completed.returncode == 0 else []
+
+
+def _require_agent(condition: bool, message: str) -> None:
+    if not condition:
+        raise RuntimeError(message)
+
+
+def _developer_json(run: DeveloperRun) -> dict[str, object] | None:
+    if run.report is None:
+        return None
+    return {"status": run.report.status, "summary": run.report.summary, "files_changed": list(run.report.files_changed),
+            "tests": list(run.report.tests), "known_issues": list(run.report.known_issues), "decisions": list(run.report.decisions)}
+
+
+def _actionable_problems(report: object, tests: TestReport) -> list[str]:
+    problems = [f"{issue.id}: {issue.description}\nCorrection attendue: {issue.suggested_fix}"
+                for issue in report.issues if issue.blocking]
+    if tests.status is TestStatus.FAILED:
+        problems.append(f"Les tests indépendants ont échoué (code {tests.exit_code}). Consulte le rapport TestRunner.")
+    return problems
+
+
+def _developer_event(stage: str, run: DeveloperRun) -> dict[str, object]:
+    return {"stage": stage, "technical_status": str(run.codex_result.status), "report_status": run.report.status if run.report else None,
+            "logs": str(run.codex_result.paths.run_dir), "usage": _usage(run.codex_result.usage)}
+
+
+def _test_event(report: TestReport) -> dict[str, object]:
+    return {"stage": "tests", "status": str(report.status), "tests_run": report.tests_run,
+            "logs": str(report.paths.run_dir), "exit_code": report.exit_code}
+
+
+def _review_event(run: ReviewerRun) -> dict[str, object]:
+    return {"stage": "review", "technical_status": str(run.codex_result.status), "report_status": run.report.status if run.report else None,
+            "logs": str(run.codex_result.paths.run_dir), "usage": _usage(run.codex_result.usage)}
+
+
+def _usage(usage: CodexUsage) -> dict[str, int | None]:
+    return {name: getattr(usage, name) for name in ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens")}
+
+
+def _final_report(status: WorkflowStatus, reason: str, duration: float, iterations: int, corrections: int,
+                  initial_head: str, final_head: str, initial_fingerprint: str, final_fingerprint: str,
+                  final_status: list[str], history: list[dict[str, object]], reviewer: ReviewerRun | None,
+                  tests: TestReport | None) -> dict[str, object]:
+    usage_rows = [item["usage"] for item in history if "usage" in item]
+    usage = {key: (sum(row[key] for row in usage_rows if row[key] is not None) if any(row[key] is not None for row in usage_rows) else None)
+             for key in ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens")}
+    return {"status": status, "reason": reason, "duration_seconds": duration, "iterations": iterations,
+            "corrections": corrections, "steps": history, "usage": usage,
+            "last_reviewer_verdict": reviewer.report.status if reviewer and reviewer.report else None,
+            "last_test_status": tests.status if tests else None, "initial_head": initial_head, "final_head": final_head,
+            "initial_fingerprint": initial_fingerprint, "final_fingerprint": final_fingerprint,
+            "final_git_status": final_status,
+            "unresolved_issues": ([issue.description for issue in reviewer.report.issues] if reviewer and reviewer.report else []),
+            "resolved_issues": []}
+
+
+def _config_json(config: OrchestratorConfig, project: Path) -> dict[str, object]:
+    return {"project": str(project), "task": str(config.task_path.resolve()), "test_preset": config.test_preset,
+            "max_corrections": config.max_corrections, "agent_timeout_seconds": config.agent_timeout_seconds,
+            "test_timeout_seconds": config.test_timeout_seconds, "run_timeout_seconds": config.run_timeout_seconds,
+            "developer_model": config.developer_model, "reviewer_model": config.reviewer_model}

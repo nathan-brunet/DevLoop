@@ -1,0 +1,154 @@
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from devloop.agents.developer import DeveloperReport, DeveloperRun
+from devloop.agents.reviewer import ReviewCriterion, ReviewIssue, ReviewerReport, ReviewerRun
+from devloop.models import CodexRunResult, CodexUsage, RunPaths, RunStatus
+from devloop.orchestrator import Orchestrator, OrchestratorConfig, ProjectLock
+from devloop.run_state import WorkflowStatus
+from devloop.test_runner import TestReport, TestRunPaths, TestStatus, project_fingerprint
+
+
+class FakeDeveloper:
+    def __init__(self, root: Path, *, fail: bool = False, change_task: Path | None = None) -> None:
+        self.root, self.fail, self.change_task = root, fail, change_task
+        self.implement_calls = self.correction_calls = 0
+
+    def implement(self, task, project_dir, *, model, timeout_seconds):
+        self.implement_calls += 1
+        if self.change_task:
+            self.change_task.write_text("# Changed\n\n## Critères d'acceptation\n- changed\n", encoding="utf-8")
+        return _developer_run(self.root, RunStatus.CODEX_ERROR if self.fail else RunStatus.SUCCEEDED)
+
+    def _correct_controlled(self, task, problems, project_dir, **kwargs):
+        self.correction_calls += 1
+        return _developer_run(self.root)
+
+
+class FakeTests:
+    def __init__(self, root: Path, statuses: list[TestStatus]) -> None:
+        self.root, self.statuses, self.calls = root, statuses, 0
+
+    def run_preset(self, project_dir, preset, *, allow_local_execution, timeout_seconds):
+        status = self.statuses[min(self.calls, len(self.statuses) - 1)]
+        self.calls += 1
+        run_dir = self.root / f"test-{self.calls}"
+        run_dir.mkdir(exist_ok=True)
+        paths = TestRunPaths(run_dir, run_dir / "out", run_dir / "err", run_dir / "report")
+        return TestReport(status, ("python",), 0 if status is TestStatus.PASSED else 1, 1.0, 1,
+                          paths.stdout_log, paths.stderr_log, None, f"test-{self.calls}",
+                          project_fingerprint(project_dir), paths)
+
+
+class FakeReviewer:
+    def __init__(self, root: Path, reports: list[ReviewerReport], *, fail: bool = False) -> None:
+        self.root, self.reports, self.fail, self.calls = root, reports, fail, 0
+
+    def review(self, *args, **kwargs):
+        report = self.reports[min(self.calls, len(self.reports) - 1)]
+        self.calls += 1
+        return _review_run(self.root, report, RunStatus.CODEX_ERROR if self.fail else RunStatus.SUCCEEDED)
+
+
+def _paths(root: Path, name: str) -> RunPaths:
+    run_dir = root / name
+    run_dir.mkdir(exist_ok=True)
+    return RunPaths(run_dir, run_dir / "prompt", run_dir / "events", run_dir / "stderr", run_dir / "response", run_dir / "metadata")
+
+
+def _developer_run(root: Path, status: RunStatus = RunStatus.SUCCEEDED) -> DeveloperRun:
+    result = CodexRunResult(status, None, 0, 1.0, _paths(root, "developer"), usage=CodexUsage(input_tokens=2))
+    report = DeveloperReport("implemented", "done", (), (), (), ()) if status is RunStatus.SUCCEEDED else None
+    return DeveloperRun(result, report)
+
+
+def _review_run(root: Path, report: ReviewerReport, status: RunStatus = RunStatus.SUCCEEDED) -> ReviewerRun:
+    result = CodexRunResult(status, None, 0, 1.0, _paths(root, "reviewer"), usage=CodexUsage(output_tokens=3))
+    return ReviewerRun(result, report if status is RunStatus.SUCCEEDED else None)
+
+
+def _report(status: str, blocking: bool = False) -> ReviewerReport:
+    issues = (ReviewIssue("REV-1", "high", "bug", True, "a.py", "broken", "proof", "fix it"),) if blocking else ()
+    return ReviewerReport(status, "summary", (ReviewCriterion("works", "passed", "proof"),), issues, (), (), ())
+
+
+class OrchestratorTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.project = self.root / "project"
+        self.project.mkdir()
+        self.task = self.root / "TASK.md"
+        self.task.write_text("# Work\n\nDescription.\n\n## Critères d'acceptation\n- works\n", encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def _run(self, developer, reviewer, tests, **kwargs):
+        config = OrchestratorConfig(self.project, self.task, "python-unittest", True, **kwargs)
+        orchestrator = Orchestrator(developer, reviewer, tests, runs_dir=self.root / "runs")
+        with patch("devloop.orchestrator.validate_target_project", return_value=self.project), \
+             patch("devloop.orchestrator._git_head", return_value="head"), \
+             patch("devloop.orchestrator._git_status", return_value=[]):
+            return orchestrator.run(config)
+
+    def test_immediate_success_persists_state_report_and_usage(self) -> None:
+        result = self._run(FakeDeveloper(self.root), FakeReviewer(self.root, [_report("approved")]),
+                           FakeTests(self.root, [TestStatus.PASSED]))
+        self.assertEqual(result.status, WorkflowStatus.SUCCEEDED)
+        self.assertTrue(result.paths.task.is_file())
+        payload = json.loads(result.paths.report.read_text(encoding="utf-8"))
+        self.assertEqual(payload["usage"]["input_tokens"], 2)
+        self.assertEqual(payload["usage"]["output_tokens"], 3)
+
+    def test_correction_and_test_failure_can_lead_to_success(self) -> None:
+        developer = FakeDeveloper(self.root)
+        result = self._run(developer, FakeReviewer(self.root, [_report("changes_required", True), _report("approved")]),
+                           FakeTests(self.root, [TestStatus.FAILED, TestStatus.PASSED]))
+        self.assertEqual(result.status, WorkflowStatus.SUCCEEDED)
+        self.assertEqual(developer.correction_calls, 1)
+        self.assertEqual(result.corrections, 1)
+
+    def test_max_corrections_and_blocked_reviewer_stop_cleanly(self) -> None:
+        result = self._run(FakeDeveloper(self.root), FakeReviewer(self.root, [_report("changes_required", True)]),
+                           FakeTests(self.root, [TestStatus.PASSED]), max_corrections=0)
+        self.assertEqual(result.status, WorkflowStatus.MAX_CORRECTIONS_REACHED)
+        result = self._run(FakeDeveloper(self.root), FakeReviewer(self.root, [_report("blocked")]),
+                           FakeTests(self.root, [TestStatus.PASSED]))
+        self.assertEqual(result.status, WorkflowStatus.BLOCKED)
+
+    def test_agent_error_timeout_interruption_and_task_change(self) -> None:
+        result = self._run(FakeDeveloper(self.root, fail=True), FakeReviewer(self.root, [_report("approved")]),
+                           FakeTests(self.root, [TestStatus.PASSED]))
+        self.assertEqual(result.status, WorkflowStatus.FAILED)
+        result = self._run(FakeDeveloper(self.root), FakeReviewer(self.root, [_report("approved")]),
+                           FakeTests(self.root, [TestStatus.PASSED]), run_timeout_seconds=0.0000001)
+        self.assertEqual(result.status, WorkflowStatus.TIMED_OUT)
+        result = self._run(FakeDeveloper(self.root, change_task=self.task), FakeReviewer(self.root, [_report("approved")]),
+                           FakeTests(self.root, [TestStatus.PASSED]))
+        self.assertEqual(result.status, WorkflowStatus.FAILED)
+
+    def test_project_lock_refuses_parallel_run(self) -> None:
+        locks = self.root / "runs" / "locks"
+        with ProjectLock(locks, self.project):
+            result = self._run(FakeDeveloper(self.root), FakeReviewer(self.root, [_report("approved")]),
+                               FakeTests(self.root, [TestStatus.PASSED]))
+        self.assertEqual(result.status, WorkflowStatus.FAILED)
+
+    def test_interruption_is_persisted(self) -> None:
+        class InterruptingDeveloper(FakeDeveloper):
+            def implement(self, *args, **kwargs):
+                raise KeyboardInterrupt
+        result = self._run(InterruptingDeveloper(self.root), FakeReviewer(self.root, [_report("approved")]),
+                           FakeTests(self.root, [TestStatus.PASSED]))
+        self.assertEqual(result.status, WorkflowStatus.INTERRUPTED)
+        self.assertTrue(result.paths.report.is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

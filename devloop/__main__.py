@@ -10,6 +10,7 @@ from .agents.developer import DeveloperAgent
 from .agents.reviewer import ReviewerAgent
 from .codex_client import CodexClient
 from .models import RunStatus
+from .orchestrator import Orchestrator, OrchestratorConfig, WorkflowStatus
 from .tasks import load_task
 from .test_runner import TestRunner
 
@@ -59,6 +60,17 @@ def build_parser() -> argparse.ArgumentParser:
     review.add_argument("--test-timeout", type=float, default=300.0, help="test timeout in seconds (default: 300)")
     review.add_argument("--allow-local-test-execution", action="store_true", help="explicitly run trusted local test code")
     review.add_argument("--model", help="optional Codex model override")
+    run = subcommands.add_parser("run", help="develop, test, review and correct a task autonomously")
+    run.add_argument("--project", type=Path, required=True, help="clean Git project to modify")
+    run.add_argument("--task", type=Path, required=True, help="original Markdown task file")
+    run.add_argument("--test-preset", choices=[TestRunner.PYTHON_UNITTEST], required=True)
+    run.add_argument("--allow-local-test-execution", action="store_true")
+    run.add_argument("--max-corrections", type=int, default=3)
+    run.add_argument("--timeout", type=float, default=600.0, help="agent timeout in seconds")
+    run.add_argument("--test-timeout", type=float, default=300.0)
+    run.add_argument("--run-timeout", type=float, default=1800.0)
+    run.add_argument("--developer-model")
+    run.add_argument("--reviewer-model")
     return parser
 
 
@@ -163,6 +175,24 @@ def main(argv: list[str] | None = None) -> int:
         if not execution.report and result.error_message:
             print(result.error_message)
         return 0 if execution.technical_succeeded else 1
+    if args.command == "run":
+        config = OrchestratorConfig(args.project, args.task, args.test_preset, args.allow_local_test_execution,
+                                    max_corrections=args.max_corrections, agent_timeout_seconds=args.timeout,
+                                    test_timeout_seconds=args.test_timeout, run_timeout_seconds=args.run_timeout,
+                                    developer_model=args.developer_model, reviewer_model=args.reviewer_model)
+        orchestrator = Orchestrator(DeveloperAgent(CodexClient()), ReviewerAgent(CodexClient()), TestRunner(),
+                                    progress=lambda message: print(f"[DevLoop] {message}"))
+        try:
+            result = orchestrator.run(config)
+        except ValueError as exc:
+            print(f"Run failed before execution: {exc}")
+            return 2
+        print(f"Statut global : {result.status}")
+        print(f"Motif : {result.reason}")
+        print(f"Itérations : {result.iterations}, corrections : {result.corrections}")
+        print(f"Durée : {result.duration_seconds:.1f} s")
+        print(f"Logs globaux : {result.paths.run_dir}")
+        return 0 if result.status is WorkflowStatus.SUCCEEDED else 1
     return 2
 
 
