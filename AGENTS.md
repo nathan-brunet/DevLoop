@@ -1,0 +1,10 @@
+# DevLoop conventions
+
+- Keep the project dependency-free: use only Python's standard library unless the scope changes explicitly.
+- Use typed public APIs and immutable dataclasses for data exchanged between modules.
+- Invoke Codex through `CodexClient`; never assemble a shell command or interpolate a prompt into one.
+- On Windows, the default executable is `codex.cmd`. Pass prompts through standard input using the `-` marker.
+- Every Codex run must be isolated in `runs/<unique-id>/` and retain prompt, JSONL events, stderr, final response, and metadata. Never record environment variables, credentials, or tokens.
+- Default to the least permissive sandbox that fulfills the task. Do not use `danger-full-access` unless a future, explicit requirement authorizes it.
+- Tests must mock subprocess execution. Do not make nested real Codex calls in automated tests.
+- Keep user-facing documentation in French unless a task requests another language.

@@ -1,0 +1,19 @@
+# Python and virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# DevLoop execution artifacts
+runs/*
+!runs/.gitkeep
+
+# Local/editor temporary files
+.env
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
