@@ -11,6 +11,7 @@ from .agents.reviewer import ReviewerAgent
 from .codex_client import CodexClient
 from .models import RunStatus
 from .orchestrator import Orchestrator, OrchestratorConfig, WorkflowStatus
+from .resume import ResumeManager
 from .tasks import load_task
 from .test_runner import TestRunner
 
@@ -74,6 +75,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--run-timeout", type=float, default=1800.0)
     run.add_argument("--developer-model")
     run.add_argument("--reviewer-model")
+    resume = subcommands.add_parser("resume", help="resume a verified interrupted worktree workflow")
+    resume.add_argument("workflow_id", help="workflow directory identifier")
+    resume.add_argument("--allow-local-test-execution", action="store_true",
+                        help="explicitly reconfirm execution of trusted local tests")
+    status = subcommands.add_parser("status", help="inspect persisted workflow state without modifying it")
+    status.add_argument("workflow_id", help="workflow directory identifier")
     return parser
 
 
@@ -202,6 +209,37 @@ def main(argv: list[str] | None = None) -> int:
         if result.checkpoint:
             print(f"Checkpoint : {result.checkpoint.status} {result.checkpoint.commit_hash or ''}")
         print(f"Durée : {result.duration_seconds:.1f} s")
+        print(f"Logs globaux : {result.paths.run_dir}")
+        return 0 if result.status is WorkflowStatus.SUCCEEDED else 1
+    if args.command == "status":
+        try:
+            plan = ResumeManager(Path(__file__).resolve().parents[1] / "runs").inspect(args.workflow_id)
+        except ValueError as exc:
+            print(f"Workflow non reprenable : {exc}")
+            return 1
+        print(f"Workflow : {plan.workflow_id}")
+        print(f"Workspace : {plan.workspace.workspace_dir}")
+        print(f"Branche : {plan.workspace.workspace_branch}")
+        print(f"Dernière étape : {plan.state.get('last_completed_step')}")
+        print(f"Étape de reprise : {plan.next_step}")
+        print(f"Corrections : {plan.state.get('corrections')}")
+        print("Éligible à la reprise : oui")
+        return 0
+    if args.command == "resume":
+        orchestrator = Orchestrator(DeveloperAgent(CodexClient()), ReviewerAgent(CodexClient()), TestRunner(),
+                                    progress=lambda message: print(f"[DevLoop] {message}"))
+        try:
+            result = orchestrator.resume(args.workflow_id, allow_local_test_execution=args.allow_local_test_execution)
+        except ValueError as exc:
+            print(f"Reprise refusée : {exc}")
+            return 2
+        print(f"Workflow repris : {args.workflow_id}")
+        if result.workspace:
+            print(f"Workspace : {result.workspace.workspace_dir}")
+            print(f"Branche : {result.workspace.workspace_branch}")
+        print(f"Statut global : {result.status}")
+        print(f"Motif : {result.reason}")
+        print(f"Corrections : {result.corrections}")
         print(f"Logs globaux : {result.paths.run_dir}")
         return 0 if result.status is WorkflowStatus.SUCCEEDED else 1
     return 2

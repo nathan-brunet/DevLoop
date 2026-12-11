@@ -44,6 +44,24 @@ class RunStateStore:
         self._write_json(self.paths.config, config)
         self.paths.events.write_text("", encoding="utf-8")
 
+    @classmethod
+    def open(cls, run_dir: Path | str) -> "RunStateStore":
+        """Open an existing workflow without creating or replacing any artefact."""
+        directory = Path(run_dir).resolve()
+        paths = RunPaths(directory, directory / "task.md", directory / "config.json", directory / "state.json",
+                         directory / "events.jsonl", directory / "report.json")
+        if not all(path.is_file() for path in (paths.task, paths.config, paths.state, paths.events)):
+            raise ValueError("workflow persistence is incomplete")
+        store = cls.__new__(cls)
+        store.paths = paths
+        return store
+
+    def load_config(self) -> dict[str, Any]:
+        return self._load_json(self.paths.config, "workflow configuration")
+
+    def load_state(self) -> dict[str, Any]:
+        return self._load_json(self.paths.state, "workflow state")
+
     def event(self, name: str, **values: Any) -> None:
         record = {"at": datetime.now(UTC).isoformat(), "event": name, **values}
         with self.paths.events.open("a", encoding="utf-8") as handle:
@@ -63,3 +81,13 @@ class RunStateStore:
         temporary = path.with_suffix(path.suffix + ".tmp")
         temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8")
         os.replace(temporary, path)
+
+    @staticmethod
+    def _load_json(path: Path, label: str) -> dict[str, Any]:
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"unable to read {label}") from exc
+        if not isinstance(value, dict):
+            raise ValueError(f"{label} must be a JSON object")
+        return value

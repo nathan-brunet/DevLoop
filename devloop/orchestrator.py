@@ -7,6 +7,7 @@ import json
 import subprocess
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Callable, Protocol
 
@@ -15,8 +16,9 @@ from .agents.reviewer import ReviewerAgent, ReviewerRun
 from .checkpoints import CheckpointManager, CheckpointReport, CheckpointStatus
 from .models import CodexUsage, RunStatus
 from .run_state import RunPaths, RunStateStore, WorkflowStatus
+from .resume import PERSISTENCE_FORMAT_VERSION, ResumeManager, ResumePlan
 from .tasks import DevelopmentTask, load_task
-from .test_runner import TestReport, TestRunner, TestStatus, project_fingerprint
+from .test_runner import TestReport, TestRunPaths, TestRunner, TestStatus, project_fingerprint
 from .workspace import WorkspaceInfo, WorkspaceManager
 
 
@@ -115,6 +117,7 @@ class Orchestrator:
         self._workspace_manager = workspace_manager or WorkspaceManager()
         self._checkpoint_manager = checkpoint_manager or CheckpointManager()
         self._workspace_context: dict[str, object] = {}
+        self._persistence_context: dict[str, object] = {}
 
     def run(self, config: OrchestratorConfig) -> OrchestratorResult:
         started = time.monotonic()
@@ -123,6 +126,7 @@ class Orchestrator:
         task_text = _read_task(task_source)
         task = load_task(task_source)
         store = RunStateStore(self._runs_dir, task_text, _config_json(config, original_project, None))
+        store.update_config({**_config_json(config, original_project, None), "workflow_id": store.paths.run_dir.name})
         workspace: WorkspaceInfo | None = None
         project = original_project
         task_path = task_source
@@ -151,10 +155,17 @@ class Orchestrator:
             project = validate_target_project(workspace.workspace_dir)
             task_path = _workspace_task_path(task_source, original_project, project)
         self._workspace_context = _workspace_context(config.workspace_mode, original_project, workspace)
-        store.update_config(_config_json(config, original_project, workspace))
+        store.update_config({**_config_json(config, original_project, workspace), "workflow_id": store.paths.run_dir.name})
         initial_head, initial_fingerprint = _git_head(project), project_fingerprint(project)
         base_initial_head = initial_head
         protected_tests = _protected_test_files(project) if config.mode == "repair" else None
+        self._persistence_context = {
+            "persistence_format": PERSISTENCE_FORMAT_VERSION,
+            "workflow_id": store.paths.run_dir.name,
+            "task_sha256": hashlib.sha256(task_text.encode("utf-8")).hexdigest(),
+            "protected_files": protected_tests or {},
+            "resume_history": [],
+        }
         iterations = corrections = 0
         history: list[dict[str, object]] = []
         final_reviewer: ReviewerRun | None = None
@@ -169,6 +180,8 @@ class Orchestrator:
                 expected_fingerprint = initial_fingerprint
                 if config.mode == "develop":
                     self._announce("implementation started")
+                    self._save(store, "implementation_running", iterations, corrections, initial_head, expected_fingerprint, history,
+                               next_step="tests")
                     developer_run = self._developer.implement(task, project, model=config.developer_model,
                                                                timeout_seconds=config.agent_timeout_seconds)
                     iterations = 1
@@ -183,6 +196,8 @@ class Orchestrator:
                 while True:
                     self._check_timeout(started, config)
                     self._announce(f"tests started (iteration {iterations})")
+                    self._save(store, "testing_running", iterations, corrections, initial_head, expected_fingerprint, history,
+                               next_step="review")
                     final_test = self._test_runner.run_preset(project, config.test_preset,
                         allow_local_execution=config.allow_local_test_execution, timeout_seconds=config.test_timeout_seconds)
                     if final_test.status in {TestStatus.TIMEOUT, TestStatus.ERROR, TestStatus.UNVERIFIED}:
@@ -199,6 +214,8 @@ class Orchestrator:
                                 logs=str(final_test.paths.run_dir))
                     self._save(store, "tested", iterations, corrections, initial_head, expected_fingerprint, history)
                     self._announce(f"review started (iteration {iterations})")
+                    self._save(store, "review_running", iterations, corrections, initial_head, expected_fingerprint, history,
+                               next_step="review")
                     final_reviewer = self._reviewer.review(task, project,
                         developer_report=_developer_json(developer_run) if developer_run else None, test_report=final_test, base_ref=config.base_ref,
                         model=config.reviewer_model, timeout_seconds=config.agent_timeout_seconds)
@@ -216,6 +233,8 @@ class Orchestrator:
                         raise ValueError(final_reviewer.validation_error or "Reviewer returned no report")
                     if report.status == "approved" and final_test.status is TestStatus.PASSED:
                         status, reason = WorkflowStatus.SUCCEEDED, "approved with independent passing tests"
+                        self._save(store, "checkpoint_intent", iterations, corrections, initial_head, expected_fingerprint, history,
+                                   next_step="checkpoint")
                         checkpoint = self._checkpoint(config, workspace, task, initial_head, expected_fingerprint,
                                                       corrections, final_test, report.status, store.paths.run_dir.name,
                                                       history)
@@ -230,6 +249,8 @@ class Orchestrator:
                         status, reason = WorkflowStatus.BLOCKED, "Reviewer blocked"
                         break
                     problems = _actionable_problems(report, final_test)
+                    self._save(store, "reviewed", iterations, corrections, initial_head, expected_fingerprint, history,
+                               next_step="correction", pending_problems=problems)
                     if not problems:
                         status, reason = WorkflowStatus.BLOCKED, "no actionable application correction"
                         break
@@ -241,6 +262,8 @@ class Orchestrator:
                     corrections += 1
                     history.append({"stage": "correction_requested", "problems": problems})
                     store.event("correction_requested", iteration=iterations + 1, problems=problems)
+                    self._save(store, "correction_running", iterations, corrections, initial_head, expected_fingerprint, history,
+                               next_step="tests", pending_problems=problems)
                     developer_run = self._developer._correct_controlled(task, tuple(problems), project,
                         expected_head=initial_head, expected_fingerprint=expected_fingerprint,
                         model=config.developer_model, timeout_seconds=config.agent_timeout_seconds,
@@ -275,8 +298,175 @@ class Orchestrator:
                                     initial_fingerprint, final_fingerprint, _git_status(project), history,
                                     final_reviewer, final_test, checkpoint)
         store.save_report(report_json)
-        self._save(store, status, iterations, corrections, initial_head, final_fingerprint, history)
+        previous = store.load_state()
+        self._save(store, status, iterations, corrections, initial_head, final_fingerprint, history,
+                   next_step=previous.get("next_step") if isinstance(previous.get("next_step"), str) else None,
+                   interrupted_from=str(previous.get("phase", "")))
         self._announce(f"workflow finished: {status}")
+        return OrchestratorResult(status, reason, duration, iterations, corrections, store.paths,
+                                  final_reviewer.report.status if final_reviewer and final_reviewer.report else None,
+                                  final_test.status if final_test else None, workspace, checkpoint)
+
+    def resume(self, workflow_id: str, *, allow_local_test_execution: bool) -> OrchestratorResult:
+        """Continue a verified worktree workflow from its persisted next step."""
+        started = time.monotonic()
+        plan = ResumeManager(self._runs_dir).inspect(workflow_id)
+        if not allow_local_test_execution:
+            raise ValueError("resuming requires explicit --allow-local-test-execution confirmation")
+        config = _config_from_persistence(plan.config, allow_local_test_execution)
+        store = RunStateStore.open(plan.paths.run_dir)
+        state = plan.state
+        task_text = store.paths.task.read_text(encoding="utf-8")
+        task = load_task(store.paths.task)
+        project, workspace = plan.workspace.workspace_dir, plan.workspace
+        original = workspace.original_project_dir
+        task_path = _workspace_task_path(config.task_path.expanduser().resolve(), original, project)
+        expected_head = str(state["expected_head"])
+        expected_fingerprint = str(state["expected_fingerprint"])
+        iterations, corrections = int(state["iterations"]), int(state["corrections"])
+        history = list(state.get("history", []))
+        protected = dict(state.get("protected_files", {}))
+        self._workspace_context = _workspace_context("worktree", original, workspace)
+        resumes = list(state.get("resume_history", []))
+        resumes.append({"at": datetime.now(UTC).isoformat(), "reason": plan.reason,
+                        "previous_phase": state.get("phase"), "next_step": plan.next_step, "result": "running"})
+        self._persistence_context = {"persistence_format": PERSISTENCE_FORMAT_VERSION, "workflow_id": workflow_id,
+                                     "task_sha256": hashlib.sha256(task_text.encode("utf-8")).hexdigest(),
+                                     "protected_files": protected, "resume_history": resumes}
+        store.event("resume_started", reason=plan.reason, previous_phase=state.get("phase"), next_step=plan.next_step)
+        self._announce(f"workflow resumed: {workflow_id} ({plan.next_step})")
+        final_test = _test_from_event(state.get("last_test_report"))
+        final_reviewer: ReviewerRun | None = None
+        checkpoint: CheckpointReport | None = None
+        status, reason, next_step = WorkflowStatus.FAILED, "resume did not complete", plan.next_step
+        try:
+            with ProjectLock(self._runs_dir / "locks", original):
+                while True:
+                    self._check_timeout(started, config)
+                    if next_step == "tests":
+                        self._save(store, "testing_running", iterations, corrections, expected_head, expected_fingerprint,
+                                   history, next_step="review")
+                        final_test = self._test_runner.run_preset(project, config.test_preset,
+                            allow_local_execution=True, timeout_seconds=config.test_timeout_seconds)
+                        history.append(_test_event(final_test))
+                        if final_test.status in {TestStatus.TIMEOUT, TestStatus.ERROR, TestStatus.UNVERIFIED}:
+                            status, reason = WorkflowStatus.BLOCKED, f"TestRunner {final_test.status}"
+                            break
+                        if final_test.project_fingerprint != expected_fingerprint:
+                            status, reason = WorkflowStatus.FAILED, "project changed while tests were running"
+                            break
+                        expected_fingerprint = self._verify(project, expected_head, task_path, task_text)
+                        store.event("tests_finished", iteration=iterations, status=final_test.status,
+                                    logs=str(final_test.paths.run_dir), resumed=True)
+                        self._save(store, "tested", iterations, corrections, expected_head, expected_fingerprint,
+                                   history, next_step="review")
+                        next_step = "review"
+                    if next_step == "review":
+                        if final_test is None:
+                            raise ValueError("saved test evidence is unavailable for review resume")
+                        if final_test.project_fingerprint != expected_fingerprint:
+                            raise ValueError("saved test evidence is stale")
+                        self._save(store, "review_running", iterations, corrections, expected_head, expected_fingerprint,
+                                   history, next_step="review")
+                        final_reviewer = self._reviewer.review(task, project,
+                            developer_report=_saved_developer_report(state), test_report=final_test, base_ref=config.base_ref,
+                            model=config.reviewer_model, timeout_seconds=config.agent_timeout_seconds)
+                        history.append(_review_event(final_reviewer, task))
+                        store.event("review_finished", iteration=iterations, resumed=True,
+                                    technical_status=final_reviewer.codex_result.status,
+                                    verdict=final_reviewer.report.status if final_reviewer.report else None,
+                                    validation_error=final_reviewer.validation_error,
+                                    logs=str(final_reviewer.codex_result.paths.run_dir))
+                        self._save(store, "reviewed", iterations, corrections, expected_head, expected_fingerprint, history,
+                                   next_step="correction")
+                        _require_agent(final_reviewer.technical_succeeded, "Reviewer failed")
+                        expected_fingerprint = self._verify(project, expected_head, task_path, task_text)
+                        report = final_reviewer.report
+                        if report is None:
+                            raise ValueError(final_reviewer.validation_error or "Reviewer returned no report")
+                        if report.status == "approved" and final_test.status is TestStatus.PASSED:
+                            next_step = "checkpoint"
+                        elif report.status == "blocked":
+                            status, reason = WorkflowStatus.BLOCKED, "Reviewer blocked"
+                            break
+                        else:
+                            problems = _actionable_problems(report, final_test)
+                            self._save(store, "reviewed", iterations, corrections, expected_head, expected_fingerprint,
+                                       history, next_step="correction", pending_problems=problems)
+                            if not problems:
+                                status, reason = WorkflowStatus.BLOCKED, "no actionable application correction"
+                                break
+                            next_step = "correction"
+                    if next_step == "correction":
+                        problems = list(state.get("pending_problems", []))
+                        if not problems:
+                            raise ValueError("saved correction problems are unavailable")
+                        if corrections >= config.max_corrections:
+                            status, reason = WorkflowStatus.MAX_CORRECTIONS_REACHED, "maximum corrections reached"
+                            break
+                        corrections += 1
+                        store.event("correction_requested", iteration=iterations + 1, problems=problems, resumed=True)
+                        self._save(store, "correction_running", iterations, corrections, expected_head, expected_fingerprint,
+                                   history, next_step="tests", pending_problems=problems)
+                        developer_run = self._developer._correct_controlled(task, tuple(problems), project,
+                            expected_head=expected_head, expected_fingerprint=expected_fingerprint,
+                            model=config.developer_model, timeout_seconds=config.agent_timeout_seconds,
+                            protected_paths=tuple(sorted(protected)))
+                        iterations += 1
+                        history.append(_developer_event("correction", developer_run))
+                        _require_agent(developer_run.technical_succeeded, "Developer correction failed")
+                        expected_fingerprint = self._verify(project, expected_head, task_path, task_text)
+                        changed = _protected_test_changes(protected, _protected_test_files(project))
+                        if changed:
+                            history.append({"stage": "protected_files_violation", "paths": changed})
+                            raise ValueError("protected pre-existing tests changed during correction: " + ", ".join(changed))
+                        self._save(store, "corrected", iterations, corrections, expected_head, expected_fingerprint,
+                                   history, next_step="tests")
+                        next_step = "tests"
+                        state = {**state, "pending_problems": []}
+                        continue
+                    if next_step == "checkpoint":
+                        if final_test is None:
+                            final_test = _test_from_event(state.get("last_test_report"))
+                        if final_test is None:
+                            raise ValueError("saved test evidence is unavailable for checkpoint")
+                        self._save(store, "checkpoint_intent", iterations, corrections, expected_head, expected_fingerprint,
+                                   history, next_step="checkpoint")
+                        if plan.existing_checkpoint:
+                            checkpoint = CheckpointReport(CheckpointStatus.CREATED, plan.existing_checkpoint, expected_head,
+                                workspace.workspace_branch, None, (), expected_fingerprint, 0.0)
+                            history.append(_checkpoint_event(checkpoint))
+                            store.event("checkpoint_recovered", commit_hash=plan.existing_checkpoint, resumed=True)
+                        else:
+                            checkpoint = self._checkpoint(config, workspace, task, expected_head, expected_fingerprint,
+                                                          corrections, final_test, "approved", workflow_id, history)
+                        store.event("checkpoint_finished", resumed=True, **_checkpoint_json(checkpoint))
+                        if checkpoint.status is CheckpointStatus.FAILED:
+                            status, reason = WorkflowStatus.FAILED, checkpoint.error_message or "checkpoint failed"
+                        else:
+                            status, reason = WorkflowStatus.SUCCEEDED, "approved with independent passing tests"
+                            expected_head = checkpoint.commit_hash or expected_head
+                        self._save(store, "checkpointed", iterations, corrections, expected_head, expected_fingerprint,
+                                   history)
+                        break
+        except KeyboardInterrupt:
+            status, reason = WorkflowStatus.INTERRUPTED, "interrupted by user"
+        except TimeoutError as exc:
+            status, reason = WorkflowStatus.TIMED_OUT, str(exc)
+        except (ValueError, RuntimeError) as exc:
+            status, reason = WorkflowStatus.FAILED, str(exc)
+        duration = time.monotonic() - started
+        resumes[-1]["result"] = str(status)
+        store.event("resume_finished", status=status, reason=reason)
+        report = _final_report(status, reason, duration, iterations, corrections, config.mode, "worktree", original,
+                               workspace, workspace.base_commit, _git_head(project), str(state.get("expected_fingerprint")),
+                               project_fingerprint(project), _git_status(project), history, final_reviewer, final_test, checkpoint)
+        report["resumes"] = resumes
+        store.save_report(report)
+        previous = store.load_state()
+        self._save(store, status, iterations, corrections, expected_head, project_fingerprint(project), history,
+                   next_step=previous.get("next_step") if isinstance(previous.get("next_step"), str) else None,
+                   interrupted_from=str(previous.get("phase", "")))
         return OrchestratorResult(status, reason, duration, iterations, corrections, store.paths,
                                   final_reviewer.report.status if final_reviewer and final_reviewer.report else None,
                                   final_test.status if final_test else None, workspace, checkpoint)
@@ -293,9 +483,22 @@ class Orchestrator:
             raise TimeoutError("global run timeout reached")
 
     def _save(self, store: RunStateStore, phase: object, iterations: int, corrections: int, head: str,
-              fingerprint: str, history: list[dict[str, object]]) -> None:
-        store.save_state({"phase": str(phase), "iterations": iterations, "corrections": corrections,
+              fingerprint: str, history: list[dict[str, object]], *, next_step: str | None = None,
+              pending_problems: list[str] | None = None, interrupted_from: str | None = None) -> None:
+        last_developer = next((item for item in reversed(history) if item.get("stage") in {"implementation", "correction"}), None)
+        last_tests = next((item for item in reversed(history) if item.get("stage") == "tests"), None)
+        last_review = next((item for item in reversed(history) if item.get("stage") == "review"), None)
+        last_checkpoint = next((item for item in reversed(history) if item.get("stage") == "checkpoint"), None)
+        completed = {"implemented": "developer", "repair_started": "setup", "tested": "tests", "reviewed": "review",
+                     "corrected": "developer", "checkpointed": "checkpoint"}.get(str(phase))
+        store.save_state({"phase": str(phase), "current_step": str(phase), "last_completed_step": completed,
+                          "next_step": next_step, "iterations": iterations, "corrections": corrections,
                           "expected_head": head, "expected_fingerprint": fingerprint, "history": history,
+                          "last_developer_report": last_developer, "last_test_report": last_tests,
+                          "last_reviewer_report": last_review, "checkpoint": last_checkpoint,
+                          "pending_problems": pending_problems or [], "interrupted_from": interrupted_from,
+                          "resume_history": self._persistence_context.get("resume_history", []),
+                          **self._persistence_context,
                           **self._workspace_context})
 
     def _announce(self, message: str) -> None:
@@ -366,7 +569,9 @@ def _developer_event(stage: str, run: DeveloperRun) -> dict[str, object]:
 
 def _test_event(report: TestReport) -> dict[str, object]:
     return {"stage": "tests", "status": str(report.status), "tests_run": report.tests_run,
-            "logs": str(report.paths.run_dir), "exit_code": report.exit_code}
+            "logs": str(report.paths.run_dir), "exit_code": report.exit_code, "command": list(report.command),
+            "duration_seconds": report.duration_seconds, "error_message": report.error_message,
+            "project_fingerprint": report.project_fingerprint}
 
 
 def _checkpoint_event(report: CheckpointReport) -> dict[str, object]:
@@ -422,7 +627,9 @@ def _final_report(status: WorkflowStatus, reason: str, duration: float, iteratio
 
 
 def _config_json(config: OrchestratorConfig, original_project: Path, workspace: WorkspaceInfo | None) -> dict[str, object]:
-    return {"project": str(workspace.workspace_dir if workspace else original_project),
+    return {"persistence_format": PERSISTENCE_FORMAT_VERSION,
+            "workflow_id": None,
+            "project": str(workspace.workspace_dir if workspace else original_project),
             "original_project_dir": str(original_project), "workspace_mode": config.workspace_mode,
             "workspace_dir": str(workspace.workspace_dir) if workspace else None,
             "workspace_branch": workspace.workspace_branch if workspace else None,
@@ -433,6 +640,39 @@ def _config_json(config: OrchestratorConfig, original_project: Path, workspace: 
             "test_timeout_seconds": config.test_timeout_seconds, "run_timeout_seconds": config.run_timeout_seconds,
             "developer_model": config.developer_model, "reviewer_model": config.reviewer_model, "mode": config.mode,
             "checkpoint": config.checkpoint}
+
+
+def _config_from_persistence(value: dict[str, object], allow_local_test_execution: bool) -> OrchestratorConfig:
+    """Recreate only the documented configuration fields; never trust extra JSON."""
+    try:
+        return OrchestratorConfig(Path(str(value["original_project_dir"])), Path(str(value["task"])),
+            str(value["test_preset"]), allow_local_test_execution, max_corrections=int(value["max_corrections"]),
+            agent_timeout_seconds=float(value["agent_timeout_seconds"]),
+            test_timeout_seconds=float(value["test_timeout_seconds"]), run_timeout_seconds=float(value["run_timeout_seconds"]),
+            developer_model=value.get("developer_model") if isinstance(value.get("developer_model"), str) else None,
+            reviewer_model=value.get("reviewer_model") if isinstance(value.get("reviewer_model"), str) else None,
+            mode=str(value["mode"]), workspace_mode="worktree", checkpoint=bool(value.get("checkpoint", False)))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("workflow configuration is incomplete or invalid") from exc
+
+
+def _test_from_event(value: object) -> TestReport | None:
+    if not isinstance(value, dict) or value.get("stage") != "tests":
+        return None
+    try:
+        run_dir = Path(str(value["logs"]))
+        command = tuple(str(item) for item in value.get("command", ()))
+        return TestReport(TestStatus(str(value["status"])), command, value.get("exit_code"), float(value.get("duration_seconds", 0.0)),
+                          value.get("tests_run"), run_dir / "stdout.log", run_dir / "stderr.log", None,
+                          run_dir.name, str(value.get("project_fingerprint", "")),
+                          TestRunPaths(run_dir, run_dir / "stdout.log", run_dir / "stderr.log", run_dir / "report.json"))
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _saved_developer_report(state: dict[str, object]) -> object | None:
+    value = state.get("last_developer_report")
+    return value.get("report") if isinstance(value, dict) else None
 
 
 def _workspace_task_path(task: Path, original: Path, workspace: Path) -> Path:

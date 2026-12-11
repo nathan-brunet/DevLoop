@@ -161,6 +161,23 @@ Chaque exécution globale possède son propre dossier sous `runs/`, avec la copi
 
 L’option `--allow-local-test-execution` conserve les limites de sécurité du TestRunner : les tests locaux ne sont pas isolés et ne doivent pas être lancés sur du code non fiable.
 
+### Reprise d’un workflow worktree
+
+Les workflows worktree disposent d’un état versionné et atomique dans `runs/<workflow-id>/state.json`. La reprise conserve le même identifiant et les journaux existants ; elle n’exécute que l’étape suivante durablement enregistrée.
+
+```powershell
+python -m devloop status workflow-20261211T185719.470088Z-28166fbd
+python -m devloop resume workflow-20261211T185719.470088Z-28166fbd --allow-local-test-execution
+```
+
+`status` est strictement consultatif. `resume` exige de confirmer à nouveau l’exécution locale des tests, même si elle était autorisée lors du lancement. Avant toute reprise, DevLoop vérifie la copie de la tâche, les fichiers de tests protégés, la branche `devloop/<id>`, le HEAD et l’empreinte exacte du worktree. Les preuves TestRunner ne sont réutilisées que si leur empreinte correspond encore.
+
+Une interruption pendant les tests relance les tests, et une interruption pendant une revue ouvre une nouvelle session Reviewer. Une intervention Developer interrompue est volontairement refusée : des modifications partielles peuvent exister et exigent alors une intervention humaine, sans rollback automatique. Une intention de checkpoint est sauvegardée avant le commit ; si le commit existe déjà à la reprise, son parent et son association au workflow sont vérifiés afin de ne jamais créer de doublon.
+
+Les limites configurées (notamment nombre maximal de corrections et timeouts unitaires) sont conservées. Le timeout global est appliqué à chaque tentative de reprise, sans augmenter les autres limites ni remettre à zéro le compteur de corrections ; les consommations précédentes restent dans l’historique consolidé et ne sont pas rejouées.
+
+La reprise ne s’applique pas aux workflows directs, terminés, bloqués par une violation d’intégrité, ayant atteint leur limite de corrections, dont le worktree a disparu ou a été modifié de l’extérieur. Le verrou reste consultatif : notamment sous Windows, DevLoop ne peut pas prouver de façon universelle qu’un ancien processus est mort ; un verrou existant n’est jamais supprimé automatiquement.
+
 ## Smoke tests manuels
 
 Les smoke tests effectuent volontairement une vraie invocation Codex et ne font pas partie des tests unitaires :

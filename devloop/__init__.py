@@ -5,6 +5,7 @@ from .codex_client import CodexClient
 from .checkpoints import CheckpointManager, CheckpointReport, CheckpointStatus
 from .models import CodexRunResult, CodexUsage, RunStatus
 from .orchestrator import Orchestrator, OrchestratorConfig, OrchestratorResult
+from .resume import ResumeManager, ResumePlan
 from .tasks import AcceptanceCriterion, DevelopmentTask, load_task
 from .test_runner import TestReport, TestRunner, TestStatus
 from .workspace import WorkspaceInfo, WorkspaceManager
@@ -28,6 +29,8 @@ __all__ = [
     "Orchestrator",
     "OrchestratorConfig",
     "OrchestratorResult",
+    "ResumeManager",
+    "ResumePlan",
     "TestReport",
     "TestRunner",
     "TestStatus",
