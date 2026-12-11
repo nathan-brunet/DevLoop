@@ -20,6 +20,7 @@ from .resume import PERSISTENCE_FORMAT_VERSION, ResumeManager, ResumePlan
 from .tasks import DevelopmentTask, load_task
 from .test_runner import TestReport, TestRunPaths, TestRunner, TestStatus, project_fingerprint
 from .workspace import WorkspaceInfo, WorkspaceManager
+from .workflow_reports import classify_issues
 
 
 class DeveloperWorkflowAgent(Protocol):
@@ -126,7 +127,8 @@ class Orchestrator:
         task_text = _read_task(task_source)
         task = load_task(task_source)
         store = RunStateStore(self._runs_dir, task_text, _config_json(config, original_project, None))
-        store.update_config({**_config_json(config, original_project, None), "workflow_id": store.paths.run_dir.name})
+        store.update_config({**_config_json(config, original_project, None), "workflow_id": store.paths.run_dir.name,
+                             "created_at": datetime.now(UTC).isoformat()})
         workspace: WorkspaceInfo | None = None
         project = original_project
         task_path = task_source
@@ -155,7 +157,9 @@ class Orchestrator:
             project = validate_target_project(workspace.workspace_dir)
             task_path = _workspace_task_path(task_source, original_project, project)
         self._workspace_context = _workspace_context(config.workspace_mode, original_project, workspace)
-        store.update_config({**_config_json(config, original_project, workspace), "workflow_id": store.paths.run_dir.name})
+        existing_config = store.load_config()
+        store.update_config({**_config_json(config, original_project, workspace), "workflow_id": store.paths.run_dir.name,
+                             "created_at": existing_config.get("created_at")})
         initial_head, initial_fingerprint = _git_head(project), project_fingerprint(project)
         base_initial_head = initial_head
         protected_tests = _protected_test_files(project) if config.mode == "repair" else None
@@ -165,6 +169,8 @@ class Orchestrator:
             "task_sha256": hashlib.sha256(task_text.encode("utf-8")).hexdigest(),
             "protected_files": protected_tests or {},
             "resume_history": [],
+            "initial_head": initial_head, "initial_fingerprint": initial_fingerprint,
+            "active_duration_seconds": 0.0,
         }
         iterations = corrections = 0
         history: list[dict[str, object]] = []
@@ -297,7 +303,11 @@ class Orchestrator:
                                     original_project, workspace, base_initial_head, _git_head(project),
                                     initial_fingerprint, final_fingerprint, _git_status(project), history,
                                     final_reviewer, final_test, checkpoint)
+        report_json["attempt_duration_seconds"] = duration
+        report_json["active_duration_seconds"] = duration
+        report_json["calendar_duration_seconds"] = duration
         store.save_report(report_json)
+        self._persistence_context["active_duration_seconds"] = duration
         previous = store.load_state()
         self._save(store, status, iterations, corrections, initial_head, final_fingerprint, history,
                    next_step=previous.get("next_step") if isinstance(previous.get("next_step"), str) else None,
@@ -332,7 +342,10 @@ class Orchestrator:
                         "previous_phase": state.get("phase"), "next_step": plan.next_step, "result": "running"})
         self._persistence_context = {"persistence_format": PERSISTENCE_FORMAT_VERSION, "workflow_id": workflow_id,
                                      "task_sha256": hashlib.sha256(task_text.encode("utf-8")).hexdigest(),
-                                     "protected_files": protected, "resume_history": resumes}
+                                     "protected_files": protected, "resume_history": resumes,
+                                     "initial_head": state.get("initial_head", workspace.base_commit),
+                                     "initial_fingerprint": state.get("initial_fingerprint", state.get("expected_fingerprint")),
+                                     "active_duration_seconds": float(state.get("active_duration_seconds", 0.0))}
         store.event("resume_started", reason=plan.reason, previous_phase=state.get("phase"), next_step=plan.next_step)
         self._announce(f"workflow resumed: {workflow_id} ({plan.next_step})")
         final_test = _test_from_event(state.get("last_test_report"))
@@ -459,9 +472,13 @@ class Orchestrator:
         resumes[-1]["result"] = str(status)
         store.event("resume_finished", status=status, reason=reason)
         report = _final_report(status, reason, duration, iterations, corrections, config.mode, "worktree", original,
-                               workspace, workspace.base_commit, _git_head(project), str(state.get("expected_fingerprint")),
+                               workspace, str(state.get("initial_head", workspace.base_commit)), _git_head(project), str(state.get("initial_fingerprint", state.get("expected_fingerprint"))),
                                project_fingerprint(project), _git_status(project), history, final_reviewer, final_test, checkpoint)
         report["resumes"] = resumes
+        report["attempt_duration_seconds"] = duration
+        report["active_duration_seconds"] = float(state.get("active_duration_seconds", 0.0)) + duration
+        report["calendar_duration_seconds"] = _calendar_duration(plan.config.get("created_at"), report["active_duration_seconds"])
+        self._persistence_context["active_duration_seconds"] = report["active_duration_seconds"]
         store.save_report(report)
         previous = store.load_state()
         self._save(store, status, iterations, corrections, expected_head, project_fingerprint(project), history,
@@ -491,13 +508,17 @@ class Orchestrator:
         last_checkpoint = next((item for item in reversed(history) if item.get("stage") == "checkpoint"), None)
         completed = {"implemented": "developer", "repair_started": "setup", "tested": "tests", "reviewed": "review",
                      "corrected": "developer", "checkpointed": "checkpoint"}.get(str(phase))
-        store.save_state({"phase": str(phase), "current_step": str(phase), "last_completed_step": completed,
+        active = float(self._persistence_context.get("active_duration_seconds", 0.0))
+        store.save_state({"phase": str(phase), "current_step": str(phase), "last_completed_step": completed or (history[-1].get("stage") if history else None),
                           "next_step": next_step, "iterations": iterations, "corrections": corrections,
                           "expected_head": head, "expected_fingerprint": fingerprint, "history": history,
                           "last_developer_report": last_developer, "last_test_report": last_tests,
                           "last_reviewer_report": last_review, "checkpoint": last_checkpoint,
                           "pending_problems": pending_problems or [], "interrupted_from": interrupted_from,
                           "resume_history": self._persistence_context.get("resume_history", []),
+                          "initial_head": self._persistence_context.get("initial_head", head),
+                          "initial_fingerprint": self._persistence_context.get("initial_fingerprint", fingerprint),
+                          "active_duration_seconds": active,
                           **self._persistence_context,
                           **self._workspace_context})
 
@@ -606,6 +627,7 @@ def _final_report(status: WorkflowStatus, reason: str, duration: float, iteratio
     usage_rows = [item["usage"] for item in history if "usage" in item]
     usage = {key: (sum(row[key] for row in usage_rows if row[key] is not None) if any(row[key] is not None for row in usage_rows) else None)
              for key in ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens")}
+    resolved_issues, unresolved_issues = classify_issues(history)
     return {"status": status, "reason": reason, "mode": mode, "workspace_mode": workspace_mode,
             "original_project_dir": str(original_project), "workspace_dir": str(workspace.workspace_dir) if workspace else None,
             "workspace_branch": workspace.workspace_branch if workspace else None,
@@ -619,8 +641,8 @@ def _final_report(status: WorkflowStatus, reason: str, duration: float, iteratio
             "last_test_status": tests.status if tests else None, "initial_head": initial_head, "final_head": final_head,
             "initial_fingerprint": initial_fingerprint, "final_fingerprint": final_fingerprint,
             "final_git_status": final_status,
-            "unresolved_issues": ([issue.description for issue in reviewer.report.issues] if reviewer and reviewer.report else []),
-            "resolved_issues": [],
+            "unresolved_issues": unresolved_issues,
+            "resolved_issues": resolved_issues,
             "protected_files_modified": [path for item in history if item["stage"] == "protected_files_violation"
                                          for path in item["paths"]],
             "checkpoint": _checkpoint_json(checkpoint)}
@@ -673,6 +695,12 @@ def _test_from_event(value: object) -> TestReport | None:
 def _saved_developer_report(state: dict[str, object]) -> object | None:
     value = state.get("last_developer_report")
     return value.get("report") if isinstance(value, dict) else None
+
+def _calendar_duration(value: object, fallback: float) -> float:
+    if isinstance(value, str):
+        try: return max(0.0, (datetime.now(UTC) - datetime.fromisoformat(value)).total_seconds())
+        except ValueError: pass
+    return fallback
 
 
 def _workspace_task_path(task: Path, original: Path, workspace: Path) -> Path:

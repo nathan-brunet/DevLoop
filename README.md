@@ -178,6 +178,22 @@ Les limites configurées (notamment nombre maximal de corrections et timeouts un
 
 La reprise ne s’applique pas aux workflows directs, terminés, bloqués par une violation d’intégrité, ayant atteint leur limite de corrections, dont le worktree a disparu ou a été modifié de l’extérieur. Le verrou reste consultatif : notamment sous Windows, DevLoop ne peut pas prouver de façon universelle qu’un ancien processus est mort ; un verrou existant n’est jamais supprimé automatiquement.
 
+### Consultation et progression
+
+`list`, `status` et `report` sont strictement consultatifs : ils lisent les artefacts UTF-8 existants, tolèrent les rapports anciens ou incomplets et ne lancent ni agent, ni test, ni commande Git modifiante.
+
+```powershell
+python -m devloop list --status succeeded
+python -m devloop list --project Playground
+python -m devloop status workflow-<id>
+python -m devloop report workflow-<id>
+python -m devloop report workflow-<id> --json
+```
+
+`run --verbose` et `resume --verbose` conservent le même comportement déterministe ; les étapes importantes sont toujours affichées avec leur durée écoulée. Le client Codex peut transmettre, à un consommateur programmatique, les événements JSONL réellement reçus pendant le sous-processus. Les journaux JSONL bruts restent intacts ; les événements malformés ou inconnus sont ignorés, et aucune chaîne de raisonnement, prompt complet ou secret n’est affiché par défaut.
+
+Les rapports récents distinguent `attempt_duration_seconds`, `active_duration_seconds` et `calendar_duration_seconds`. Les anciens rapports restent lisibles et conservent leur unique `duration_seconds` historique. Les identifiants `DL-ISSUE-###` sont gérés par DevLoop à partir des preuves d’une revue : ils ne dépendent pas des identifiants locaux du Reviewer. L’absence ultérieure d’un problème ne le marque pas automatiquement comme résolu ; son état reste incertain sans preuve explicite.
+
 ## Smoke tests manuels
 
 Les smoke tests effectuent volontairement une vraie invocation Codex et ne font pas partie des tests unitaires :

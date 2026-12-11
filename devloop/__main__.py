@@ -9,11 +9,12 @@ from pathlib import Path
 from .agents.developer import DeveloperAgent
 from .agents.reviewer import ReviewerAgent
 from .codex_client import CodexClient
-from .models import RunStatus
+from .models import CodexEvent, RunStatus
 from .orchestrator import Orchestrator, OrchestratorConfig, WorkflowStatus
 from .resume import ResumeManager
 from .tasks import load_task
 from .test_runner import TestRunner
+from .workflow_reports import list_workflows, load_json
 
 SMOKE_PROMPT = "Reply with exactly DEVLOOP_OK and no other text."
 SMOKE_JSON_SCHEMA = {
@@ -75,12 +76,20 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--run-timeout", type=float, default=1800.0)
     run.add_argument("--developer-model")
     run.add_argument("--reviewer-model")
+    run.add_argument("--verbose", action="store_true")
     resume = subcommands.add_parser("resume", help="resume a verified interrupted worktree workflow")
     resume.add_argument("workflow_id", help="workflow directory identifier")
     resume.add_argument("--allow-local-test-execution", action="store_true",
                         help="explicitly reconfirm execution of trusted local tests")
+    resume.add_argument("--verbose", action="store_true")
     status = subcommands.add_parser("status", help="inspect persisted workflow state without modifying it")
     status.add_argument("workflow_id", help="workflow directory identifier")
+    listing = subcommands.add_parser("list", help="list persisted workflows without modifying them")
+    listing.add_argument("--status")
+    listing.add_argument("--project")
+    report = subcommands.add_parser("report", help="display a persisted workflow report")
+    report.add_argument("workflow_id")
+    report.add_argument("--json", action="store_true")
     return parser
 
 
@@ -193,8 +202,9 @@ def main(argv: list[str] | None = None) -> int:
                                     test_timeout_seconds=args.test_timeout, run_timeout_seconds=args.run_timeout,
                                     developer_model=args.developer_model, reviewer_model=args.reviewer_model,
                                     mode=args.mode, workspace_mode=args.workspace, checkpoint=args.checkpoint)
-        orchestrator = Orchestrator(DeveloperAgent(CodexClient()), ReviewerAgent(CodexClient()), TestRunner(),
-                                    progress=lambda message: print(f"[DevLoop] {message}"))
+        sink = _verbose_event if args.verbose else None
+        orchestrator = Orchestrator(DeveloperAgent(CodexClient(event_sink=sink)), ReviewerAgent(CodexClient(event_sink=sink)), TestRunner(),
+                                    progress=_progress(args.verbose))
         try:
             result = orchestrator.run(config)
         except ValueError as exc:
@@ -220,14 +230,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Workflow : {plan.workflow_id}")
         print(f"Workspace : {plan.workspace.workspace_dir}")
         print(f"Branche : {plan.workspace.workspace_branch}")
-        print(f"Dernière étape : {plan.state.get('last_completed_step')}")
+        print(f"Dernière étape : {plan.state.get('last_completed_step') or plan.state.get('current_step') or plan.state.get('phase')}")
         print(f"Étape de reprise : {plan.next_step}")
         print(f"Corrections : {plan.state.get('corrections')}")
         print("Éligible à la reprise : oui")
         return 0
     if args.command == "resume":
-        orchestrator = Orchestrator(DeveloperAgent(CodexClient()), ReviewerAgent(CodexClient()), TestRunner(),
-                                    progress=lambda message: print(f"[DevLoop] {message}"))
+        sink = _verbose_event if args.verbose else None
+        orchestrator = Orchestrator(DeveloperAgent(CodexClient(event_sink=sink)), ReviewerAgent(CodexClient(event_sink=sink)), TestRunner(),
+                                    progress=_progress(args.verbose))
         try:
             result = orchestrator.resume(args.workflow_id, allow_local_test_execution=args.allow_local_test_execution)
         except ValueError as exc:
@@ -240,8 +251,26 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Statut global : {result.status}")
         print(f"Motif : {result.reason}")
         print(f"Corrections : {result.corrections}")
+        if result.checkpoint:
+            print(f"Checkpoint : {result.checkpoint.status} {result.checkpoint.commit_hash or ''}")
         print(f"Logs globaux : {result.paths.run_dir}")
         return 0 if result.status is WorkflowStatus.SUCCEEDED else 1
+    if args.command == "list":
+        for item in list_workflows(Path(__file__).resolve().parents[1] / "runs", status=args.status, project=args.project):
+            print(f"{item.workflow_id} | {item.status or 'inconnu'} | {item.mode or '-'} | corrections={item.corrections} | checkpoint={item.checkpoint or '-'} | reprise={'oui' if item.resume_eligible else 'non'} | {item.project or '-'}")
+        return 0
+    if args.command == "report":
+        root = Path(__file__).resolve().parents[1] / "runs" / args.workflow_id
+        payload = load_json(root / "report.json") or load_json(root / "state.json")
+        if payload is None:
+            print("Rapport indisponible ou corrompu."); return 1
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2)); return 0
+        print(f"Workflow : {args.workflow_id}\nStatut : {payload.get('status', payload.get('phase', 'inconnu'))}\nMotif : {payload.get('reason', '-')}")
+        print(f"Durée active : {payload.get('active_duration_seconds', payload.get('duration_seconds', 'inconnue'))}")
+        checkpoint=payload.get('checkpoint')
+        if isinstance(checkpoint,dict): print(f"Checkpoint : {checkpoint.get('status')} {checkpoint.get('commit_hash') or ''}")
+        return 0
     return 2
 
 
@@ -253,6 +282,19 @@ def _load_developer_report(path: Path) -> dict[str, object]:
     if not isinstance(value, dict):
         raise ValueError("developer report must be a JSON object")
     return value
+
+def _progress(verbose: bool):
+    started = __import__('time').monotonic()
+    def emit(message: str) -> None:
+        print(f"[DevLoop +{__import__('time').monotonic()-started:.1f}s] {message}")
+    return emit
+
+def _verbose_event(event: CodexEvent) -> None:
+    """Expose only type and short non-control text, never raw event payloads."""
+    item = event.payload.get("item")
+    kind = item.get("type") if isinstance(item, dict) else None
+    label = f" ({kind})" if isinstance(kind, str) else ""
+    print(f"[Codex] {event.event_type}{label}")
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 from .config import JsonValue
 
 
@@ -43,6 +44,14 @@ class CodexUsage:
     cache_write_input_tokens: int | None = None
     output_tokens: int | None = None
     reasoning_output_tokens: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CodexEvent:
+    """A sanitized observable Codex JSONL event; raw JSONL remains on disk."""
+    event_type: str
+    payload: dict[str, Any]
+    raw: str
 
 
 @dataclass(frozen=True, slots=True)

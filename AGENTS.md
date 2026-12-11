@@ -18,3 +18,4 @@
 - Worktree runs use a dedicated `devloop/<run-id>` branch under DevLoop-managed `workspaces/`; never remove, force-update, merge, or push these workspaces automatically.
 - Checkpoints are orchestrator-only commits for approved worktrees. Disable hooks and commit signing for deterministic checkpoints, never invent Git identity, and never stage ignored, sensitive, or agent-declared paths blindly.
 - Resume is worktree-only and must validate the durable state, task, protected files, branch, HEAD and project fingerprint before any action. Never resume an interrupted Developer operation, recreate a missing worktree, remove a lock, or create a duplicate checkpoint.
+- Observable progress is sanitized and optional: preserve raw JSONL, do not expose prompts, reasoning, credentials, or untrusted control characters by default; read-only workflow commands never launch agents or tests.

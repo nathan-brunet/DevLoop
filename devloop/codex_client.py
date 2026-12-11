@@ -9,21 +9,23 @@ import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
+import threading
 
 from jsonschema.validators import validator_for
 from jsonschema.exceptions import SchemaError
 
 from .config import CodexRunConfig, JsonValue
-from .models import CodexRunResult, CodexUsage, RunPaths, RunStatus
+from .models import CodexEvent, CodexRunResult, CodexUsage, RunPaths, RunStatus
 
 
 class CodexClient:
     """Run ``codex exec`` without a shell and retain an audit trail per run."""
 
-    def __init__(self, executable: str | None = None) -> None:
+    def __init__(self, executable: str | None = None, *, event_sink: Callable[[CodexEvent], None] | None = None) -> None:
         # The .cmd shim avoids PowerShell's script execution restrictions on Windows.
         self.executable = executable or ("codex.cmd" if os.name == "nt" else "codex")
+        self._event_sink = event_sink
 
     def run(
         self,
@@ -35,6 +37,7 @@ class CodexClient:
         model: str | None = None,
         runs_dir: Path | str | None = None,
         output_schema: Mapping[str, JsonValue] | None = None,
+        event_sink: Callable[[CodexEvent], None] | None = None,
     ) -> CodexRunResult:
         """Execute a prompt and return a result even for expected failures.
 
@@ -50,9 +53,9 @@ class CodexClient:
             runs_dir=Path(runs_dir) if runs_dir is not None else None,
             output_schema=output_schema,
         )
-        return self._execute(config)
+        return self._execute(config, event_sink or self._event_sink)
 
-    def _execute(self, config: CodexRunConfig) -> CodexRunResult:
+    def _execute(self, config: CodexRunConfig, event_sink: Callable[[CodexEvent], None] | None = None) -> CodexRunResult:
         project_dir = config.project_dir.resolve()
         base_runs_dir = (config.runs_dir or project_dir / "runs").resolve()
         run_dir = base_runs_dir / self._run_id()
@@ -93,7 +96,8 @@ class CodexClient:
         error_message: str | None = None
 
         try:
-            completed = subprocess.run(
+            if event_sink is None:
+                completed = subprocess.run(
                 command,
                 input=config.prompt,
                 text=True,
@@ -103,10 +107,12 @@ class CodexClient:
                 cwd=project_dir,
                 timeout=config.timeout_seconds,
                 check=False,
-            )
-            exit_code = completed.returncode
-            stdout = completed.stdout or ""
-            stderr = completed.stderr or ""
+                )
+                exit_code = completed.returncode
+                stdout = completed.stdout or ""
+                stderr = completed.stderr or ""
+            else:
+                exit_code, stdout, stderr = self._stream(command, config, project_dir, paths.events, paths.stderr, event_sink)
             if exit_code != 0:
                 status = RunStatus.CODEX_ERROR
                 error_message = f"Codex exited with code {exit_code}."
@@ -120,8 +126,9 @@ class CodexClient:
             error_message = f"Codex timed out after {config.timeout_seconds:g} seconds."
 
         duration = time.monotonic() - started
-        paths.events.write_text(stdout, encoding="utf-8")
-        paths.stderr.write_text(stderr, encoding="utf-8")
+        if event_sink is None:
+            paths.events.write_text(stdout, encoding="utf-8")
+            paths.stderr.write_text(stderr, encoding="utf-8")
         final_response = self._read_response(paths.response)
         usage, thread_id = self._usage_from_events(stdout)
         structured_response: JsonValue | None = None
@@ -146,6 +153,46 @@ class CodexClient:
         )
         self._write_metadata(result, config, command)
         return result
+
+    @staticmethod
+    def _stream(command: list[str], config: CodexRunConfig, project: Path, events_path: Path, stderr_path: Path,
+                sink: Callable[[CodexEvent], None]) -> tuple[int, str, str]:
+        """Drain both pipes concurrently; notification failure never affects Codex."""
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   text=True, encoding="utf-8", errors="replace", cwd=project)
+        assert process.stdin and process.stdout and process.stderr
+        process.stdin.write(config.prompt)
+        process.stdin.close()
+        out: list[str] = []
+        err: list[str] = []
+        def drain(handle: Any, target: list[str], path: Path, notify: bool) -> None:
+            with path.open("a", encoding="utf-8") as saved:
+                for line in iter(handle.readline, ""):
+                    target.append(line); saved.write(line); saved.flush()
+                    if notify:
+                        CodexClient._notify(sink, line)
+        threads = [threading.Thread(target=drain, args=(process.stdout, out, events_path, True)),
+                   threading.Thread(target=drain, args=(process.stderr, err, stderr_path, False))]
+        for thread in threads: thread.start()
+        try:
+            code = process.wait(timeout=config.timeout_seconds)
+        except subprocess.TimeoutExpired:
+            process.kill(); code = process.wait()
+            raise subprocess.TimeoutExpired(command, config.timeout_seconds, "".join(out), "".join(err))
+        finally:
+            for thread in threads: thread.join()
+        return code, "".join(out), "".join(err)
+
+    @staticmethod
+    def _notify(sink: Callable[[CodexEvent], None], line: str) -> None:
+        try:
+            payload = json.loads(line)
+            if not isinstance(payload, dict): return
+            event_type = payload.get("type")
+            if not isinstance(event_type, str): return
+            sink(CodexEvent(event_type, payload, line.rstrip("\r\n")))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return
 
     def _command(
         self,
