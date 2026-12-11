@@ -49,9 +49,9 @@ def classify_issues(steps: list[dict[str, Any]]) -> tuple[list[dict[str,Any]],li
     history=issue_history(steps); unresolved=[]; resolved=[]
     last_review=max((i for i,s in enumerate(steps) if s.get("stage")=="review"), default=-1)
     for stable,occurrences in history.items():
-        item={"id":stable,"history":occurrences,"status":"resolution_uncertain"}
-        if occurrences[-1]["review_index"]==last_review: unresolved.append(item)
-        else: unresolved.append(item) # Absence is evidence of neither resolution nor disappearance.
+        current = occurrences[-1]["review_index"] == last_review
+        item={"id":stable,"history":occurrences,"status":"open" if current and occurrences[-1].get("blocking") else "resolution_uncertain"}
+        unresolved.append(item) # Absence is evidence of neither resolution nor disappearance.
     return resolved,unresolved
 
 def _eligible(state:dict[str,Any],config:dict[str,Any])->bool|None:

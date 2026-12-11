@@ -54,9 +54,9 @@ class DeveloperAgent:
         self._runs_dir = Path(runs_dir) if runs_dir is not None else _default_runs_dir()
 
     def implement(self, task: DevelopmentTask, project_dir: Path | str, *, model: str | None = None,
-                  timeout_seconds: float = 300.0) -> DeveloperRun:
+                  timeout_seconds: float = 300.0, reasoning_effort: str | None = None) -> DeveloperRun:
         return self._run(task, project_dir, template="developer.md", problems=(), model=model,
-                         timeout_seconds=timeout_seconds)
+                         timeout_seconds=timeout_seconds, reasoning_effort=reasoning_effort)
 
     def correct(self, task: DevelopmentTask, problems: tuple[str, ...] | list[str], project_dir: Path | str, *,
                 model: str | None = None, timeout_seconds: float = 300.0) -> DeveloperRun:
@@ -68,6 +68,7 @@ class DeveloperAgent:
     def _correct_controlled(
         self, task: DevelopmentTask, problems: tuple[str, ...], project_dir: Path | str, *, expected_head: str,
         expected_fingerprint: str, protected_paths: tuple[str, ...], model: str | None, timeout_seconds: float,
+        reasoning_effort: str | None = None,
     ) -> DeveloperRun:
         """Internal orchestrator-only correction for a verified dirty target."""
         project = validate_git_target_project(project_dir, require_clean=False)
@@ -75,16 +76,16 @@ class DeveloperAgent:
             raise ValueError("controlled correction target changed unexpectedly")
         prompt = self._build_prompt(task, "correction.md", problems, protected_paths)
         result = self._client.run(prompt, project, sandbox="workspace-write", timeout_seconds=timeout_seconds,
-                                  model=model, runs_dir=self._runs_dir, output_schema=developer_schema())
+                                  model=model, reasoning_effort=reasoning_effort, runs_dir=self._runs_dir, output_schema=developer_schema())
         report = _report_from_response(result.structured_response) if result.status is RunStatus.SUCCEEDED else None
         return DeveloperRun(result, report)
 
     def _run(self, task: DevelopmentTask, project_dir: Path | str, *, template: str, problems: tuple[str, ...],
-             model: str | None, timeout_seconds: float) -> DeveloperRun:
+             model: str | None, timeout_seconds: float, reasoning_effort: str | None = None) -> DeveloperRun:
         project = validate_target_project(project_dir)
         prompt = self._build_prompt(task, template, problems)
         result = self._client.run(prompt, project, sandbox="workspace-write", timeout_seconds=timeout_seconds,
-                                  model=model, runs_dir=self._runs_dir, output_schema=developer_schema())
+                                  model=model, reasoning_effort=reasoning_effort, runs_dir=self._runs_dir, output_schema=developer_schema())
         report = _report_from_response(result.structured_response) if result.status is RunStatus.SUCCEEDED else None
         return DeveloperRun(result, report)
 

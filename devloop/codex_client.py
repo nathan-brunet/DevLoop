@@ -35,6 +35,7 @@ class CodexClient:
         sandbox: str = "workspace-write",
         timeout_seconds: float = 300.0,
         model: str | None = None,
+        reasoning_effort: str | None = None,
         runs_dir: Path | str | None = None,
         output_schema: Mapping[str, JsonValue] | None = None,
         event_sink: Callable[[CodexEvent], None] | None = None,
@@ -50,6 +51,7 @@ class CodexClient:
             sandbox=sandbox,
             timeout_seconds=timeout_seconds,
             model=model,
+            reasoning_effort=reasoning_effort,
             runs_dir=Path(runs_dir) if runs_dir is not None else None,
             output_schema=output_schema,
         )
@@ -218,6 +220,8 @@ class CodexClient:
         ]
         if config.model is not None:
             command.extend(["--model", config.model])
+        if config.reasoning_effort is not None:
+            command.extend(["--config", f'model_reasoning_effort="{config.reasoning_effort}"'])
         if output_schema_path is not None:
             command.extend(["--output-schema", str(output_schema_path)])
         command.append("-")
@@ -327,6 +331,7 @@ class CodexClient:
             "sandbox": config.sandbox,
             "timeout_seconds": config.timeout_seconds,
             "model": config.model,
+            "reasoning_effort": config.reasoning_effort,
             "project_dir": str(config.project_dir.resolve()),
             "command": list(command),
             "files": {

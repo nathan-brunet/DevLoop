@@ -194,6 +194,26 @@ python -m devloop report workflow-<id> --json
 
 Les rapports récents distinguent `attempt_duration_seconds`, `active_duration_seconds` et `calendar_duration_seconds`. Les anciens rapports restent lisibles et conservent leur unique `duration_seconds` historique. Les identifiants `DL-ISSUE-###` sont gérés par DevLoop à partir des preuves d’une revue : ils ne dépendent pas des identifiants locaux du Reviewer. L’absence ultérieure d’un problème ne le marque pas automatiquement comme résolu ; son état reste incertain sans preuve explicite.
 
+### Budgets locaux Codex
+
+`run` accepte `--max-agent-calls`, `--max-input-tokens` et `--max-output-tokens`. Ce sont des seuils locaux vérifiés avant chaque nouvelle intervention Developer ou Reviewer. Une intervention déjà lancée peut les dépasser ; elle est tout de même comptabilisée et le workflow s’arrête avant l’appel suivant avec le statut `budget_exhausted`.
+
+```powershell
+python -m devloop run --project ../project --task ../project/TASK.md --test-preset python-unittest --allow-local-test-execution --max-agent-calls 4 --max-input-tokens 200000 --max-output-tokens 20000
+```
+
+Les compteurs sont uniquement ceux réellement rapportés par Codex. Les entrées cache sont distinguées des entrées hors cache, et le raisonnement n’est pas ajouté aux sorties. Des compteurs absents restent inconnus : ils ne sont jamais estimés et ces chiffres ne représentent pas un quota ChatGPT ou Codex exact.
+
+Pour reprendre un workflow `budget_exhausted`, confirmez les tests locaux et fournissez un plafond cumulé plus élevé pour la limite bloquante ; les compteurs précédents ne sont jamais remis à zéro.
+
+```powershell
+python -m devloop resume workflow-<id> --allow-local-test-execution --max-agent-calls 3
+```
+
+Un ancien échec précisément identifié comme `saved correction problems are unavailable` peut être repris uniquement si le dernier rapport Reviewer persistant est valide, `changes_required`, contient des problèmes bloquants complets et que les preuves TestRunner restent cohérentes avec l’empreinte du worktree. DevLoop reconstruit alors les instructions de correction de façon déterministe ; les autres workflows `failed` restent refusés.
+
+La version locale de Codex expose `model_reasoning_effort` via `--config`. DevLoop accepte donc `--developer-effort` et `--reviewer-effort` sans imposer de niveau prédéfini ; fournissez uniquement une valeur supportée par votre Codex local.
+
 ## Smoke tests manuels
 
 Les smoke tests effectuent volontairement une vraie invocation Codex et ne font pas partie des tests unitaires :

@@ -19,6 +19,7 @@ class WorkflowStatus(StrEnum):
     MAX_CORRECTIONS_REACHED = "max_corrections_reached"
     TIMED_OUT = "timed_out"
     INTERRUPTED = "interrupted"
+    BUDGET_EXHAUSTED = "budget_exhausted"
 
 
 @dataclass(frozen=True, slots=True)

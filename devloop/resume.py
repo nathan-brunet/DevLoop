@@ -73,9 +73,10 @@ class ResumeManager:
         expected_fingerprint = state.get("expected_fingerprint")
         if not isinstance(expected_fingerprint, str) or project_fingerprint(workspace.workspace_dir) != expected_fingerprint:
             raise ValueError("workspace changed outside the workflow")
+        recovery_failed = phase == str(WorkflowStatus.FAILED) and _recoverable_missing_problems(store)
         if phase in {str(WorkflowStatus.SUCCEEDED), str(WorkflowStatus.BLOCKED), str(WorkflowStatus.FAILED),
                      str(WorkflowStatus.MAX_CORRECTIONS_REACHED), "integrity_failed", "checkpointed"}:
-            raise ValueError("workflow is already terminal or cannot be safely resumed")
+            if not recovery_failed: raise ValueError("workflow is already terminal or cannot be safely resumed")
         if phase in {"implementation_running", "correction_running"}:
             raise ValueError("Developer operation was interrupted; its partial work requires human intervention")
         next_step = _next_step(phase, state)
@@ -142,6 +143,11 @@ def _digest(value: str | bytes) -> str:
 
 
 def _next_step(phase: str, state: dict[str, Any]) -> str:
+    if phase == "failed" and state.get("next_step") == "correction": return "correction"
+    if phase == "budget_exhausted":
+        explicit = state.get("next_step")
+        if explicit in {"tests", "review", "correction", "checkpoint"}: return str(explicit)
+        raise ValueError("budget-exhausted workflow has no resumable step")
     if phase == "testing_running":
         return "tests"
     if phase == "review_running":
@@ -158,3 +164,7 @@ def _next_step(phase: str, state: dict[str, Any]) -> str:
     if phase == "checkpoint_intent":
         return "checkpoint"
     raise ValueError("workflow phase cannot be resumed safely")
+
+def _recoverable_missing_problems(store: RunStateStore) -> bool:
+    report = store._load_json(store.paths.report, "workflow report") if store.paths.report.is_file() else None
+    return bool(isinstance(report, dict) and report.get("reason") == "saved correction problems are unavailable")

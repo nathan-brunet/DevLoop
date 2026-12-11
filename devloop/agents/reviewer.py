@@ -80,6 +80,7 @@ class ReviewerAgent:
         base_ref: str = "HEAD",
         model: str | None = None,
         timeout_seconds: float = 300.0,
+        reasoning_effort: str | None = None,
     ) -> ReviewerRun:
         if not base_ref.strip():
             raise ValueError("base_ref must not be empty")
@@ -89,7 +90,7 @@ class ReviewerAgent:
         prompt = self._build_prompt(task, developer_report, test_report, base_ref)
         result = self._client.run(
             prompt, project, sandbox="read-only", timeout_seconds=timeout_seconds, model=model,
-            runs_dir=self._runs_dir, output_schema=reviewer_schema(),
+            runs_dir=self._runs_dir, output_schema=reviewer_schema(), reasoning_effort=reasoning_effort,
         )
         if result.status is not RunStatus.SUCCEEDED:
             return ReviewerRun(result, None)

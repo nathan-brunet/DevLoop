@@ -76,12 +76,20 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--run-timeout", type=float, default=1800.0)
     run.add_argument("--developer-model")
     run.add_argument("--reviewer-model")
+    run.add_argument("--developer-effort")
+    run.add_argument("--reviewer-effort")
+    run.add_argument("--max-agent-calls", type=int)
+    run.add_argument("--max-input-tokens", type=int)
+    run.add_argument("--max-output-tokens", type=int)
     run.add_argument("--verbose", action="store_true")
     resume = subcommands.add_parser("resume", help="resume a verified interrupted worktree workflow")
     resume.add_argument("workflow_id", help="workflow directory identifier")
     resume.add_argument("--allow-local-test-execution", action="store_true",
                         help="explicitly reconfirm execution of trusted local tests")
     resume.add_argument("--verbose", action="store_true")
+    resume.add_argument("--max-agent-calls", type=int)
+    resume.add_argument("--max-input-tokens", type=int)
+    resume.add_argument("--max-output-tokens", type=int)
     status = subcommands.add_parser("status", help="inspect persisted workflow state without modifying it")
     status.add_argument("workflow_id", help="workflow directory identifier")
     listing = subcommands.add_parser("list", help="list persisted workflows without modifying them")
@@ -201,7 +209,10 @@ def main(argv: list[str] | None = None) -> int:
                                     max_corrections=args.max_corrections, agent_timeout_seconds=args.timeout,
                                     test_timeout_seconds=args.test_timeout, run_timeout_seconds=args.run_timeout,
                                     developer_model=args.developer_model, reviewer_model=args.reviewer_model,
-                                    mode=args.mode, workspace_mode=args.workspace, checkpoint=args.checkpoint)
+                                    developer_effort=args.developer_effort, reviewer_effort=args.reviewer_effort,
+                                    mode=args.mode, workspace_mode=args.workspace, checkpoint=args.checkpoint,
+                                    max_agent_calls=args.max_agent_calls, max_input_tokens=args.max_input_tokens,
+                                    max_output_tokens=args.max_output_tokens)
         sink = _verbose_event if args.verbose else None
         orchestrator = Orchestrator(DeveloperAgent(CodexClient(event_sink=sink)), ReviewerAgent(CodexClient(event_sink=sink)), TestRunner(),
                                     progress=_progress(args.verbose))
@@ -240,7 +251,9 @@ def main(argv: list[str] | None = None) -> int:
         orchestrator = Orchestrator(DeveloperAgent(CodexClient(event_sink=sink)), ReviewerAgent(CodexClient(event_sink=sink)), TestRunner(),
                                     progress=_progress(args.verbose))
         try:
-            result = orchestrator.resume(args.workflow_id, allow_local_test_execution=args.allow_local_test_execution)
+            result = orchestrator.resume(args.workflow_id, allow_local_test_execution=args.allow_local_test_execution,
+                max_agent_calls=args.max_agent_calls, max_input_tokens=args.max_input_tokens,
+                max_output_tokens=args.max_output_tokens)
         except ValueError as exc:
             print(f"Reprise refusée : {exc}")
             return 2

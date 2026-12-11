@@ -21,6 +21,7 @@ from .tasks import DevelopmentTask, load_task
 from .test_runner import TestReport, TestRunPaths, TestRunner, TestStatus, project_fingerprint
 from .workspace import WorkspaceInfo, WorkspaceManager
 from .workflow_reports import classify_issues
+from .budget import BudgetLimits, BudgetManager
 
 
 class DeveloperWorkflowAgent(Protocol):
@@ -40,6 +41,11 @@ class TestWorkflowRunner(Protocol):
     def run_preset(self, project_dir: Path, preset: str, *, allow_local_execution: bool,
                    timeout_seconds: float) -> TestReport: ...
 
+class BudgetExceeded(RuntimeError): pass
+
+def _require_budget(budget: BudgetManager) -> None:
+    if reason := budget.allowed(): raise BudgetExceeded(f"budget exhausted: {reason}")
+
 
 @dataclass(frozen=True, slots=True)
 class OrchestratorConfig:
@@ -53,10 +59,15 @@ class OrchestratorConfig:
     run_timeout_seconds: float = 1800.0
     developer_model: str | None = None
     reviewer_model: str | None = None
+    developer_effort: str | None = None
+    reviewer_effort: str | None = None
     base_ref: str = "HEAD"
     mode: str = "develop"
     workspace_mode: str = "direct"
     checkpoint: bool = False
+    max_agent_calls: int | None = None
+    max_input_tokens: int | None = None
+    max_output_tokens: int | None = None
 
     def __post_init__(self) -> None:
         if self.max_corrections < 0 or self.agent_timeout_seconds <= 0 or self.test_timeout_seconds <= 0 or self.run_timeout_seconds <= 0:
@@ -65,6 +76,7 @@ class OrchestratorConfig:
             raise ValueError("mode must be develop or repair")
         if self.workspace_mode not in {"direct", "worktree"}:
             raise ValueError("workspace_mode must be direct or worktree")
+        BudgetLimits(self.max_agent_calls, self.max_input_tokens, self.max_output_tokens)
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,6 +186,7 @@ class Orchestrator:
         }
         iterations = corrections = 0
         history: list[dict[str, object]] = []
+        budget = BudgetManager(BudgetLimits(config.max_agent_calls, config.max_input_tokens, config.max_output_tokens), history)
         final_reviewer: ReviewerRun | None = None
         final_test: TestReport | None = None
         checkpoint: CheckpointReport | None = None
@@ -185,15 +198,16 @@ class Orchestrator:
                 developer_run: DeveloperRun | None = None
                 expected_fingerprint = initial_fingerprint
                 if config.mode == "develop":
+                    _require_budget(budget)
                     self._announce("implementation started")
                     self._save(store, "implementation_running", iterations, corrections, initial_head, expected_fingerprint, history,
                                next_step="tests")
-                    developer_run = self._developer.implement(task, project, model=config.developer_model,
-                                                               timeout_seconds=config.agent_timeout_seconds)
+                    developer_run = self._developer.implement(task, project, **_agent_options(config.developer_model, config.agent_timeout_seconds, config.developer_effort))
                     iterations = 1
                     _require_agent(developer_run.technical_succeeded, "Developer implementation failed")
                     expected_fingerprint = self._verify(project, initial_head, task_path, task_text)
                     history.append(_developer_event("implementation", developer_run))
+                    budget.record(str(developer_run.codex_result.paths.run_dir), "developer", developer_run.codex_result.usage)
                     store.event("developer_finished", iteration=iterations, logs=str(developer_run.codex_result.paths.run_dir))
                     self._save(store, "implemented", iterations, corrections, initial_head, expected_fingerprint, history)
                 else:
@@ -220,12 +234,14 @@ class Orchestrator:
                                 logs=str(final_test.paths.run_dir))
                     self._save(store, "tested", iterations, corrections, initial_head, expected_fingerprint, history)
                     self._announce(f"review started (iteration {iterations})")
+                    _require_budget(budget)
                     self._save(store, "review_running", iterations, corrections, initial_head, expected_fingerprint, history,
                                next_step="review")
                     final_reviewer = self._reviewer.review(task, project,
                         developer_report=_developer_json(developer_run) if developer_run else None, test_report=final_test, base_ref=config.base_ref,
-                        model=config.reviewer_model, timeout_seconds=config.agent_timeout_seconds)
+                        **_agent_options(config.reviewer_model, config.agent_timeout_seconds, config.reviewer_effort))
                     history.append(_review_event(final_reviewer, task))
+                    budget.record(str(final_reviewer.codex_result.paths.run_dir), "reviewer", final_reviewer.codex_result.usage)
                     store.event("review_finished", iteration=iterations,
                                 technical_status=final_reviewer.codex_result.status,
                                 verdict=final_reviewer.report.status if final_reviewer.report else None,
@@ -264,6 +280,7 @@ class Orchestrator:
                         status, reason = WorkflowStatus.MAX_CORRECTIONS_REACHED, "maximum corrections reached"
                         break
                     self._check_timeout(started, config)
+                    _require_budget(budget)
                     self._announce(f"correction {corrections + 1} started")
                     corrections += 1
                     history.append({"stage": "correction_requested", "problems": problems})
@@ -272,10 +289,11 @@ class Orchestrator:
                                next_step="tests", pending_problems=problems)
                     developer_run = self._developer._correct_controlled(task, tuple(problems), project,
                         expected_head=initial_head, expected_fingerprint=expected_fingerprint,
-                        model=config.developer_model, timeout_seconds=config.agent_timeout_seconds,
-                        protected_paths=tuple(sorted(protected_tests or {})))
+                        protected_paths=tuple(sorted(protected_tests or {})),
+                        **_agent_options(config.developer_model, config.agent_timeout_seconds, config.developer_effort))
                     iterations += 1
                     history.append(_developer_event("correction", developer_run))
+                    budget.record(str(developer_run.codex_result.paths.run_dir), "developer", developer_run.codex_result.usage)
                     store.event("developer_finished", iteration=iterations,
                                 technical_status=developer_run.codex_result.status,
                                 logs=str(developer_run.codex_result.paths.run_dir))
@@ -295,6 +313,9 @@ class Orchestrator:
             status, reason = WorkflowStatus.INTERRUPTED, "interrupted by user"
         except TimeoutError as exc:
             status, reason = WorkflowStatus.TIMED_OUT, str(exc)
+        except BudgetExceeded as exc:
+            status, reason = WorkflowStatus.BUDGET_EXHAUSTED, str(exc)
+            store.event("agent_refused_by_budget", reason=str(exc))
         except (ValueError, RuntimeError) as exc:
             status, reason = WorkflowStatus.FAILED, str(exc)
         duration = time.monotonic() - started
@@ -302,7 +323,7 @@ class Orchestrator:
         report_json = _final_report(status, reason, duration, iterations, corrections, config.mode, config.workspace_mode,
                                     original_project, workspace, base_initial_head, _git_head(project),
                                     initial_fingerprint, final_fingerprint, _git_status(project), history,
-                                    final_reviewer, final_test, checkpoint)
+                                    final_reviewer, final_test, checkpoint, budget.snapshot())
         report_json["attempt_duration_seconds"] = duration
         report_json["active_duration_seconds"] = duration
         report_json["calendar_duration_seconds"] = duration
@@ -317,13 +338,33 @@ class Orchestrator:
                                   final_reviewer.report.status if final_reviewer and final_reviewer.report else None,
                                   final_test.status if final_test else None, workspace, checkpoint)
 
-    def resume(self, workflow_id: str, *, allow_local_test_execution: bool) -> OrchestratorResult:
+    def resume(self, workflow_id: str, *, allow_local_test_execution: bool,
+               max_agent_calls: int | None = None, max_input_tokens: int | None = None,
+               max_output_tokens: int | None = None) -> OrchestratorResult:
         """Continue a verified worktree workflow from its persisted next step."""
         started = time.monotonic()
         plan = ResumeManager(self._runs_dir).inspect(workflow_id)
         if not allow_local_test_execution:
             raise ValueError("resuming requires explicit --allow-local-test-execution confirmation")
         config = _config_from_persistence(plan.config, allow_local_test_execution)
+        previous_limits = BudgetLimits(config.max_agent_calls, config.max_input_tokens, config.max_output_tokens)
+        proposed = BudgetLimits(max_agent_calls if max_agent_calls is not None else previous_limits.max_agent_calls,
+                                max_input_tokens if max_input_tokens is not None else previous_limits.max_input_tokens,
+                                max_output_tokens if max_output_tokens is not None else previous_limits.max_output_tokens)
+        if str(plan.state.get("phase")) in {str(WorkflowStatus.BUDGET_EXHAUSTED), str(WorkflowStatus.FAILED)} and proposed == previous_limits:
+            raise ValueError("budget-exhausted workflow requires an explicit budget increase")
+        old_values=(previous_limits.max_agent_calls, previous_limits.max_input_tokens, previous_limits.max_output_tokens)
+        new_values=(proposed.max_agent_calls, proposed.max_input_tokens, proposed.max_output_tokens)
+        if any(new is not None and old is not None and new < old for new, old in zip(new_values, old_values)) or not any(
+                new is not None and (old is None or new > old) for new, old in zip(new_values, old_values)):
+            raise ValueError("resume budget limits must explicitly increase at least one limit")
+        config = OrchestratorConfig(config.project_dir, config.task_path, config.test_preset, config.allow_local_test_execution,
+            max_corrections=config.max_corrections, agent_timeout_seconds=config.agent_timeout_seconds,
+            test_timeout_seconds=config.test_timeout_seconds, run_timeout_seconds=config.run_timeout_seconds,
+            developer_model=config.developer_model, reviewer_model=config.reviewer_model, base_ref=config.base_ref,
+            developer_effort=config.developer_effort, reviewer_effort=config.reviewer_effort,
+            mode=config.mode, workspace_mode=config.workspace_mode, checkpoint=config.checkpoint,
+            max_agent_calls=proposed.max_agent_calls, max_input_tokens=proposed.max_input_tokens, max_output_tokens=proposed.max_output_tokens)
         store = RunStateStore.open(plan.paths.run_dir)
         state = plan.state
         task_text = store.paths.task.read_text(encoding="utf-8")
@@ -335,6 +376,7 @@ class Orchestrator:
         expected_fingerprint = str(state["expected_fingerprint"])
         iterations, corrections = int(state["iterations"]), int(state["corrections"])
         history = list(state.get("history", []))
+        budget = BudgetManager(proposed, history)
         protected = dict(state.get("protected_files", {}))
         self._workspace_context = _workspace_context("worktree", original, workspace)
         resumes = list(state.get("resume_history", []))
@@ -347,6 +389,9 @@ class Orchestrator:
                                      "initial_fingerprint": state.get("initial_fingerprint", state.get("expected_fingerprint")),
                                      "active_duration_seconds": float(state.get("active_duration_seconds", 0.0))}
         store.event("resume_started", reason=plan.reason, previous_phase=state.get("phase"), next_step=plan.next_step)
+        if proposed != previous_limits:
+            store.event("budget_updated", previous=previous_limits.__dict__ if hasattr(previous_limits, '__dict__') else str(previous_limits),
+                        current={"max_agent_calls": proposed.max_agent_calls, "max_input_tokens": proposed.max_input_tokens, "max_output_tokens": proposed.max_output_tokens})
         self._announce(f"workflow resumed: {workflow_id} ({plan.next_step})")
         final_test = _test_from_event(state.get("last_test_report"))
         final_reviewer: ReviewerRun | None = None
@@ -375,6 +420,7 @@ class Orchestrator:
                                    history, next_step="review")
                         next_step = "review"
                     if next_step == "review":
+                        _require_budget(budget)
                         if final_test is None:
                             raise ValueError("saved test evidence is unavailable for review resume")
                         if final_test.project_fingerprint != expected_fingerprint:
@@ -383,8 +429,9 @@ class Orchestrator:
                                    history, next_step="review")
                         final_reviewer = self._reviewer.review(task, project,
                             developer_report=_saved_developer_report(state), test_report=final_test, base_ref=config.base_ref,
-                            model=config.reviewer_model, timeout_seconds=config.agent_timeout_seconds)
+                            **_agent_options(config.reviewer_model, config.agent_timeout_seconds, config.reviewer_effort))
                         history.append(_review_event(final_reviewer, task))
+                        budget.record(str(final_reviewer.codex_result.paths.run_dir), "reviewer", final_reviewer.codex_result.usage)
                         store.event("review_finished", iteration=iterations, resumed=True,
                                     technical_status=final_reviewer.codex_result.status,
                                     verdict=final_reviewer.report.status if final_reviewer.report else None,
@@ -411,22 +458,24 @@ class Orchestrator:
                                 break
                             next_step = "correction"
                     if next_step == "correction":
-                        problems = list(state.get("pending_problems", []))
+                        problems = _persisted_problems(state)
                         if not problems:
                             raise ValueError("saved correction problems are unavailable")
                         if corrections >= config.max_corrections:
                             status, reason = WorkflowStatus.MAX_CORRECTIONS_REACHED, "maximum corrections reached"
                             break
+                        _require_budget(budget)
                         corrections += 1
                         store.event("correction_requested", iteration=iterations + 1, problems=problems, resumed=True)
                         self._save(store, "correction_running", iterations, corrections, expected_head, expected_fingerprint,
                                    history, next_step="tests", pending_problems=problems)
                         developer_run = self._developer._correct_controlled(task, tuple(problems), project,
                             expected_head=expected_head, expected_fingerprint=expected_fingerprint,
-                            model=config.developer_model, timeout_seconds=config.agent_timeout_seconds,
-                            protected_paths=tuple(sorted(protected)))
+                            protected_paths=tuple(sorted(protected)),
+                            **_agent_options(config.developer_model, config.agent_timeout_seconds, config.developer_effort))
                         iterations += 1
                         history.append(_developer_event("correction", developer_run))
+                        budget.record(str(developer_run.codex_result.paths.run_dir), "developer", developer_run.codex_result.usage)
                         _require_agent(developer_run.technical_succeeded, "Developer correction failed")
                         expected_fingerprint = self._verify(project, expected_head, task_path, task_text)
                         changed = _protected_test_changes(protected, _protected_test_files(project))
@@ -466,6 +515,9 @@ class Orchestrator:
             status, reason = WorkflowStatus.INTERRUPTED, "interrupted by user"
         except TimeoutError as exc:
             status, reason = WorkflowStatus.TIMED_OUT, str(exc)
+        except BudgetExceeded as exc:
+            status, reason = WorkflowStatus.BUDGET_EXHAUSTED, str(exc)
+            store.event("agent_refused_by_budget", reason=str(exc), resumed=True)
         except (ValueError, RuntimeError) as exc:
             status, reason = WorkflowStatus.FAILED, str(exc)
         duration = time.monotonic() - started
@@ -473,7 +525,7 @@ class Orchestrator:
         store.event("resume_finished", status=status, reason=reason)
         report = _final_report(status, reason, duration, iterations, corrections, config.mode, "worktree", original,
                                workspace, str(state.get("initial_head", workspace.base_commit)), _git_head(project), str(state.get("initial_fingerprint", state.get("expected_fingerprint"))),
-                               project_fingerprint(project), _git_status(project), history, final_reviewer, final_test, checkpoint)
+                               project_fingerprint(project), _git_status(project), history, final_reviewer, final_test, checkpoint, budget.snapshot())
         report["resumes"] = resumes
         report["attempt_duration_seconds"] = duration
         report["active_duration_seconds"] = float(state.get("active_duration_seconds", 0.0)) + duration
@@ -483,7 +535,8 @@ class Orchestrator:
         previous = store.load_state()
         self._save(store, status, iterations, corrections, expected_head, project_fingerprint(project), history,
                    next_step=previous.get("next_step") if isinstance(previous.get("next_step"), str) else None,
-                   interrupted_from=str(previous.get("phase", "")))
+                   interrupted_from=str(previous.get("phase", "")),
+                   pending_problems=list(previous.get("pending_problems", [])) if isinstance(previous.get("pending_problems"), list) else None)
         return OrchestratorResult(status, reason, duration, iterations, corrections, store.paths,
                                   final_reviewer.report.status if final_reviewer and final_reviewer.report else None,
                                   final_test.status if final_test else None, workspace, checkpoint)
@@ -566,6 +619,11 @@ def _require_agent(condition: bool, message: str) -> None:
     if not condition:
         raise RuntimeError(message)
 
+def _agent_options(model: str | None, timeout_seconds: float, effort: str | None) -> dict[str, object]:
+    options: dict[str, object] = {"model": model, "timeout_seconds": timeout_seconds}
+    if effort is not None: options["reasoning_effort"] = effort
+    return options
+
 
 def _developer_json(run: DeveloperRun | None) -> dict[str, object] | None:
     if run.report is None:
@@ -579,6 +637,23 @@ def _actionable_problems(report: object, tests: TestReport) -> list[str]:
                 for issue in report.issues if issue.blocking]
     if tests.status is TestStatus.FAILED:
         problems.append(f"Les tests indépendants ont échoué (code {tests.exit_code}). Consulte le rapport TestRunner.")
+    return problems
+
+def _persisted_problems(state: dict[str, object]) -> list[str]:
+    saved = state.get("pending_problems")
+    if isinstance(saved, list) and saved and all(isinstance(item, str) and item.strip() for item in saved):
+        return list(saved)
+    review = state.get("last_reviewer_report")
+    tests = state.get("last_test_report")
+    report = review.get("report") if isinstance(review, dict) else None
+    if not isinstance(report, dict) or review.get("report_status") != "changes_required": return []
+    issues = report.get("issues")
+    if not isinstance(issues, list): return []
+    problems = [f"{item.get('id')}: {item.get('description')}\nCorrection attendue: {item.get('suggested_fix')}"
+                for item in issues if isinstance(item, dict) and item.get("blocking") is True
+                and all(isinstance(item.get(key), str) and item[key].strip() for key in ("id", "description", "suggested_fix"))]
+    if isinstance(tests, dict) and tests.get("status") == "failed":
+        problems.append(f"Les tests indépendants ont échoué (code {tests.get('exit_code')}). Consulte le rapport TestRunner.")
     return problems
 
 
@@ -623,11 +698,15 @@ def _final_report(status: WorkflowStatus, reason: str, duration: float, iteratio
                   workspace_mode: str, original_project: Path, workspace: WorkspaceInfo | None,
                   initial_head: str, final_head: str, initial_fingerprint: str, final_fingerprint: str,
                   final_status: list[str], history: list[dict[str, object]], reviewer: ReviewerRun | None,
-                  tests: TestReport | None, checkpoint: CheckpointReport | None) -> dict[str, object]:
+                  tests: TestReport | None, checkpoint: CheckpointReport | None, budget: object | None = None) -> dict[str, object]:
     usage_rows = [item["usage"] for item in history if "usage" in item]
     usage = {key: (sum(row[key] for row in usage_rows if row[key] is not None) if any(row[key] is not None for row in usage_rows) else None)
              for key in ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens")}
     resolved_issues, unresolved_issues = classify_issues(history)
+    last_review_event = next((item for item in reversed(history) if item.get("stage") == "review"), None)
+    reviewer_status = reviewer.report.status if reviewer and reviewer.report else (last_review_event.get("report_status") if isinstance(last_review_event, dict) else None)
+    reviewer_error = reviewer.validation_error if reviewer else (last_review_event.get("validation_error") if isinstance(last_review_event, dict) else None)
+    reviewer_raw = str(reviewer.codex_result.paths.response) if reviewer else (last_review_event.get("raw_response") if isinstance(last_review_event, dict) else None)
     return {"status": status, "reason": reason, "mode": mode, "workspace_mode": workspace_mode,
             "original_project_dir": str(original_project), "workspace_dir": str(workspace.workspace_dir) if workspace else None,
             "workspace_branch": workspace.workspace_branch if workspace else None,
@@ -635,9 +714,9 @@ def _final_report(status: WorkflowStatus, reason: str, duration: float, iteratio
             "base_commit": workspace.base_commit if workspace else initial_head,
             "duration_seconds": duration, "iterations": iterations,
             "corrections": corrections, "steps": history, "usage": usage,
-            "last_reviewer_verdict": reviewer.report.status if reviewer and reviewer.report else None,
-            "last_reviewer_validation_error": reviewer.validation_error if reviewer else None,
-            "last_reviewer_raw_response": str(reviewer.codex_result.paths.response) if reviewer else None,
+            "last_reviewer_verdict": reviewer_status,
+            "last_reviewer_validation_error": reviewer_error,
+            "last_reviewer_raw_response": reviewer_raw,
             "last_test_status": tests.status if tests else None, "initial_head": initial_head, "final_head": final_head,
             "initial_fingerprint": initial_fingerprint, "final_fingerprint": final_fingerprint,
             "final_git_status": final_status,
@@ -645,7 +724,10 @@ def _final_report(status: WorkflowStatus, reason: str, duration: float, iteratio
             "resolved_issues": resolved_issues,
             "protected_files_modified": [path for item in history if item["stage"] == "protected_files_violation"
                                          for path in item["paths"]],
-            "checkpoint": _checkpoint_json(checkpoint)}
+            "checkpoint": _checkpoint_json(checkpoint),
+            "budget": ({"agent_calls": budget.agent_calls, "input_tokens": budget.input_tokens,
+                         "cached_input_tokens": budget.cached_input_tokens, "uncached_input_tokens": budget.uncached_input_tokens,
+                         "output_tokens": budget.output_tokens, "unknown_usage_calls": budget.unknown_usage_calls} if budget else None)}
 
 
 def _config_json(config: OrchestratorConfig, original_project: Path, workspace: WorkspaceInfo | None) -> dict[str, object]:
@@ -661,7 +743,9 @@ def _config_json(config: OrchestratorConfig, original_project: Path, workspace: 
             "max_corrections": config.max_corrections, "agent_timeout_seconds": config.agent_timeout_seconds,
             "test_timeout_seconds": config.test_timeout_seconds, "run_timeout_seconds": config.run_timeout_seconds,
             "developer_model": config.developer_model, "reviewer_model": config.reviewer_model, "mode": config.mode,
-            "checkpoint": config.checkpoint}
+            "developer_effort": config.developer_effort, "reviewer_effort": config.reviewer_effort,
+            "checkpoint": config.checkpoint, "max_agent_calls": config.max_agent_calls,
+            "max_input_tokens": config.max_input_tokens, "max_output_tokens": config.max_output_tokens}
 
 
 def _config_from_persistence(value: dict[str, object], allow_local_test_execution: bool) -> OrchestratorConfig:
@@ -673,7 +757,12 @@ def _config_from_persistence(value: dict[str, object], allow_local_test_executio
             test_timeout_seconds=float(value["test_timeout_seconds"]), run_timeout_seconds=float(value["run_timeout_seconds"]),
             developer_model=value.get("developer_model") if isinstance(value.get("developer_model"), str) else None,
             reviewer_model=value.get("reviewer_model") if isinstance(value.get("reviewer_model"), str) else None,
-            mode=str(value["mode"]), workspace_mode="worktree", checkpoint=bool(value.get("checkpoint", False)))
+            developer_effort=value.get("developer_effort") if isinstance(value.get("developer_effort"), str) else None,
+            reviewer_effort=value.get("reviewer_effort") if isinstance(value.get("reviewer_effort"), str) else None,
+            mode=str(value["mode"]), workspace_mode="worktree", checkpoint=bool(value.get("checkpoint", False)),
+            max_agent_calls=value.get("max_agent_calls") if isinstance(value.get("max_agent_calls"), int) else None,
+            max_input_tokens=value.get("max_input_tokens") if isinstance(value.get("max_input_tokens"), int) else None,
+            max_output_tokens=value.get("max_output_tokens") if isinstance(value.get("max_output_tokens"), int) else None)
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError("workflow configuration is incomplete or invalid") from exc
 

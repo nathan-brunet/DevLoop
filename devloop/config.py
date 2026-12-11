@@ -26,6 +26,7 @@ class CodexRunConfig:
     sandbox: str = "workspace-write"
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     model: str | None = None
+    reasoning_effort: str | None = None
     runs_dir: Path | None = None
     output_schema: Mapping[str, JsonValue] | None = None
 
