@@ -8,6 +8,7 @@ __pycache__/
 # DevLoop execution artifacts
 runs/*
 !runs/.gitkeep
+workspaces/
 
 # Local/editor temporary files
 .env

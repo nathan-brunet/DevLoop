@@ -64,6 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--project", type=Path, required=True, help="clean Git project to modify")
     run.add_argument("--task", type=Path, required=True, help="original Markdown task file")
     run.add_argument("--mode", choices=["develop", "repair"], default="develop")
+    run.add_argument("--workspace", choices=["direct", "worktree"], default="direct")
     run.add_argument("--test-preset", choices=[TestRunner.PYTHON_UNITTEST], required=True)
     run.add_argument("--allow-local-test-execution", action="store_true")
     run.add_argument("--max-corrections", type=int, default=3)
@@ -183,7 +184,7 @@ def main(argv: list[str] | None = None) -> int:
                                     max_corrections=args.max_corrections, agent_timeout_seconds=args.timeout,
                                     test_timeout_seconds=args.test_timeout, run_timeout_seconds=args.run_timeout,
                                     developer_model=args.developer_model, reviewer_model=args.reviewer_model,
-                                    mode=args.mode)
+                                    mode=args.mode, workspace_mode=args.workspace)
         orchestrator = Orchestrator(DeveloperAgent(CodexClient()), ReviewerAgent(CodexClient()), TestRunner(),
                                     progress=lambda message: print(f"[DevLoop] {message}"))
         try:
@@ -194,6 +195,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Statut global : {result.status}")
         print(f"Motif : {result.reason}")
         print(f"Itérations : {result.iterations}, corrections : {result.corrections}")
+        if result.workspace:
+            print(f"Workspace : {result.workspace.workspace_dir}")
+            print(f"Branche : {result.workspace.workspace_branch} ({result.workspace.base_commit})")
         print(f"Durée : {result.duration_seconds:.1f} s")
         print(f"Logs globaux : {result.paths.run_dir}")
         return 0 if result.status is WorkflowStatus.SUCCEEDED else 1

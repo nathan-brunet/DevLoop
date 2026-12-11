@@ -12,6 +12,7 @@ from devloop.models import CodexRunResult, CodexUsage, RunPaths, RunStatus
 from devloop.orchestrator import Orchestrator, OrchestratorConfig, ProjectLock
 from devloop.run_state import WorkflowStatus
 from devloop.test_runner import TestReport, TestRunPaths, TestStatus, project_fingerprint
+from devloop.workspace import WorkspaceInfo
 
 
 class FakeDeveloper:
@@ -20,9 +21,11 @@ class FakeDeveloper:
         self.root, self.fail, self.change_task, self.change_test, self.new_test = root, fail, change_task, change_test, new_test
         self.implement_calls = self.correction_calls = 0
         self.correction_kwargs: list[dict[str, object]] = []
+        self.projects: list[Path] = []
 
     def implement(self, task, project_dir, *, model, timeout_seconds):
         self.implement_calls += 1
+        self.projects.append(project_dir)
         if self.change_task:
             self.change_task.write_text("# Changed\n\n## Critères d'acceptation\n- changed\n", encoding="utf-8")
         return _developer_run(self.root, RunStatus.CODEX_ERROR if self.fail else RunStatus.SUCCEEDED)
@@ -96,13 +99,44 @@ class OrchestratorTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp.cleanup()
 
-    def _run(self, developer, reviewer, tests, **kwargs):
+    def _run(self, developer, reviewer, tests, workspace_manager=None, **kwargs):
         config = OrchestratorConfig(self.project, self.task, "python-unittest", True, **kwargs)
-        orchestrator = Orchestrator(developer, reviewer, tests, runs_dir=self.root / "runs")
-        with patch("devloop.orchestrator.validate_target_project", return_value=self.project), \
+        orchestrator = Orchestrator(developer, reviewer, tests, runs_dir=self.root / "runs", workspace_manager=workspace_manager)
+        with patch("devloop.orchestrator.validate_target_project", side_effect=lambda path: Path(path).resolve()), \
              patch("devloop.orchestrator._git_head", return_value="head"), \
              patch("devloop.orchestrator._git_status", return_value=[]):
             return orchestrator.run(config)
+
+    def test_worktree_mode_uses_isolated_project_for_develop_and_repair(self) -> None:
+        workspace = self.root / "isolated"
+        workspace.mkdir()
+        task_in_original = self.project / "TASK.md"
+        task_in_original.write_text(self.task.read_text(encoding="utf-8"), encoding="utf-8")
+        (workspace / "TASK.md").write_text(task_in_original.read_text(encoding="utf-8"), encoding="utf-8")
+        info = WorkspaceInfo("workspace-one", self.project, workspace, "devloop/workspace-one", "head")
+        class FakeWorkspaceManager:
+            def create(self, project):
+                return info
+        developer = FakeDeveloper(self.root)
+        original_task = self.task
+        self.task = task_in_original
+        try:
+            result = self._run(developer, FakeReviewer(self.root, [_report("approved")]),
+                               FakeTests(self.root, [TestStatus.PASSED]), workspace_manager=FakeWorkspaceManager(),
+                               workspace_mode="worktree")
+            self.assertEqual(result.status, WorkflowStatus.SUCCEEDED)
+            self.assertEqual(developer.projects, [workspace])
+            self.assertEqual(result.workspace, info)
+            config = json.loads(result.paths.config.read_text(encoding="utf-8"))
+            self.assertEqual(config["workspace_dir"], str(workspace))
+            repair_developer = FakeDeveloper(self.root)
+            result = self._run(repair_developer, FakeReviewer(self.root, [_report("approved")]),
+                               FakeTests(self.root, [TestStatus.PASSED]), workspace_manager=FakeWorkspaceManager(),
+                               workspace_mode="worktree", mode="repair")
+            self.assertEqual(result.status, WorkflowStatus.SUCCEEDED)
+            self.assertEqual(repair_developer.implement_calls, 0)
+        finally:
+            self.task = original_task
 
     def test_immediate_success_persists_state_report_and_usage(self) -> None:
         result = self._run(FakeDeveloper(self.root), FakeReviewer(self.root, [_report("approved")]),

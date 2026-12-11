@@ -15,3 +15,4 @@
 - Repair mode protects the original task and the target's pre-existing `tests/` tree during corrections; a violation stops the workflow without undoing target changes.
 - Reviewer acceptance criteria are identified by generated `AC-###` IDs; validation must reject unknown, duplicate, or missing IDs while retaining invalid-review audit evidence.
 - Protected paths take precedence over generic test-improvement instructions. Generated artifacts remain integrity-visible; never automatically delete user or generated files.
+- Worktree runs use a dedicated `devloop/<run-id>` branch under DevLoop-managed `workspaces/`; never remove, force-update, merge, or push these workspaces automatically.

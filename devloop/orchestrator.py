@@ -16,6 +16,7 @@ from .models import CodexUsage, RunStatus
 from .run_state import RunPaths, RunStateStore, WorkflowStatus
 from .tasks import DevelopmentTask, load_task
 from .test_runner import TestReport, TestRunner, TestStatus, project_fingerprint
+from .workspace import WorkspaceInfo, WorkspaceManager
 
 
 class DeveloperWorkflowAgent(Protocol):
@@ -50,12 +51,15 @@ class OrchestratorConfig:
     reviewer_model: str | None = None
     base_ref: str = "HEAD"
     mode: str = "develop"
+    workspace_mode: str = "direct"
 
     def __post_init__(self) -> None:
         if self.max_corrections < 0 or self.agent_timeout_seconds <= 0 or self.test_timeout_seconds <= 0 or self.run_timeout_seconds <= 0:
             raise ValueError("orchestrator limits must be positive (max_corrections may be zero)")
         if self.mode not in {"develop", "repair"}:
             raise ValueError("mode must be develop or repair")
+        if self.workspace_mode not in {"direct", "worktree"}:
+            raise ValueError("workspace_mode must be direct or worktree")
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +72,7 @@ class OrchestratorResult:
     paths: RunPaths
     final_reviewer_status: str | None
     final_test_status: TestStatus | None
+    workspace: WorkspaceInfo | None = None
 
 
 class ProjectLock:
@@ -97,19 +102,51 @@ class Orchestrator:
 
     def __init__(self, developer: DeveloperWorkflowAgent, reviewer: ReviewerWorkflowAgent,
                  test_runner: TestWorkflowRunner, *, runs_dir: Path | str | None = None,
-                 progress: Callable[[str], None] | None = None) -> None:
+                 progress: Callable[[str], None] | None = None, workspace_manager: WorkspaceManager | None = None) -> None:
         self._developer = developer
         self._reviewer = reviewer
         self._test_runner = test_runner
         self._runs_dir = Path(runs_dir) if runs_dir is not None else Path(__file__).resolve().parents[1] / "runs"
         self._progress = progress or (lambda message: None)
+        self._workspace_manager = workspace_manager or WorkspaceManager()
+        self._workspace_context: dict[str, object] = {}
 
     def run(self, config: OrchestratorConfig) -> OrchestratorResult:
         started = time.monotonic()
-        project = validate_target_project(config.project_dir)
-        task_text = _read_task(config.task_path)
-        task = load_task(config.task_path)
-        store = RunStateStore(self._runs_dir, task_text, _config_json(config, project))
+        original_project = validate_target_project(config.project_dir)
+        task_source = config.task_path.expanduser().resolve()
+        task_text = _read_task(task_source)
+        task = load_task(task_source)
+        store = RunStateStore(self._runs_dir, task_text, _config_json(config, original_project, None))
+        workspace: WorkspaceInfo | None = None
+        project = original_project
+        task_path = task_source
+        if config.workspace_mode == "worktree":
+            self._announce("worktree creation started")
+            try:
+                workspace = self._workspace_manager.create(original_project)
+            except ValueError as exc:
+                reason = f"workspace creation failed: {exc}"
+                try:
+                    initial_head = _git_head(original_project)
+                except ValueError:
+                    initial_head = ""
+                fingerprint = project_fingerprint(original_project)
+                self._workspace_context = _workspace_context(config.workspace_mode, original_project, None)
+                store.event("workspace_failed", error=str(exc))
+                store.save_state({"phase": WorkflowStatus.FAILED, "iterations": 0, "corrections": 0,
+                                  "expected_head": initial_head, "expected_fingerprint": fingerprint,
+                                  "history": [], **self._workspace_context})
+                store.save_report(_final_report(WorkflowStatus.FAILED, reason, time.monotonic() - started, 0, 0,
+                                                config.mode, config.workspace_mode, original_project, None,
+                                                initial_head, initial_head, fingerprint, fingerprint, _git_status(original_project),
+                                                [], None, None))
+                return OrchestratorResult(WorkflowStatus.FAILED, reason, time.monotonic() - started, 0, 0,
+                                          store.paths, None, None, None)
+            project = validate_target_project(workspace.workspace_dir)
+            task_path = _workspace_task_path(task_source, original_project, project)
+        self._workspace_context = _workspace_context(config.workspace_mode, original_project, workspace)
+        store.update_config(_config_json(config, original_project, workspace))
         initial_head, initial_fingerprint = _git_head(project), project_fingerprint(project)
         protected_tests = _protected_test_files(project) if config.mode == "repair" else None
         iterations = corrections = 0
@@ -120,7 +157,7 @@ class Orchestrator:
         reason = "workflow did not complete"
         self._save(store, "started", iterations, corrections, initial_head, initial_fingerprint, history)
         try:
-            with ProjectLock(self._runs_dir / "locks", project):
+            with ProjectLock(self._runs_dir / "locks", original_project):
                 developer_run: DeveloperRun | None = None
                 expected_fingerprint = initial_fingerprint
                 if config.mode == "develop":
@@ -129,7 +166,7 @@ class Orchestrator:
                                                                timeout_seconds=config.agent_timeout_seconds)
                     iterations = 1
                     _require_agent(developer_run.technical_succeeded, "Developer implementation failed")
-                    expected_fingerprint = self._verify(project, initial_head, config.task_path, task_text)
+                    expected_fingerprint = self._verify(project, initial_head, task_path, task_text)
                     history.append(_developer_event("implementation", developer_run))
                     store.event("developer_finished", iteration=iterations, logs=str(developer_run.codex_result.paths.run_dir))
                     self._save(store, "implemented", iterations, corrections, initial_head, expected_fingerprint, history)
@@ -149,7 +186,7 @@ class Orchestrator:
                         status, reason = WorkflowStatus.FAILED, "project changed while tests were running"
                         history.append(_test_event(final_test))
                         break
-                    expected_fingerprint = self._verify(project, initial_head, config.task_path, task_text)
+                    expected_fingerprint = self._verify(project, initial_head, task_path, task_text)
                     history.append(_test_event(final_test))
                     store.event("tests_finished", iteration=iterations, status=final_test.status,
                                 logs=str(final_test.paths.run_dir))
@@ -166,7 +203,7 @@ class Orchestrator:
                                 logs=str(final_reviewer.codex_result.paths.run_dir))
                     self._save(store, "reviewed", iterations, corrections, initial_head, expected_fingerprint, history)
                     _require_agent(final_reviewer.technical_succeeded, "Reviewer failed")
-                    expected_fingerprint = self._verify(project, initial_head, config.task_path, task_text)
+                    expected_fingerprint = self._verify(project, initial_head, task_path, task_text)
                     report = final_reviewer.report
                     if report is None:
                         raise ValueError(final_reviewer.validation_error or "Reviewer returned no report")
@@ -199,7 +236,7 @@ class Orchestrator:
                                 logs=str(developer_run.codex_result.paths.run_dir))
                     self._save(store, "corrected", iterations, corrections, initial_head, expected_fingerprint, history)
                     _require_agent(developer_run.technical_succeeded, "Developer correction failed")
-                    expected_fingerprint = self._verify(project, initial_head, config.task_path, task_text)
+                    expected_fingerprint = self._verify(project, initial_head, task_path, task_text)
                     if protected_tests is not None:
                         changed_paths = _protected_test_changes(protected_tests, _protected_test_files(project))
                         if changed_paths:
@@ -217,7 +254,8 @@ class Orchestrator:
             status, reason = WorkflowStatus.FAILED, str(exc)
         duration = time.monotonic() - started
         final_fingerprint = project_fingerprint(project)
-        report_json = _final_report(status, reason, duration, iterations, corrections, config.mode, initial_head, _git_head(project),
+        report_json = _final_report(status, reason, duration, iterations, corrections, config.mode, config.workspace_mode,
+                                    original_project, workspace, initial_head, _git_head(project),
                                     initial_fingerprint, final_fingerprint, _git_status(project), history,
                                     final_reviewer, final_test)
         store.save_report(report_json)
@@ -225,7 +263,7 @@ class Orchestrator:
         self._announce(f"workflow finished: {status}")
         return OrchestratorResult(status, reason, duration, iterations, corrections, store.paths,
                                   final_reviewer.report.status if final_reviewer and final_reviewer.report else None,
-                                  final_test.status if final_test else None)
+                                  final_test.status if final_test else None, workspace)
 
     def _verify(self, project: Path, expected_head: str, task_path: Path, task_text: str) -> str:
         if _git_head(project) != expected_head:
@@ -241,7 +279,8 @@ class Orchestrator:
     def _save(self, store: RunStateStore, phase: object, iterations: int, corrections: int, head: str,
               fingerprint: str, history: list[dict[str, object]]) -> None:
         store.save_state({"phase": str(phase), "iterations": iterations, "corrections": corrections,
-                          "expected_head": head, "expected_fingerprint": fingerprint, "history": history})
+                          "expected_head": head, "expected_fingerprint": fingerprint, "history": history,
+                          **self._workspace_context})
 
     def _announce(self, message: str) -> None:
         self._progress(message)
@@ -308,13 +347,19 @@ def _usage(usage: CodexUsage) -> dict[str, int | None]:
 
 
 def _final_report(status: WorkflowStatus, reason: str, duration: float, iterations: int, corrections: int, mode: str,
+                  workspace_mode: str, original_project: Path, workspace: WorkspaceInfo | None,
                   initial_head: str, final_head: str, initial_fingerprint: str, final_fingerprint: str,
                   final_status: list[str], history: list[dict[str, object]], reviewer: ReviewerRun | None,
                   tests: TestReport | None) -> dict[str, object]:
     usage_rows = [item["usage"] for item in history if "usage" in item]
     usage = {key: (sum(row[key] for row in usage_rows if row[key] is not None) if any(row[key] is not None for row in usage_rows) else None)
              for key in ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens")}
-    return {"status": status, "reason": reason, "mode": mode, "duration_seconds": duration, "iterations": iterations,
+    return {"status": status, "reason": reason, "mode": mode, "workspace_mode": workspace_mode,
+            "original_project_dir": str(original_project), "workspace_dir": str(workspace.workspace_dir) if workspace else None,
+            "workspace_branch": workspace.workspace_branch if workspace else None,
+            "workspace_id": workspace.workspace_id if workspace else None,
+            "base_commit": workspace.base_commit if workspace else initial_head,
+            "duration_seconds": duration, "iterations": iterations,
             "corrections": corrections, "steps": history, "usage": usage,
             "last_reviewer_verdict": reviewer.report.status if reviewer and reviewer.report else None,
             "last_reviewer_validation_error": reviewer.validation_error if reviewer else None,
@@ -328,11 +373,32 @@ def _final_report(status: WorkflowStatus, reason: str, duration: float, iteratio
                                          for path in item["paths"]]}
 
 
-def _config_json(config: OrchestratorConfig, project: Path) -> dict[str, object]:
-    return {"project": str(project), "task": str(config.task_path.resolve()), "test_preset": config.test_preset,
+def _config_json(config: OrchestratorConfig, original_project: Path, workspace: WorkspaceInfo | None) -> dict[str, object]:
+    return {"project": str(workspace.workspace_dir if workspace else original_project),
+            "original_project_dir": str(original_project), "workspace_mode": config.workspace_mode,
+            "workspace_dir": str(workspace.workspace_dir) if workspace else None,
+            "workspace_branch": workspace.workspace_branch if workspace else None,
+            "workspace_id": workspace.workspace_id if workspace else None,
+            "base_commit": workspace.base_commit if workspace else None,
+            "task": str(config.task_path.resolve()), "test_preset": config.test_preset,
             "max_corrections": config.max_corrections, "agent_timeout_seconds": config.agent_timeout_seconds,
             "test_timeout_seconds": config.test_timeout_seconds, "run_timeout_seconds": config.run_timeout_seconds,
             "developer_model": config.developer_model, "reviewer_model": config.reviewer_model, "mode": config.mode}
+
+
+def _workspace_task_path(task: Path, original: Path, workspace: Path) -> Path:
+    try:
+        return workspace / task.relative_to(original)
+    except ValueError:
+        return task
+
+
+def _workspace_context(mode: str, original: Path, workspace: WorkspaceInfo | None) -> dict[str, object]:
+    return {"workspace_mode": mode, "original_project_dir": str(original),
+            "workspace_dir": str(workspace.workspace_dir) if workspace else None,
+            "workspace_branch": workspace.workspace_branch if workspace else None,
+            "workspace_id": workspace.workspace_id if workspace else None,
+            "base_commit": workspace.base_commit if workspace else None}
 
 
 def _protected_test_files(project: Path) -> dict[str, str]:

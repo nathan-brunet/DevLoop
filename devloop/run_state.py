@@ -52,6 +52,9 @@ class RunStateStore:
     def save_state(self, state: dict[str, Any]) -> None:
         self._write_json(self.paths.state, state)
 
+    def update_config(self, config: dict[str, Any]) -> None:
+        self._write_json(self.paths.config, config)
+
     def save_report(self, report: dict[str, Any]) -> None:
         self._write_json(self.paths.report, report)
 

@@ -6,6 +6,7 @@ from .models import CodexRunResult, CodexUsage, RunStatus
 from .orchestrator import Orchestrator, OrchestratorConfig, OrchestratorResult
 from .tasks import AcceptanceCriterion, DevelopmentTask, load_task
 from .test_runner import TestReport, TestRunner, TestStatus
+from .workspace import WorkspaceInfo, WorkspaceManager
 
 __all__ = [
     "CodexClient",
@@ -26,6 +27,8 @@ __all__ = [
     "TestReport",
     "TestRunner",
     "TestStatus",
+    "WorkspaceInfo",
+    "WorkspaceManager",
     "load_task",
 ]
 __version__ = "0.1.0"

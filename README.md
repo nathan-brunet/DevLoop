@@ -111,6 +111,14 @@ La commande `run` orchestre une implémentation, les tests indépendants, une re
 python -m devloop run --project ../DevLoop-Playground --task ../DevLoop-Playground/TASK.md --test-preset python-unittest --allow-local-test-execution --max-corrections 3 --timeout 600 --test-timeout 300 --run-timeout 1800
 ```
 
+Par défaut, `--workspace direct` travaille dans le dépôt cible. `--workspace worktree` crée une branche `devloop/<run-id>` et un worktree conservé sous `workspaces/` de DevLoop ; le dépôt original, sa branche active et ses fichiers de travail ne sont alors pas modifiés.
+
+```powershell
+python -m devloop run --workspace worktree --mode develop --project ../project --task ../project/TASK.md --test-preset python-unittest --allow-local-test-execution
+```
+
+Le dépôt original doit être propre et avoir au moins un commit. Le mode worktree écrit `workspace_mode`, chemin original, chemin du worktree, branche, commit de base et identifiant dans la configuration, l’état et le rapport final. DevLoop ne supprime jamais automatiquement un worktree ou sa branche, même en cas d’échec. Les worktrees isolent les fichiers Git, pas l’exécution système : ils ne constituent pas un mécanisme de sécurité contre du code non fiable.
+
 Le mode par défaut est `develop`. Utilisez `--mode repair` pour partir d’une implémentation existante : DevLoop exécute alors d’abord les tests et le Reviewer, puis appelle le Developer uniquement pour des corrections applicatives nécessaires. Chaque intervention du Developer compte comme une correction.
 
 ```powershell
