@@ -1,26 +1,28 @@
 # DevLoop
 
-DevLoop est la fondation d’un orchestrateur Python pour des workflows de développement assistés par Codex CLI. Cette première version exécute une demande Codex de façon non interactive, conserve ses artefacts, et fournit un smoke test réel opt-in.
+DevLoop est la fondation d’un orchestrateur Python pour des workflows de développement assistés par Codex CLI. Il exécute une demande de façon non interactive, conserve ses artefacts et fournit des smoke tests réels opt-in.
 
 ## Prérequis et installation
 
 - Python 3.14 ou supérieur
 - Codex CLI installé et authentifié (`codex.cmd` sous Windows)
-- Un environnement virtuel `.venv` (déjà présent dans ce projet)
+- Un environnement virtuel `.venv`
 
-Le projet n’a aucune dépendance externe. Depuis PowerShell :
+Le projet utilise `jsonschema` pour valider localement les réponses structurées. Depuis PowerShell :
 
 ```powershell
 .\.venv\Scripts\Activate.ps1
+python -m pip install -e .
 python -m unittest discover -v
 ```
 
-L’aide locale vérifiée pour Codex CLI confirme l’usage de `codex exec --json`, `--output-last-message` et `--sandbox`. La version installée expose la politique d’approbation pour `exec` via `--config approval_policy="never"` (le drapeau interactif `--ask-for-approval` y est refusé).
+L’aide locale vérifiée pour Codex CLI confirme l’usage de `codex exec --json`, `--output-last-message`, `--output-schema` et `--sandbox`. La politique d’approbation pour `exec` est configurée avec `--config approval_policy="never"`.
 
 ## Utilisation Python
 
 ```python
 from pathlib import Path
+
 from devloop import CodexClient
 
 result = CodexClient().run(
@@ -28,22 +30,28 @@ result = CodexClient().run(
     Path("."),
     sandbox="read-only",
     timeout_seconds=120,
-    model=None,  # laisse Codex choisir son modèle configuré
 )
 print(result.status, result.final_response)
 ```
 
-Le client lance `codex exec --json --config approval_policy="never"`, transmet le prompt via stdin et demande à Codex d’écrire le dernier message séparément. Les sandboxes valides sont `read-only`, `workspace-write` et `danger-full-access`; privilégiez toujours la plus restrictive.
+Le client transmet le prompt via stdin et demande à Codex d’écrire le dernier message séparément. Les sandboxes valides sont `read-only`, `workspace-write` et `danger-full-access`; privilégiez toujours la plus restrictive.
 
-## Smoke test manuel
+### Réponses structurées et consommation
 
-Le smoke test réalise volontairement une vraie invocation Codex. Il n’est pas lancé par les tests unitaires :
+Passez un dictionnaire JSON Schema à `output_schema` pour demander une réponse structurée. Le schéma est copié dans `output_schema.json`, transmis à Codex via `--output-schema`, puis la réponse finale est parsée et validée localement. `result.structured_response` contient le JSON lorsqu’il est valide, ou le JSON non conforme afin de faciliter le diagnostic. Une réponse JSON malformée ou non conforme obtient un statut d’échec dédié.
+
+`result.usage` expose les compteurs réellement présents dans le dernier événement JSONL `turn.completed` : `input_tokens`, `cached_input_tokens`, `cache_write_input_tokens`, `output_tokens` et `reasoning_output_tokens`. Les valeurs absentes sont `None`; elles ne sont ni estimées ni additionnées. `result.thread_id` contient l’identifiant du thread lorsque Codex l’émet.
+
+## Smoke tests manuels
+
+Les smoke tests effectuent volontairement une vraie invocation Codex et ne font pas partie des tests unitaires :
 
 ```powershell
 python -m devloop smoke-test --project .
+python -m devloop smoke-test-json --project .
 ```
 
-Il utilise le sandbox `read-only`, demande exactement `DEVLOOP_OK`, puis échoue si la réponse diffère. Options disponibles : `--timeout 120` et `--model <nom>`.
+Les deux utilisent exclusivement le sandbox `read-only`. Le second demande et vérifie automatiquement l’objet JSON `{ "status": "ok", "message": "DEVLOOP_OK", "issues": [] }`. Les options disponibles sont `--timeout 120` et `--model <nom>`.
 
 ## Artefacts d’exécution
 
@@ -53,9 +61,10 @@ Chaque appel crée un dossier unique dans `runs/` (ignoré par Git) :
 - `events.jsonl` : sortie JSONL de Codex ;
 - `stderr.log` : diagnostics standard ;
 - `response.txt` : dernier message de Codex ;
-- `metadata.json` : statut, durée, code de sortie et options non sensibles.
+- `output_schema.json` : schéma structuré demandé, uniquement lorsqu’il est fourni ;
+- `metadata.json` : statut, durée, code de sortie, usage, identifiant de thread et options non sensibles.
 
-Les erreurs attendues sont retournées dans un objet typé `CodexRunResult` : exécutable absent, timeout, code de sortie Codex non nul ou réponse finale absente. Les variables d’environnement et identifiants ne sont jamais journalisés.
+Les variables d’environnement et identifiants sensibles ne sont jamais journalisés.
 
 ## Limites actuelles
 

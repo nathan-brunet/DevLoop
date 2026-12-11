@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from .config import JsonValue
 
 
 class RunStatus(StrEnum):
@@ -15,6 +16,9 @@ class RunStatus(StrEnum):
     EXECUTABLE_NOT_FOUND = "executable_not_found"
     TIMED_OUT = "timed_out"
     MISSING_FINAL_RESPONSE = "missing_final_response"
+    INVALID_OUTPUT_SCHEMA = "invalid_output_schema"
+    MALFORMED_STRUCTURED_RESPONSE = "malformed_structured_response"
+    STRUCTURED_RESPONSE_SCHEMA_VIOLATION = "structured_response_schema_violation"
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +31,18 @@ class RunPaths:
     stderr: Path
     response: Path
     metadata: Path
+    output_schema: Path | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CodexUsage:
+    """Token counters reported by the final Codex turn, when available."""
+
+    input_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    cache_write_input_tokens: int | None = None
+    output_tokens: int | None = None
+    reasoning_output_tokens: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,3 +55,6 @@ class CodexRunResult:
     duration_seconds: float
     paths: RunPaths
     error_message: str | None = None
+    structured_response: JsonValue | None = None
+    usage: CodexUsage = CodexUsage()
+    thread_id: str | None = None

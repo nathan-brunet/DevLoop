@@ -18,6 +18,12 @@ class CodexClientTests(unittest.TestCase):
         self.project.mkdir()
         self.runs = self.project / "runs"
         self.client = CodexClient(executable="fake-codex")
+        self.schema = {
+            "type": "object",
+            "properties": {"status": {"type": "string"}},
+            "required": ["status"],
+            "additionalProperties": False,
+        }
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
@@ -82,6 +88,95 @@ class CodexClientTests(unittest.TestCase):
             result = self.client.run("test", self.project, runs_dir=self.runs)
 
         self.assertEqual(result.status, RunStatus.MISSING_FINAL_RESPONSE)
+
+    def test_valid_structured_response_is_parsed_validated_and_persisted(self) -> None:
+        def fake_run(command, **kwargs):
+            response_path = Path(command[command.index("--output-last-message") + 1])
+            response_path.write_text('{"status": "ok"}\n', encoding="utf-8")
+            events = (
+                '{"type":"thread.started","thread_id":"thread-123"}\n'
+                '{"type":"turn.completed","usage":{"input_tokens":12,'
+                '"cached_input_tokens":5,"cache_write_input_tokens":2,'
+                '"output_tokens":3,"reasoning_output_tokens":1}}\n'
+            )
+            return subprocess.CompletedProcess(command, 0, events, "")
+
+        with patch("devloop.codex_client.subprocess.run", side_effect=fake_run) as run:
+            result = self.client.run("json", self.project, runs_dir=self.runs, output_schema=self.schema)
+
+        command = run.call_args.args[0]
+        schema_path = Path(command[command.index("--output-schema") + 1])
+        self.assertEqual(result.status, RunStatus.SUCCEEDED)
+        self.assertEqual(result.structured_response, {"status": "ok"})
+        self.assertEqual(schema_path, result.paths.output_schema)
+        self.assertEqual(json.loads(schema_path.read_text(encoding="utf-8")), self.schema)
+        self.assertEqual(result.thread_id, "thread-123")
+        self.assertEqual(result.usage.input_tokens, 12)
+        self.assertEqual(result.usage.cached_input_tokens, 5)
+        self.assertEqual(result.usage.cache_write_input_tokens, 2)
+        self.assertEqual(result.usage.output_tokens, 3)
+        self.assertEqual(result.usage.reasoning_output_tokens, 1)
+        metadata = json.loads(result.paths.metadata.read_text(encoding="utf-8"))
+        self.assertEqual(metadata["thread_id"], "thread-123")
+        self.assertEqual(metadata["usage"]["input_tokens"], 12)
+
+    def test_malformed_structured_response_is_not_success(self) -> None:
+        def fake_run(command, **kwargs):
+            Path(command[command.index("--output-last-message") + 1]).write_text("{bad json", encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with patch("devloop.codex_client.subprocess.run", side_effect=fake_run):
+            result = self.client.run("json", self.project, runs_dir=self.runs, output_schema=self.schema)
+
+        self.assertEqual(result.status, RunStatus.MALFORMED_STRUCTURED_RESPONSE)
+        self.assertIsNone(result.structured_response)
+
+    def test_schema_nonconforming_response_is_not_success(self) -> None:
+        def fake_run(command, **kwargs):
+            Path(command[command.index("--output-last-message") + 1]).write_text('{"status": 3}', encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with patch("devloop.codex_client.subprocess.run", side_effect=fake_run):
+            result = self.client.run("json", self.project, runs_dir=self.runs, output_schema=self.schema)
+
+        self.assertEqual(result.status, RunStatus.STRUCTURED_RESPONSE_SCHEMA_VIOLATION)
+        self.assertEqual(result.structured_response, {"status": 3})
+
+    def test_invalid_schema_is_recorded_without_starting_codex(self) -> None:
+        invalid_schema = {"type": 3}
+        with patch("devloop.codex_client.subprocess.run") as run:
+            result = self.client.run("json", self.project, runs_dir=self.runs, output_schema=invalid_schema)
+
+        self.assertEqual(result.status, RunStatus.INVALID_OUTPUT_SCHEMA)
+        self.assertIn("Invalid output schema", result.error_message)
+        self.assertTrue(result.paths.metadata.is_file())
+        run.assert_not_called()
+
+    def test_no_schema_preserves_plain_text_behavior(self) -> None:
+        def fake_run(command, **kwargs):
+            Path(command[command.index("--output-last-message") + 1]).write_text("plain text", encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with patch("devloop.codex_client.subprocess.run", side_effect=fake_run) as run:
+            result = self.client.run("text", self.project, runs_dir=self.runs)
+
+        self.assertEqual(result.status, RunStatus.SUCCEEDED)
+        self.assertEqual(result.final_response, "plain text")
+        self.assertIsNone(result.structured_response)
+        self.assertNotIn("--output-schema", run.call_args.args[0])
+
+    def test_missing_usage_and_malformed_events_are_ignored(self) -> None:
+        def fake_run(command, **kwargs):
+            Path(command[command.index("--output-last-message") + 1]).write_text("text", encoding="utf-8")
+            events = "not json\n{\"type\":\"turn.completed\",\"usage\":\"bad\"}\n"
+            return subprocess.CompletedProcess(command, 0, events, "")
+
+        with patch("devloop.codex_client.subprocess.run", side_effect=fake_run):
+            result = self.client.run("text", self.project, runs_dir=self.runs)
+
+        self.assertEqual(result.status, RunStatus.SUCCEEDED)
+        self.assertEqual(result.usage.input_tokens, None)
+        self.assertIsNone(result.thread_id)
 
 
 if __name__ == "__main__":
