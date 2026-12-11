@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from devloop.agents.developer import DeveloperReport, DeveloperRun
 from devloop.agents.reviewer import ReviewCriterion, ReviewIssue, ReviewerReport, ReviewerRun
+from devloop.checkpoints import CheckpointReport, CheckpointStatus
 from devloop.models import CodexRunResult, CodexUsage, RunPaths, RunStatus
 from devloop.orchestrator import Orchestrator, OrchestratorConfig, ProjectLock
 from devloop.run_state import WorkflowStatus
@@ -99,9 +100,10 @@ class OrchestratorTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp.cleanup()
 
-    def _run(self, developer, reviewer, tests, workspace_manager=None, **kwargs):
+    def _run(self, developer, reviewer, tests, workspace_manager=None, checkpoint_manager=None, **kwargs):
         config = OrchestratorConfig(self.project, self.task, "python-unittest", True, **kwargs)
-        orchestrator = Orchestrator(developer, reviewer, tests, runs_dir=self.root / "runs", workspace_manager=workspace_manager)
+        orchestrator = Orchestrator(developer, reviewer, tests, runs_dir=self.root / "runs",
+                                    workspace_manager=workspace_manager, checkpoint_manager=checkpoint_manager)
         with patch("devloop.orchestrator.validate_target_project", side_effect=lambda path: Path(path).resolve()), \
              patch("devloop.orchestrator._git_head", return_value="head"), \
              patch("devloop.orchestrator._git_status", return_value=[]):
@@ -137,6 +139,47 @@ class OrchestratorTests(unittest.TestCase):
             self.assertEqual(repair_developer.implement_calls, 0)
         finally:
             self.task = original_task
+
+    def test_checkpoint_is_skipped_by_default_and_refused_in_direct_mode(self) -> None:
+        class FakeCheckpoint:
+            def __init__(self): self.calls = 0
+            def create(self, *args, **kwargs): self.calls += 1; raise AssertionError("must not be called")
+        checkpoint = FakeCheckpoint()
+        result = self._run(FakeDeveloper(self.root), FakeReviewer(self.root, [_report("approved")]),
+                           FakeTests(self.root, [TestStatus.PASSED]), checkpoint_manager=checkpoint)
+        self.assertEqual(result.status, WorkflowStatus.SUCCEEDED)
+        self.assertEqual(result.checkpoint.status, CheckpointStatus.SKIPPED)
+        self.assertEqual(checkpoint.calls, 0)
+        result = self._run(FakeDeveloper(self.root), FakeReviewer(self.root, [_report("approved")]),
+                           FakeTests(self.root, [TestStatus.PASSED]), checkpoint=True)
+        self.assertEqual(result.status, WorkflowStatus.FAILED)
+        self.assertIn("workspace worktree", result.reason)
+
+    def test_approved_worktree_checkpoint_is_persisted(self) -> None:
+        workspace = self.root / "checkpoint-workspace"
+        workspace.mkdir()
+        info = WorkspaceInfo("workspace-checkpoint", self.project, workspace, "devloop/workspace-checkpoint", "head")
+        class FakeWorkspaceManager:
+            def create(self, project): return info
+        class FakeCheckpoint:
+            def create(self, *args, **kwargs):
+                return CheckpointReport(CheckpointStatus.CREATED, "new-head", "head", info.workspace_branch,
+                                        "devloop: complete task", ("app.py",), kwargs["approved_fingerprint"], 1.0)
+        result = self._run(FakeDeveloper(self.root), FakeReviewer(self.root, [_report("approved")]),
+                           FakeTests(self.root, [TestStatus.PASSED]), workspace_manager=FakeWorkspaceManager(),
+                           checkpoint_manager=FakeCheckpoint(), workspace_mode="worktree", checkpoint=True)
+        self.assertEqual(result.status, WorkflowStatus.SUCCEEDED)
+        self.assertEqual(result.checkpoint.commit_hash, "new-head")
+        payload = json.loads(result.paths.report.read_text(encoding="utf-8"))
+        self.assertEqual(payload["checkpoint"]["commit_hash"], "new-head")
+
+    def test_failed_tests_do_not_create_checkpoint(self) -> None:
+        class FakeCheckpoint:
+            def create(self, *args, **kwargs): raise AssertionError("must not be called")
+        result = self._run(FakeDeveloper(self.root), FakeReviewer(self.root, [_report("changes_required", True)]),
+                           FakeTests(self.root, [TestStatus.FAILED]), checkpoint_manager=FakeCheckpoint(), checkpoint=True,
+                           max_corrections=0)
+        self.assertEqual(result.status, WorkflowStatus.MAX_CORRECTIONS_REACHED)
 
     def test_immediate_success_persists_state_report_and_usage(self) -> None:
         result = self._run(FakeDeveloper(self.root), FakeReviewer(self.root, [_report("approved")]),

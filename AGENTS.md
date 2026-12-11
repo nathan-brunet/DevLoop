@@ -16,3 +16,4 @@
 - Reviewer acceptance criteria are identified by generated `AC-###` IDs; validation must reject unknown, duplicate, or missing IDs while retaining invalid-review audit evidence.
 - Protected paths take precedence over generic test-improvement instructions. Generated artifacts remain integrity-visible; never automatically delete user or generated files.
 - Worktree runs use a dedicated `devloop/<run-id>` branch under DevLoop-managed `workspaces/`; never remove, force-update, merge, or push these workspaces automatically.
+- Checkpoints are orchestrator-only commits for approved worktrees. Disable hooks and commit signing for deterministic checkpoints, never invent Git identity, and never stage ignored, sensitive, or agent-declared paths blindly.

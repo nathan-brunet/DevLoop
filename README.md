@@ -119,6 +119,16 @@ python -m devloop run --workspace worktree --mode develop --project ../project -
 
 Le dépôt original doit être propre et avoir au moins un commit. Le mode worktree écrit `workspace_mode`, chemin original, chemin du worktree, branche, commit de base et identifiant dans la configuration, l’état et le rapport final. DevLoop ne supprime jamais automatiquement un worktree ou sa branche, même en cas d’échec. Les worktrees isolent les fichiers Git, pas l’exécution système : ils ne constituent pas un mécanisme de sécurité contre du code non fiable.
 
+### Checkpoints Git
+
+Ajoutez `--checkpoint` avec `--workspace worktree` pour créer un commit uniquement après des tests indépendants réussis et un verdict Reviewer `approved` valide :
+
+```powershell
+python -m devloop run --workspace worktree --mode repair --project ../project --task ../project/TASK.md --test-preset python-unittest --allow-local-test-execution --checkpoint
+```
+
+Le commit est créé exclusivement par l’orchestrateur, avec le message `devloop: complete <identifiant>`. DevLoop sélectionne les modifications réelles via Git, exclut les fichiers ignorés, bloque des noms manifestement sensibles et vérifie l’empreinte approuvée avant l’indexation puis le commit. Il ne crée pas de commit vide. Les hooks et la signature Git sont désactivés pour ce commit afin qu’aucune automatisation ne modifie silencieusement le contenu validé ; l’identité Git existante est requise et DevLoop ne la configure jamais. Cette protection n’est pas un scanner de secrets complet.
+
 Le mode par défaut est `develop`. Utilisez `--mode repair` pour partir d’une implémentation existante : DevLoop exécute alors d’abord les tests et le Reviewer, puis appelle le Developer uniquement pour des corrections applicatives nécessaires. Chaque intervention du Developer compte comme une correction.
 
 ```powershell

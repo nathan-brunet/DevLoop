@@ -12,6 +12,7 @@ from typing import Callable, Protocol
 
 from .agents.developer import DeveloperAgent, DeveloperRun, validate_target_project
 from .agents.reviewer import ReviewerAgent, ReviewerRun
+from .checkpoints import CheckpointManager, CheckpointReport, CheckpointStatus
 from .models import CodexUsage, RunStatus
 from .run_state import RunPaths, RunStateStore, WorkflowStatus
 from .tasks import DevelopmentTask, load_task
@@ -52,6 +53,7 @@ class OrchestratorConfig:
     base_ref: str = "HEAD"
     mode: str = "develop"
     workspace_mode: str = "direct"
+    checkpoint: bool = False
 
     def __post_init__(self) -> None:
         if self.max_corrections < 0 or self.agent_timeout_seconds <= 0 or self.test_timeout_seconds <= 0 or self.run_timeout_seconds <= 0:
@@ -73,6 +75,7 @@ class OrchestratorResult:
     final_reviewer_status: str | None
     final_test_status: TestStatus | None
     workspace: WorkspaceInfo | None = None
+    checkpoint: CheckpointReport | None = None
 
 
 class ProjectLock:
@@ -102,13 +105,15 @@ class Orchestrator:
 
     def __init__(self, developer: DeveloperWorkflowAgent, reviewer: ReviewerWorkflowAgent,
                  test_runner: TestWorkflowRunner, *, runs_dir: Path | str | None = None,
-                 progress: Callable[[str], None] | None = None, workspace_manager: WorkspaceManager | None = None) -> None:
+                 progress: Callable[[str], None] | None = None, workspace_manager: WorkspaceManager | None = None,
+                 checkpoint_manager: CheckpointManager | None = None) -> None:
         self._developer = developer
         self._reviewer = reviewer
         self._test_runner = test_runner
         self._runs_dir = Path(runs_dir) if runs_dir is not None else Path(__file__).resolve().parents[1] / "runs"
         self._progress = progress or (lambda message: None)
         self._workspace_manager = workspace_manager or WorkspaceManager()
+        self._checkpoint_manager = checkpoint_manager or CheckpointManager()
         self._workspace_context: dict[str, object] = {}
 
     def run(self, config: OrchestratorConfig) -> OrchestratorResult:
@@ -140,7 +145,7 @@ class Orchestrator:
                 store.save_report(_final_report(WorkflowStatus.FAILED, reason, time.monotonic() - started, 0, 0,
                                                 config.mode, config.workspace_mode, original_project, None,
                                                 initial_head, initial_head, fingerprint, fingerprint, _git_status(original_project),
-                                                [], None, None))
+                                                [], None, None, None))
                 return OrchestratorResult(WorkflowStatus.FAILED, reason, time.monotonic() - started, 0, 0,
                                           store.paths, None, None, None)
             project = validate_target_project(workspace.workspace_dir)
@@ -148,11 +153,13 @@ class Orchestrator:
         self._workspace_context = _workspace_context(config.workspace_mode, original_project, workspace)
         store.update_config(_config_json(config, original_project, workspace))
         initial_head, initial_fingerprint = _git_head(project), project_fingerprint(project)
+        base_initial_head = initial_head
         protected_tests = _protected_test_files(project) if config.mode == "repair" else None
         iterations = corrections = 0
         history: list[dict[str, object]] = []
         final_reviewer: ReviewerRun | None = None
         final_test: TestReport | None = None
+        checkpoint: CheckpointReport | None = None
         status = WorkflowStatus.FAILED
         reason = "workflow did not complete"
         self._save(store, "started", iterations, corrections, initial_head, initial_fingerprint, history)
@@ -209,6 +216,15 @@ class Orchestrator:
                         raise ValueError(final_reviewer.validation_error or "Reviewer returned no report")
                     if report.status == "approved" and final_test.status is TestStatus.PASSED:
                         status, reason = WorkflowStatus.SUCCEEDED, "approved with independent passing tests"
+                        checkpoint = self._checkpoint(config, workspace, task, initial_head, expected_fingerprint,
+                                                      corrections, final_test, report.status, store.paths.run_dir.name,
+                                                      history)
+                        store.event("checkpoint_finished", **_checkpoint_json(checkpoint))
+                        if checkpoint.status is CheckpointStatus.FAILED:
+                            status, reason = WorkflowStatus.FAILED, checkpoint.error_message or "checkpoint failed"
+                        elif checkpoint.status is CheckpointStatus.CREATED:
+                            initial_head = checkpoint.commit_hash or initial_head
+                        self._save(store, "checkpointed", iterations, corrections, initial_head, expected_fingerprint, history)
                         break
                     if report.status == "blocked":
                         status, reason = WorkflowStatus.BLOCKED, "Reviewer blocked"
@@ -255,15 +271,15 @@ class Orchestrator:
         duration = time.monotonic() - started
         final_fingerprint = project_fingerprint(project)
         report_json = _final_report(status, reason, duration, iterations, corrections, config.mode, config.workspace_mode,
-                                    original_project, workspace, initial_head, _git_head(project),
+                                    original_project, workspace, base_initial_head, _git_head(project),
                                     initial_fingerprint, final_fingerprint, _git_status(project), history,
-                                    final_reviewer, final_test)
+                                    final_reviewer, final_test, checkpoint)
         store.save_report(report_json)
         self._save(store, status, iterations, corrections, initial_head, final_fingerprint, history)
         self._announce(f"workflow finished: {status}")
         return OrchestratorResult(status, reason, duration, iterations, corrections, store.paths,
                                   final_reviewer.report.status if final_reviewer and final_reviewer.report else None,
-                                  final_test.status if final_test else None, workspace)
+                                  final_test.status if final_test else None, workspace, checkpoint)
 
     def _verify(self, project: Path, expected_head: str, task_path: Path, task_text: str) -> str:
         if _git_head(project) != expected_head:
@@ -284,6 +300,24 @@ class Orchestrator:
 
     def _announce(self, message: str) -> None:
         self._progress(message)
+
+    def _checkpoint(self, config: OrchestratorConfig, workspace: WorkspaceInfo | None, task: DevelopmentTask,
+                    expected_head: str, fingerprint: str, corrections: int, tests: TestReport, reviewer_status: str,
+                    workflow_id: str, history: list[dict[str, object]]) -> CheckpointReport:
+        if not config.checkpoint:
+            report = CheckpointReport(CheckpointStatus.SKIPPED, None, expected_head,
+                                      workspace.workspace_branch if workspace else None, None, (), fingerprint, 0.0)
+        elif workspace is None:
+            report = CheckpointReport(CheckpointStatus.FAILED, None, expected_head, None, None, (), fingerprint, 0.0,
+                                      "checkpoint requires --workspace worktree")
+        else:
+            protected = tuple(path for item in history if item["stage"] == "protected_files_violation"
+                              for path in item["paths"])
+            report = self._checkpoint_manager.create(workspace, task, expected_head=expected_head,
+                approved_fingerprint=fingerprint, corrections=corrections, tests_status=tests.status,
+                reviewer_status=reviewer_status, protected_files_modified=protected, workflow_id=workflow_id)
+        history.append(_checkpoint_event(report))
+        return report
 
 
 def _read_task(path: Path) -> str:
@@ -335,6 +369,19 @@ def _test_event(report: TestReport) -> dict[str, object]:
             "logs": str(report.paths.run_dir), "exit_code": report.exit_code}
 
 
+def _checkpoint_event(report: CheckpointReport) -> dict[str, object]:
+    return {"stage": "checkpoint", **_checkpoint_json(report)}
+
+
+def _checkpoint_json(report: CheckpointReport | None) -> dict[str, object] | None:
+    if report is None:
+        return None
+    return {"status": report.status, "commit_hash": report.commit_hash, "parent_commit": report.parent_commit,
+            "branch": report.branch, "message": report.message, "files": list(report.files),
+            "approved_fingerprint": report.approved_fingerprint, "duration_seconds": report.duration_seconds,
+            "error_message": report.error_message}
+
+
 def _review_event(run: ReviewerRun, task: DevelopmentTask) -> dict[str, object]:
     return {"stage": "review", "technical_status": str(run.codex_result.status), "report_status": run.report.status if run.report else None,
             "logs": str(run.codex_result.paths.run_dir), "usage": _usage(run.codex_result.usage),
@@ -350,7 +397,7 @@ def _final_report(status: WorkflowStatus, reason: str, duration: float, iteratio
                   workspace_mode: str, original_project: Path, workspace: WorkspaceInfo | None,
                   initial_head: str, final_head: str, initial_fingerprint: str, final_fingerprint: str,
                   final_status: list[str], history: list[dict[str, object]], reviewer: ReviewerRun | None,
-                  tests: TestReport | None) -> dict[str, object]:
+                  tests: TestReport | None, checkpoint: CheckpointReport | None) -> dict[str, object]:
     usage_rows = [item["usage"] for item in history if "usage" in item]
     usage = {key: (sum(row[key] for row in usage_rows if row[key] is not None) if any(row[key] is not None for row in usage_rows) else None)
              for key in ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens")}
@@ -370,7 +417,8 @@ def _final_report(status: WorkflowStatus, reason: str, duration: float, iteratio
             "unresolved_issues": ([issue.description for issue in reviewer.report.issues] if reviewer and reviewer.report else []),
             "resolved_issues": [],
             "protected_files_modified": [path for item in history if item["stage"] == "protected_files_violation"
-                                         for path in item["paths"]]}
+                                         for path in item["paths"]],
+            "checkpoint": _checkpoint_json(checkpoint)}
 
 
 def _config_json(config: OrchestratorConfig, original_project: Path, workspace: WorkspaceInfo | None) -> dict[str, object]:
@@ -383,7 +431,8 @@ def _config_json(config: OrchestratorConfig, original_project: Path, workspace: 
             "task": str(config.task_path.resolve()), "test_preset": config.test_preset,
             "max_corrections": config.max_corrections, "agent_timeout_seconds": config.agent_timeout_seconds,
             "test_timeout_seconds": config.test_timeout_seconds, "run_timeout_seconds": config.run_timeout_seconds,
-            "developer_model": config.developer_model, "reviewer_model": config.reviewer_model, "mode": config.mode}
+            "developer_model": config.developer_model, "reviewer_model": config.reviewer_model, "mode": config.mode,
+            "checkpoint": config.checkpoint}
 
 
 def _workspace_task_path(task: Path, original: Path, workspace: Path) -> Path:

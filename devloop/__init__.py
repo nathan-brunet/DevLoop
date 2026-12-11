@@ -2,6 +2,7 @@
 
 from .agents import DeveloperAgent, DeveloperReport, DeveloperRun, ReviewerAgent, ReviewerReport, ReviewerRun
 from .codex_client import CodexClient
+from .checkpoints import CheckpointManager, CheckpointReport, CheckpointStatus
 from .models import CodexRunResult, CodexUsage, RunStatus
 from .orchestrator import Orchestrator, OrchestratorConfig, OrchestratorResult
 from .tasks import AcceptanceCriterion, DevelopmentTask, load_task
@@ -10,6 +11,9 @@ from .workspace import WorkspaceInfo, WorkspaceManager
 
 __all__ = [
     "CodexClient",
+    "CheckpointManager",
+    "CheckpointReport",
+    "CheckpointStatus",
     "CodexRunResult",
     "CodexUsage",
     "DeveloperAgent",
