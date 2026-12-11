@@ -1,0 +1,120 @@
+"""A small, auditable Developer agent backed by :class:`CodexClient`."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from dataclasses import dataclass
+from importlib.resources import files
+from pathlib import Path
+from typing import Protocol
+
+from ..codex_client import CodexClient
+from ..config import JsonValue
+from ..models import CodexRunResult, RunStatus
+from ..tasks import DevelopmentTask
+
+
+class CodexRunner(Protocol):
+    def run(
+        self, prompt: str, project_dir: Path | str, *, sandbox: str = ..., timeout_seconds: float = ...,
+        model: str | None = ..., runs_dir: Path | str | None = ...,
+        output_schema: dict[str, JsonValue] | None = ...,
+    ) -> CodexRunResult: ...
+
+
+@dataclass(frozen=True, slots=True)
+class DeveloperReport:
+    status: str
+    summary: str
+    files_changed: tuple[str, ...]
+    tests: tuple[dict[str, str], ...]
+    known_issues: tuple[str, ...]
+    decisions: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DeveloperRun:
+    """Technical Codex result plus the declarative report it returned."""
+
+    codex_result: CodexRunResult
+    report: DeveloperReport | None
+
+    @property
+    def technical_succeeded(self) -> bool:
+        return self.codex_result.status is RunStatus.SUCCEEDED
+
+
+class DeveloperAgent:
+    """Implement or correct one task in an explicitly selected clean Git project."""
+
+    def __init__(self, client: CodexRunner, *, runs_dir: Path | str | None = None) -> None:
+        self._client = client
+        self._runs_dir = Path(runs_dir) if runs_dir is not None else _default_runs_dir()
+
+    def implement(self, task: DevelopmentTask, project_dir: Path | str, *, model: str | None = None,
+                  timeout_seconds: float = 300.0) -> DeveloperRun:
+        return self._run(task, project_dir, template="developer.md", problems=(), model=model,
+                         timeout_seconds=timeout_seconds)
+
+    def correct(self, task: DevelopmentTask, problems: tuple[str, ...] | list[str], project_dir: Path | str, *,
+                model: str | None = None, timeout_seconds: float = 300.0) -> DeveloperRun:
+        if not problems or not all(problem.strip() for problem in problems):
+            raise ValueError("at least one non-empty problem is required for correction")
+        return self._run(task, project_dir, template="correction.md", problems=tuple(problems), model=model,
+                         timeout_seconds=timeout_seconds)
+
+    def _run(self, task: DevelopmentTask, project_dir: Path | str, *, template: str, problems: tuple[str, ...],
+             model: str | None, timeout_seconds: float) -> DeveloperRun:
+        project = validate_target_project(project_dir)
+        prompt = self._build_prompt(task, template, problems)
+        result = self._client.run(prompt, project, sandbox="workspace-write", timeout_seconds=timeout_seconds,
+                                  model=model, runs_dir=self._runs_dir, output_schema=developer_schema())
+        report = _report_from_response(result.structured_response) if result.status is RunStatus.SUCCEEDED else None
+        return DeveloperRun(result, report)
+
+    @staticmethod
+    def _build_prompt(task: DevelopmentTask, template: str, problems: tuple[str, ...]) -> str:
+        source = files("devloop").joinpath("prompts", template).read_text(encoding="utf-8")
+        criteria = "\n".join(f"- {item}" for item in task.acceptance_criteria)
+        constraints = "\n".join(f"- {item}" for item in task.constraints) or "- Aucune contrainte supplémentaire."
+        issue_text = "\n".join(f"- {item}" for item in problems) or "- Sans objet."
+        return source.format(identifier=task.identifier, title=task.title, description=task.description,
+                             acceptance_criteria=criteria, constraints=constraints, problems=issue_text)
+
+
+def developer_schema() -> dict[str, JsonValue]:
+    """Return a fresh strict schema compatible with Codex CLI."""
+    return json.loads(files("devloop").joinpath("schemas", "developer.json").read_text(encoding="utf-8"))
+
+
+def validate_target_project(project_dir: Path | str) -> Path:
+    project = Path(project_dir).expanduser().resolve()
+    if not project.is_dir():
+        raise ValueError(f"target project is not a directory: {project}")
+    if project == _devloop_root():
+        raise ValueError("DevLoop itself cannot be used as the target project")
+    completed = subprocess.run(["git", "-C", str(project), "status", "--porcelain"], text=True,
+                               encoding="utf-8", errors="replace", capture_output=True, check=False)
+    if completed.returncode != 0:
+        raise ValueError(f"target project is not a Git repository: {project}")
+    if completed.stdout.strip():
+        raise ValueError(f"target project has uncommitted changes: {project}")
+    return project
+
+
+def _report_from_response(value: JsonValue | None) -> DeveloperReport:
+    if not isinstance(value, dict):
+        raise ValueError("Codex returned no developer report")
+    # The client already validates the schema; these conversions make the public API immutable.
+    return DeveloperReport(value["status"], value["summary"], tuple(value["files_changed"]),
+                           tuple(dict(test) for test in value["tests"]), tuple(value["known_issues"]),
+                           tuple(value["decisions"]))
+
+
+def _devloop_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _default_runs_dir() -> Path:
+    return _devloop_root() / "runs"

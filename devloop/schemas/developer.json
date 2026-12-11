@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "status": {"type": "string", "enum": ["implemented", "partial", "blocked"]},
+    "summary": {"type": "string", "minLength": 1},
+    "files_changed": {"type": "array", "items": {"type": "string"}},
+    "tests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "command": {"type": "string"},
+          "status": {"type": "string", "enum": ["passed", "failed", "not_run"]},
+          "details": {"type": "string"}
+        },
+        "required": ["command", "status", "details"],
+        "additionalProperties": false
+      }
+    },
+    "known_issues": {"type": "array", "items": {"type": "string"}},
+    "decisions": {"type": "array", "items": {"type": "string"}}
+  },
+  "required": ["status", "summary", "files_changed", "tests", "known_issues", "decisions"],
+  "additionalProperties": false
+}

@@ -14,3 +14,6 @@ devloop = "devloop.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["devloop*"]
+
+[tool.setuptools.package-data]
+devloop = ["prompts/*.md", "schemas/*.json"]

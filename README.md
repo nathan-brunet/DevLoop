@@ -1,5 +1,34 @@
 # DevLoop
 
+## Developer Agent
+
+Le premier agent implémente une tâche dans un dépôt Git cible distinct, explicitement fourni et propre. Il utilise `workspace-write`, l’approbation Codex `never`, conserve ses logs dans `runs/` de DevLoop (jamais dans le dépôt cible) et demande à Codex un rapport JSON strict. Le statut `implemented` est déclaratif : il ne remplace pas une revue indépendante.
+
+```powershell
+python -m devloop develop --project ../devloop-playground --task ../devloop-playground/TASK.md --timeout 600
+```
+
+Exemple de `TASK.md` :
+
+```markdown
+# Ajouter l’export CSV
+
+Identifiant: export-csv
+
+Ajouter un export CSV des éléments visibles dans la page de rapports.
+
+## Critères d’acceptation
+
+- L’export contient les colonnes affichées.
+- Les tests existants restent verts.
+
+## Contraintes
+
+- Ne pas ajouter de dépendance.
+```
+
+Le premier titre est le titre de la tâche. `Identifiant:` est facultatif (le nom du fichier est alors utilisé). Les sections « Critères d’acceptation » et « Contraintes » sont reconnues, sans front matter ni syntaxe fragile.
+
 DevLoop est la fondation d’un orchestrateur Python pour des workflows de développement assistés par Codex CLI. Il exécute une demande de façon non interactive, conserve ses artefacts et fournit des smoke tests réels opt-in.
 
 ## Prérequis et installation

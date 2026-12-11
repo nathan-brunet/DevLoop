@@ -8,3 +8,4 @@
 - Default to the least permissive sandbox that fulfills the task. Do not use `danger-full-access` unless a future, explicit requirement authorizes it.
 - Tests must mock subprocess execution. Do not make nested real Codex calls in automated tests.
 - Keep user-facing documentation in French unless a task requests another language.
+- The Developer Agent must receive an explicit, clean Git target distinct from this repository; keep its run logs outside that target.
