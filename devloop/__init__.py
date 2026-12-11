@@ -4,7 +4,7 @@ from .agents import DeveloperAgent, DeveloperReport, DeveloperRun, ReviewerAgent
 from .codex_client import CodexClient
 from .models import CodexRunResult, CodexUsage, RunStatus
 from .orchestrator import Orchestrator, OrchestratorConfig, OrchestratorResult
-from .tasks import DevelopmentTask, load_task
+from .tasks import AcceptanceCriterion, DevelopmentTask, load_task
 from .test_runner import TestReport, TestRunner, TestStatus
 
 __all__ = [
@@ -18,6 +18,7 @@ __all__ = [
     "ReviewerReport",
     "ReviewerRun",
     "DevelopmentTask",
+    "AcceptanceCriterion",
     "RunStatus",
     "Orchestrator",
     "OrchestratorConfig",

@@ -16,9 +16,10 @@ from devloop.test_runner import TestReport, TestRunPaths, TestStatus, project_fi
 
 class FakeDeveloper:
     def __init__(self, root: Path, *, fail: bool = False, change_task: Path | None = None,
-                 change_test: Path | None = None) -> None:
-        self.root, self.fail, self.change_task, self.change_test = root, fail, change_task, change_test
+                 change_test: Path | None = None, new_test: Path | None = None) -> None:
+        self.root, self.fail, self.change_task, self.change_test, self.new_test = root, fail, change_task, change_test, new_test
         self.implement_calls = self.correction_calls = 0
+        self.correction_kwargs: list[dict[str, object]] = []
 
     def implement(self, task, project_dir, *, model, timeout_seconds):
         self.implement_calls += 1
@@ -28,8 +29,11 @@ class FakeDeveloper:
 
     def _correct_controlled(self, task, problems, project_dir, **kwargs):
         self.correction_calls += 1
+        self.correction_kwargs.append(kwargs)
         if self.change_test:
             self.change_test.write_text("weakened", encoding="utf-8")
+        if self.new_test:
+            self.new_test.write_text("new test", encoding="utf-8")
         return _developer_run(self.root)
 
 
@@ -77,7 +81,7 @@ def _review_run(root: Path, report: ReviewerReport, status: RunStatus = RunStatu
 
 def _report(status: str, blocking: bool = False) -> ReviewerReport:
     issues = (ReviewIssue("REV-1", "high", "bug", True, "a.py", "broken", "proof", "fix it"),) if blocking else ()
-    return ReviewerReport(status, "summary", (ReviewCriterion("works", "passed", "proof"),), issues, (), (), ())
+    return ReviewerReport(status, "summary", (ReviewCriterion("AC-001", "passed", "proof"),), issues, (), (), ())
 
 
 class OrchestratorTests(unittest.TestCase):
@@ -176,16 +180,47 @@ class OrchestratorTests(unittest.TestCase):
         protected = self.project / "tests" / "test_existing.py"
         protected.parent.mkdir()
         protected.write_text("original", encoding="utf-8")
-        result = self._run(FakeDeveloper(self.root, change_test=protected),
+        developer = FakeDeveloper(self.root, change_test=protected)
+        result = self._run(developer,
                            FakeReviewer(self.root, [_report("changes_required", True)]),
                            FakeTests(self.root, [TestStatus.PASSED]), mode="repair")
         self.assertEqual(result.status, WorkflowStatus.FAILED)
         self.assertIn("protected pre-existing tests", result.reason)
+        self.assertEqual(developer.correction_kwargs[0]["protected_paths"], ("tests/test_existing.py",))
+        payload = json.loads(result.paths.report.read_text(encoding="utf-8"))
+        self.assertEqual(payload["protected_files_modified"], ["tests/test_existing.py"])
+        self.assertEqual(payload["usage"]["input_tokens"], 2)
+        self.assertTrue(any(item["stage"] == "correction" for item in payload["steps"]))
+
+    def test_repair_allows_a_new_nonprotected_test_file(self) -> None:
+        protected = self.project / "tests" / "test_existing.py"
+        protected.parent.mkdir()
+        protected.write_text("original", encoding="utf-8")
+        new_test = self.project / "tests" / "test_added.py"
+        developer = FakeDeveloper(self.root, new_test=new_test)
+        result = self._run(developer, FakeReviewer(self.root, [_report("changes_required", True), _report("approved")]),
+                           FakeTests(self.root, [TestStatus.PASSED, TestStatus.PASSED]), mode="repair")
+        self.assertEqual(result.status, WorkflowStatus.SUCCEEDED)
 
     def test_repair_stops_on_reviewer_technical_error(self) -> None:
         result = self._run(FakeDeveloper(self.root), FakeReviewer(self.root, [_report("approved")], fail=True),
                            FakeTests(self.root, [TestStatus.PASSED]), mode="repair")
         self.assertEqual(result.status, WorkflowStatus.FAILED)
+
+    def test_invalid_reviewer_report_keeps_logs_and_usage(self) -> None:
+        class InvalidReviewer:
+            def review(self, *args, **kwargs):
+                result = CodexRunResult(RunStatus.SUCCEEDED, '{"invalid": true}', 0, 2.0,
+                    _paths(self_root, "invalid-review"), usage=CodexUsage(input_tokens=11, output_tokens=7))
+                return ReviewerRun(result, None, "unknown acceptance criterion identifier")
+        self_root = self.root
+        result = self._run(FakeDeveloper(self.root), InvalidReviewer(), FakeTests(self.root, [TestStatus.PASSED]))
+        self.assertEqual(result.status, WorkflowStatus.FAILED)
+        payload = json.loads(result.paths.report.read_text(encoding="utf-8"))
+        self.assertEqual(payload["last_reviewer_validation_error"], "unknown acceptance criterion identifier")
+        self.assertEqual(payload["usage"]["input_tokens"], 13)
+        review = next(item for item in payload["steps"] if item["stage"] == "review")
+        self.assertTrue(review["raw_response"].endswith("response"))
 
 
 if __name__ == "__main__":

@@ -22,6 +22,8 @@ Description :
 Critères d’acceptation :
 {acceptance_criteria}
 
+Chaque objet de `acceptance_criteria` dans ta réponse doit utiliser exactement l’identifiant `AC-…` fourni ci-dessus. Ne crée aucun critère pour une contrainte et ne reformule pas un identifiant.
+
 Contraintes :
 {constraints}
 

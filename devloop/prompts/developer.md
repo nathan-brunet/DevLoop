@@ -19,4 +19,6 @@ Critères d'acceptation :
 Contraintes :
 {constraints}
 
+Utilise `python -B` lorsque possible afin de limiter les `__pycache__`. Ne supprime jamais automatiquement de fichiers générés ou utilisateur.
+
 Réponds uniquement avec le JSON conforme au schéma demandé. Le statut `implemented` exprime seulement ton appréciation de l'achèvement, pas une validation indépendante. Les chemins de `files_changed` sont déclaratifs.

@@ -10,7 +10,7 @@ from jsonschema.validators import validator_for
 
 from devloop.agents.reviewer import ReviewerAgent, reviewer_schema, validate_review_target
 from devloop.models import CodexRunResult, CodexUsage, RunPaths, RunStatus
-from devloop.tasks import DevelopmentTask
+from devloop.tasks import DevelopmentTask, load_task
 from devloop.test_runner import TestReport, TestRunPaths, TestStatus, project_fingerprint
 
 
@@ -34,7 +34,7 @@ class ReviewerAgentTests(unittest.TestCase):
                                     ("Les données persistent.",), ("Sans dépendance.",))
         self.report = {
             "status": "approved", "summary": "Revue satisfaisante.",
-            "acceptance_criteria": [{"criterion": "Les données persistent.", "status": "passed", "evidence": "repository.py écrit le fichier."}],
+            "acceptance_criteria": [{"criterion_id": "AC-001", "status": "passed", "evidence": "repository.py écrit le fichier."}],
             "issues": [], "tests": [{"command": "python -m unittest", "status": "passed", "details": "1 test."}],
             "recommendations": [], "limitations": [],
         }
@@ -99,12 +99,16 @@ class ReviewerAgentTests(unittest.TestCase):
         invalid = {**self.report, "issues": [{"id": "REV-001", "severity": "high", "category": "bug", "blocking": True,
                   "file": "app.py", "description": "Erreur.", "evidence": "Preuve.", "suggested_fix": "Corriger."}]}
         client = FakeClient(self._result(report=invalid))
-        with self._git_target(), self.assertRaisesRegex(ValueError, "approved review"):
-            ReviewerAgent(client).review(self.task, self.project)
-        invalid = {**self.report, "acceptance_criteria": [{"criterion": "Les données persistent.", "status": "unverified", "evidence": "Non vérifié."}]}
+        with self._git_target():
+            execution = ReviewerAgent(client).review(self.task, self.project)
+        self.assertIsNone(execution.report)
+        self.assertIn("approved review", execution.validation_error)
+        invalid = {**self.report, "acceptance_criteria": [{"criterion_id": "AC-001", "status": "unverified", "evidence": "Non vérifié."}]}
         client = FakeClient(self._result(report=invalid))
-        with self._git_target(), self.assertRaisesRegex(ValueError, "approved review"):
-            ReviewerAgent(client).review(self.task, self.project)
+        with self._git_target():
+            execution = ReviewerAgent(client).review(self.task, self.project)
+        self.assertIsNone(execution.report)
+        self.assertIn("approved review", execution.validation_error)
 
     def test_allows_dirty_and_untracked_target_but_rejects_invalid_or_own_project(self) -> None:
         with self._git_target():
@@ -126,8 +130,10 @@ class ReviewerAgentTests(unittest.TestCase):
 
     def test_rejects_approved_verdict_with_failed_independent_tests(self) -> None:
         client = FakeClient(self._result(report=self.report))
-        with self._git_target(), self.assertRaisesRegex(ValueError, "failed or unverified tests"):
-            ReviewerAgent(client).review(self.task, self.project, test_report=self._test_report(TestStatus.FAILED))
+        with self._git_target():
+            execution = ReviewerAgent(client).review(self.task, self.project, test_report=self._test_report(TestStatus.FAILED))
+        self.assertIsNone(execution.report)
+        self.assertIn("failed or unverified tests", execution.validation_error)
 
     def test_rejects_stale_test_evidence_and_missing_criteria(self) -> None:
         client = FakeClient(self._result(report=self.report))
@@ -135,8 +141,61 @@ class ReviewerAgentTests(unittest.TestCase):
             ReviewerAgent(client).review(self.task, self.project, test_report=self._test_report(fingerprint="obsolete"))
         missing = {**self.report, "acceptance_criteria": []}
         client = FakeClient(self._result(report=missing))
-        with self._git_target(), self.assertRaisesRegex(ValueError, "every original"):
-            ReviewerAgent(client).review(self.task, self.project)
+        with self._git_target():
+            execution = ReviewerAgent(client).review(self.task, self.project)
+        self.assertIsNone(execution.report)
+        self.assertIn("every original", execution.validation_error)
+
+    def test_ids_are_deterministic_and_allow_reordered_results(self) -> None:
+        task = DevelopmentTask("two", "Deux", "Description", ("Premier", "Second"))
+        report = {**self.report, "acceptance_criteria": [
+            {"criterion_id": "AC-002", "status": "passed", "evidence": "Deuxième."},
+            {"criterion_id": "AC-001", "status": "passed", "evidence": "Premier."},
+        ]}
+        client = FakeClient(self._result(report=report))
+        with self._git_target():
+            execution = ReviewerAgent(client).review(task, self.project)
+        self.assertEqual([item.id for item in task.identified_acceptance_criteria], ["AC-001", "AC-002"])
+        self.assertIsNotNone(execution.report)
+
+    def test_legacy_task_markdown_receives_generated_ids(self) -> None:
+        task_file = self.root / "legacy.md"
+        task_file.write_text("# Legacy\n\nDescription.\n\n## Critères d'acceptation\n- Premier\n- Second\n", encoding="utf-8")
+        task = load_task(task_file)
+        self.assertEqual([(item.id, item.text) for item in task.identified_acceptance_criteria],
+                         [("AC-001", "Premier"), ("AC-002", "Second")])
+
+    def test_rejects_duplicate_or_unknown_criterion_ids(self) -> None:
+        task = DevelopmentTask("two", "Deux", "Description", ("Premier", "Second"))
+        duplicate = {**self.report, "acceptance_criteria": [
+            {"criterion_id": "AC-001", "status": "passed", "evidence": "1"},
+            {"criterion_id": "AC-001", "status": "passed", "evidence": "2"},
+        ]}
+        client = FakeClient(self._result(report=duplicate))
+        with self._git_target():
+            execution = ReviewerAgent(client).review(task, self.project)
+        self.assertIn("every original", execution.validation_error)
+        unknown = {**duplicate, "acceptance_criteria": [
+            {"criterion_id": "AC-001", "status": "passed", "evidence": "1"},
+            {"criterion_id": "AC-999", "status": "passed", "evidence": "2"},
+        ]}
+        client = FakeClient(self._result(report=unknown))
+        with self._git_target():
+            execution = ReviewerAgent(client).review(task, self.project)
+        self.assertIn("every original", execution.validation_error)
+
+    def test_repair_regression_preserves_rejected_legacy_reviewer_response(self) -> None:
+        """The real repair run returned text criteria plus an extra constraint."""
+        legacy = {**self.report, "status": "changes_required", "acceptance_criteria": [
+            {"criterion": "Les données persistent.", "status": "failed", "evidence": "preuve"},
+            {"criterion": "Sans dépendance.", "status": "passed", "evidence": "contrainte"},
+        ]}
+        client = FakeClient(self._result(report=legacy))
+        with self._git_target():
+            execution = ReviewerAgent(client).review(self.task, self.project)
+        self.assertTrue(execution.technical_succeeded)
+        self.assertIsNone(execution.report)
+        self.assertIn("invalid reviewer report", execution.validation_error)
 
 
 if __name__ == "__main__":

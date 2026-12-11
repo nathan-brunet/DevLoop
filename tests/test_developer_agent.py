@@ -88,6 +88,13 @@ class DeveloperAgentTests(unittest.TestCase):
         self.assertIn("Sans dépendance.", prompt)
         self.assertIn("Tâche originale", prompt)
 
+    def test_controlled_correction_prompt_prioritizes_protected_paths(self) -> None:
+        prompt = DeveloperAgent._build_prompt(self.task, "correction.md", ("Bug bloquant.",),
+                                              ("tests/test_existing.py",))
+        self.assertIn("tests/test_existing.py", prompt)
+        self.assertIn("prioritaire", prompt)
+        self.assertIn("recommandations non bloquantes", prompt)
+
     def test_schema_accepts_all_developer_statuses_and_rejects_extra_property(self) -> None:
         validator = validator_for(developer_schema())(developer_schema())
         for status in ("implemented", "partial", "blocked"):

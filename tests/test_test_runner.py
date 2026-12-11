@@ -35,6 +35,7 @@ class TestRunnerTests(unittest.TestCase):
         self.assertEqual(report.command, ("test-python", "-B", "-m", "unittest", "discover", "-s", "tests", "-v"))
         self.assertEqual(run.call_args.kwargs["cwd"], self.project.resolve())
         self.assertFalse(run.call_args.kwargs["shell"])
+        self.assertEqual(run.call_args.kwargs["env"]["PYTHONDONTWRITEBYTECODE"], "1")
         self.assertEqual(report.project_fingerprint, project_fingerprint(self.project))
         self.assertTrue(report.paths.report.is_file())
         self.assertEqual(json.loads(report.paths.report.read_text(encoding="utf-8"))["tests_run"], 3)

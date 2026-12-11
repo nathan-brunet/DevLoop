@@ -17,7 +17,7 @@ from .developer import CodexRunner, validate_git_target_project
 
 @dataclass(frozen=True, slots=True)
 class ReviewCriterion:
-    criterion: str
+    criterion_id: str
     status: str
     evidence: str
 
@@ -56,6 +56,7 @@ class ReviewerReport:
 class ReviewerRun:
     codex_result: CodexRunResult
     report: ReviewerReport | None
+    validation_error: str | None = None
 
     @property
     def technical_succeeded(self) -> bool:
@@ -90,14 +91,19 @@ class ReviewerAgent:
             prompt, project, sandbox="read-only", timeout_seconds=timeout_seconds, model=model,
             runs_dir=self._runs_dir, output_schema=reviewer_schema(),
         )
-        report = _report_from_response(result.structured_response, task, test_report) if result.status is RunStatus.SUCCEEDED else None
+        if result.status is not RunStatus.SUCCEEDED:
+            return ReviewerRun(result, None)
+        try:
+            report = _report_from_response(result.structured_response, task, test_report)
+        except (KeyError, TypeError, ValueError) as exc:
+            return ReviewerRun(result, None, f"invalid reviewer report: {exc}")
         return ReviewerRun(result, report)
 
     @staticmethod
     def _build_prompt(task: DevelopmentTask, developer_report: JsonValue | None, test_report: TestReport | None,
                       base_ref: str) -> str:
         source = files("devloop").joinpath("prompts", "reviewer.md").read_text(encoding="utf-8")
-        criteria = "\n".join(f"- {item}" for item in task.acceptance_criteria)
+        criteria = "\n".join(f"- {item.id}: {item.text}" for item in task.identified_acceptance_criteria)
         constraints = "\n".join(f"- {item}" for item in task.constraints) or "- Aucune contrainte supplémentaire."
         declarative_report = (
             json.dumps(developer_report, ensure_ascii=False, indent=2)
@@ -128,7 +134,7 @@ def _report_from_response(value: JsonValue | None, task: DevelopmentTask,
                           test_report: TestReport | None) -> ReviewerReport:
     if not isinstance(value, dict):
         raise ValueError("Codex returned no reviewer report")
-    criteria = tuple(ReviewCriterion(item["criterion"], item["status"], item["evidence"])
+    criteria = tuple(ReviewCriterion(item["criterion_id"], item["status"], item["evidence"])
                      for item in value["acceptance_criteria"])
     issues = tuple(ReviewIssue(item["id"], item["severity"], item["category"], item["blocking"], item["file"],
                                item["description"], item["evidence"], item["suggested_fix"])
@@ -141,8 +147,9 @@ def _report_from_response(value: JsonValue | None, task: DevelopmentTask,
 
 
 def _validate_report_decisions(report: ReviewerReport, task: DevelopmentTask, test_report: TestReport | None) -> None:
-    reported_criteria = Counter(item.criterion for item in report.acceptance_criteria)
-    if reported_criteria != Counter(task.acceptance_criteria):
+    reported_criteria = Counter(item.criterion_id for item in report.acceptance_criteria)
+    expected_criteria = Counter(item.id for item in task.identified_acceptance_criteria)
+    if reported_criteria != expected_criteria:
         raise ValueError("review report must contain every original acceptance criterion exactly once")
     if report.status != "approved":
         return

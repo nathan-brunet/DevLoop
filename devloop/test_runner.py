@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import time
@@ -96,7 +97,8 @@ class TestRunner:
         started = time.monotonic()
         try:
             completed = subprocess.run(command, cwd=project, text=True, encoding="utf-8", errors="replace",
-                                       capture_output=True, timeout=timeout_seconds, check=False, shell=False)
+                                       capture_output=True, timeout=timeout_seconds, check=False, shell=False,
+                                       env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
             stdout, stderr = completed.stdout or "", completed.stderr or ""
             tests_run = _tests_run(stdout + "\n" + stderr)
             status = TestStatus.PASSED if completed.returncode == 0 and tests_run not in (None, 0) else TestStatus.FAILED

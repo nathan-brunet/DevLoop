@@ -8,6 +8,14 @@ from pathlib import Path
 
 
 @dataclass(frozen=True, slots=True)
+class AcceptanceCriterion:
+    """Canonical task criterion with its stable, generated identifier."""
+
+    id: str
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
 class DevelopmentTask:
     """Work requested from a development agent."""
 
@@ -26,6 +34,12 @@ class DevelopmentTask:
             raise ValueError("task description must not be empty")
         if not self.acceptance_criteria:
             raise ValueError("task must include at least one acceptance criterion")
+
+    @property
+    def identified_acceptance_criteria(self) -> tuple[AcceptanceCriterion, ...]:
+        """Return deterministic IDs without requiring a TASK.md format change."""
+        return tuple(AcceptanceCriterion(f"AC-{index:03d}", text)
+                     for index, text in enumerate(self.acceptance_criteria, start=1))
 
 
 _HEADING = re.compile(r"^#{1,6}\s+(.+?)\s*$")

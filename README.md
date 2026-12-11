@@ -34,6 +34,12 @@ python -m devloop review --project ../DevLoop-Playground --task ../DevLoop-Playg
 
 La sortie distingue le statut technique de l’invocation et le verdict (`approved`, `changes_required` ou `blocked`). Elle détaille les critères, les problèmes avec leur sévérité, les corrections proposées, la consommation et le chemin des logs. Un verdict `approved` est refusé localement s’il contient un problème bloquant, un critère échoué ou non vérifié.
 
+### Identifiants des critères
+
+Chaque critère d’acceptation reçoit automatiquement un identifiant déterministe (`AC-001`, `AC-002`, etc.) au chargement de la tâche. Les `TASK.md` existants ne changent pas : le Reviewer retourne ces identifiants dans `acceptance_criteria`, et DevLoop réassocie le texte canonique pour les affichages. Un identifiant inconnu, dupliqué ou manquant invalide le rapport localement.
+
+Lorsqu’un rapport Reviewer est rejeté localement, le rapport global conserve malgré tout son statut technique, son erreur de validation, ses consommations, le chemin des logs et la référence vers `response.txt`. Un rapport invalide ne peut jamais approuver une tâche.
+
 Exemple de `TASK.md` :
 
 ```markdown
@@ -112,6 +118,10 @@ python -m devloop run --mode repair --project ../repair-playground --task ../rep
 ```
 
 En mode réparation, DevLoop protège la tâche originale et tous les fichiers préexistants de `tests/` pendant les corrections. Toute modification de ces tests arrête la boucle et est signalée, sans annuler les changements effectués.
+
+Les chemins protégés sont transmis explicitement au Developer et priment sur toute instruction générique concernant les tests ou toute recommandation non bloquante du Reviewer. Un nouveau fichier de test reste autorisé lorsqu’il est nécessaire. DevLoop compare le contenu des fichiers préexistants : une modification ou suppression est conservée dans le dépôt, mais ses chemins et les logs/consommations Developer sont inscrits dans le rapport final.
+
+Le TestRunner lance Python avec `-B` et `PYTHONDONTWRITEBYTECODE=1` pour limiter les `__pycache__`. Les autres agents reçoivent la consigne d’utiliser `python -B` lorsque possible. Les artefacts générés et fichiers non suivis restent inclus dans les empreintes d’intégrité ; DevLoop ne les ignore ni ne les supprime automatiquement.
 
 ### Exemple de réparation
 

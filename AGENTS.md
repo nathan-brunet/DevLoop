@@ -13,3 +13,5 @@
 - Local TestRunner execution is explicitly opt-in and is not a system sandbox; use it only with trusted or experimental projects. Its reports are DevLoop-generated evidence, never agent-supplied evidence.
 - Orchestrated runs require a clean initial target and use an advisory DevLoop lock. External concurrent changes remain detectable, not preventable; never clean, reset, stash, or commit the target automatically.
 - Repair mode protects the original task and the target's pre-existing `tests/` tree during corrections; a violation stops the workflow without undoing target changes.
+- Reviewer acceptance criteria are identified by generated `AC-###` IDs; validation must reject unknown, duplicate, or missing IDs while retaining invalid-review audit evidence.
+- Protected paths take precedence over generic test-improvement instructions. Generated artifacts remain integrity-visible; never automatically delete user or generated files.

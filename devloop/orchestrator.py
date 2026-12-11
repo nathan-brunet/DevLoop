@@ -22,7 +22,7 @@ class DeveloperWorkflowAgent(Protocol):
     def implement(self, task: DevelopmentTask, project_dir: Path, *, model: str | None, timeout_seconds: float) -> DeveloperRun: ...
     def _correct_controlled(self, task: DevelopmentTask, problems: tuple[str, ...], project_dir: Path, *,
                             expected_head: str, expected_fingerprint: str, model: str | None,
-                            timeout_seconds: float) -> DeveloperRun: ...
+                            timeout_seconds: float, protected_paths: tuple[str, ...]) -> DeveloperRun: ...
 
 
 class ReviewerWorkflowAgent(Protocol):
@@ -111,7 +111,7 @@ class Orchestrator:
         task = load_task(config.task_path)
         store = RunStateStore(self._runs_dir, task_text, _config_json(config, project))
         initial_head, initial_fingerprint = _git_head(project), project_fingerprint(project)
-        protected_tests = _tree_fingerprint(project / "tests") if config.mode == "repair" else None
+        protected_tests = _protected_test_files(project) if config.mode == "repair" else None
         iterations = corrections = 0
         history: list[dict[str, object]] = []
         final_reviewer: ReviewerRun | None = None
@@ -134,7 +134,7 @@ class Orchestrator:
                     store.event("developer_finished", iteration=iterations, logs=str(developer_run.codex_result.paths.run_dir))
                     self._save(store, "implemented", iterations, corrections, initial_head, expected_fingerprint, history)
                 else:
-                    store.event("repair_started", iteration=iterations, protected_tests=protected_tests)
+                    store.event("repair_started", iteration=iterations, protected_tests=sorted(protected_tests))
                     self._save(store, "repair_started", iterations, corrections, initial_head, expected_fingerprint, history)
                 while True:
                     self._check_timeout(started, config)
@@ -158,15 +158,18 @@ class Orchestrator:
                     final_reviewer = self._reviewer.review(task, project,
                         developer_report=_developer_json(developer_run) if developer_run else None, test_report=final_test, base_ref=config.base_ref,
                         model=config.reviewer_model, timeout_seconds=config.agent_timeout_seconds)
-                    _require_agent(final_reviewer.technical_succeeded, "Reviewer failed")
-                    expected_fingerprint = self._verify(project, initial_head, config.task_path, task_text)
-                    history.append(_review_event(final_reviewer))
-                    report = final_reviewer.report
-                    if report is None:
-                        raise ValueError("Reviewer returned no report")
-                    store.event("review_finished", iteration=iterations, verdict=report.status,
+                    history.append(_review_event(final_reviewer, task))
+                    store.event("review_finished", iteration=iterations,
+                                technical_status=final_reviewer.codex_result.status,
+                                verdict=final_reviewer.report.status if final_reviewer.report else None,
+                                validation_error=final_reviewer.validation_error,
                                 logs=str(final_reviewer.codex_result.paths.run_dir))
                     self._save(store, "reviewed", iterations, corrections, initial_head, expected_fingerprint, history)
+                    _require_agent(final_reviewer.technical_succeeded, "Reviewer failed")
+                    expected_fingerprint = self._verify(project, initial_head, config.task_path, task_text)
+                    report = final_reviewer.report
+                    if report is None:
+                        raise ValueError(final_reviewer.validation_error or "Reviewer returned no report")
                     if report.status == "approved" and final_test.status is TestStatus.PASSED:
                         status, reason = WorkflowStatus.SUCCEEDED, "approved with independent passing tests"
                         break
@@ -187,13 +190,24 @@ class Orchestrator:
                     store.event("correction_requested", iteration=iterations + 1, problems=problems)
                     developer_run = self._developer._correct_controlled(task, tuple(problems), project,
                         expected_head=initial_head, expected_fingerprint=expected_fingerprint,
-                        model=config.developer_model, timeout_seconds=config.agent_timeout_seconds)
+                        model=config.developer_model, timeout_seconds=config.agent_timeout_seconds,
+                        protected_paths=tuple(sorted(protected_tests or {})))
                     iterations += 1
+                    history.append(_developer_event("correction", developer_run))
+                    store.event("developer_finished", iteration=iterations,
+                                technical_status=developer_run.codex_result.status,
+                                logs=str(developer_run.codex_result.paths.run_dir))
+                    self._save(store, "corrected", iterations, corrections, initial_head, expected_fingerprint, history)
                     _require_agent(developer_run.technical_succeeded, "Developer correction failed")
                     expected_fingerprint = self._verify(project, initial_head, config.task_path, task_text)
-                    if protected_tests is not None and _tree_fingerprint(project / "tests") != protected_tests:
-                        raise ValueError("protected pre-existing tests changed during correction")
-                    history.append(_developer_event("correction", developer_run))
+                    if protected_tests is not None:
+                        changed_paths = _protected_test_changes(protected_tests, _protected_test_files(project))
+                        if changed_paths:
+                            history.append({"stage": "protected_files_violation", "paths": changed_paths})
+                            store.event("protected_files_violation", iteration=iterations, paths=changed_paths)
+                            self._save(store, "integrity_failed", iterations, corrections, initial_head,
+                                       expected_fingerprint, history)
+                            raise ValueError("protected pre-existing tests changed during correction: " + ", ".join(changed_paths))
                     self._save(store, "corrected", iterations, corrections, initial_head, expected_fingerprint, history)
         except KeyboardInterrupt:
             status, reason = WorkflowStatus.INTERRUPTED, "interrupted by user"
@@ -282,10 +296,11 @@ def _test_event(report: TestReport) -> dict[str, object]:
             "logs": str(report.paths.run_dir), "exit_code": report.exit_code}
 
 
-def _review_event(run: ReviewerRun) -> dict[str, object]:
+def _review_event(run: ReviewerRun, task: DevelopmentTask) -> dict[str, object]:
     return {"stage": "review", "technical_status": str(run.codex_result.status), "report_status": run.report.status if run.report else None,
             "logs": str(run.codex_result.paths.run_dir), "usage": _usage(run.codex_result.usage),
-            "report": _review_json(run)}
+            "report": _review_json(run, task), "validation_error": run.validation_error,
+            "raw_response": str(run.codex_result.paths.response)}
 
 
 def _usage(usage: CodexUsage) -> dict[str, int | None]:
@@ -302,11 +317,15 @@ def _final_report(status: WorkflowStatus, reason: str, duration: float, iteratio
     return {"status": status, "reason": reason, "mode": mode, "duration_seconds": duration, "iterations": iterations,
             "corrections": corrections, "steps": history, "usage": usage,
             "last_reviewer_verdict": reviewer.report.status if reviewer and reviewer.report else None,
+            "last_reviewer_validation_error": reviewer.validation_error if reviewer else None,
+            "last_reviewer_raw_response": str(reviewer.codex_result.paths.response) if reviewer else None,
             "last_test_status": tests.status if tests else None, "initial_head": initial_head, "final_head": final_head,
             "initial_fingerprint": initial_fingerprint, "final_fingerprint": final_fingerprint,
             "final_git_status": final_status,
             "unresolved_issues": ([issue.description for issue in reviewer.report.issues] if reviewer and reviewer.report else []),
-            "resolved_issues": []}
+            "resolved_issues": [],
+            "protected_files_modified": [path for item in history if item["stage"] == "protected_files_violation"
+                                         for path in item["paths"]]}
 
 
 def _config_json(config: OrchestratorConfig, project: Path) -> dict[str, object]:
@@ -316,24 +335,28 @@ def _config_json(config: OrchestratorConfig, project: Path) -> dict[str, object]
             "developer_model": config.developer_model, "reviewer_model": config.reviewer_model, "mode": config.mode}
 
 
-def _tree_fingerprint(path: Path) -> str:
-    """Hash pre-existing tests without including Git metadata or generated directories."""
-    digest = hashlib.sha256()
-    if not path.is_dir():
-        return digest.hexdigest()
-    for item in sorted((candidate for candidate in path.rglob("*") if candidate.is_file() and "__pycache__" not in candidate.parts),
-                       key=lambda candidate: candidate.relative_to(path).as_posix()):
-        relative = item.relative_to(path).as_posix().encode("utf-8")
-        digest.update(relative + b"\0")
-        digest.update(item.read_bytes())
-    return digest.hexdigest()
+def _protected_test_files(project: Path) -> dict[str, str]:
+    """Snapshot only pre-existing test files; new test files remain permitted."""
+    root = project / "tests"
+    if not root.is_dir():
+        return {}
+    return {
+        item.relative_to(project).as_posix(): hashlib.sha256(item.read_bytes()).hexdigest()
+        for item in root.rglob("*") if item.is_file() and "__pycache__" not in item.parts
+    }
 
 
-def _review_json(run: ReviewerRun) -> dict[str, object] | None:
+def _protected_test_changes(before: dict[str, str], after: dict[str, str]) -> list[str]:
+    return sorted(path for path, digest in before.items() if after.get(path) != digest)
+
+
+def _review_json(run: ReviewerRun, task: DevelopmentTask) -> dict[str, object] | None:
     if run.report is None:
         return None
+    canonical = {criterion.id: criterion.text for criterion in task.identified_acceptance_criteria}
     return {"status": run.report.status, "summary": run.report.summary,
-            "acceptance_criteria": [{"criterion": criterion.criterion, "status": criterion.status,
+            "acceptance_criteria": [{"criterion_id": criterion.criterion_id,
+                                      "criterion": canonical.get(criterion.criterion_id), "status": criterion.status,
                                       "evidence": criterion.evidence} for criterion in run.report.acceptance_criteria],
             "issues": [{"id": issue.id, "blocking": issue.blocking, "description": issue.description,
                         "suggested_fix": issue.suggested_fix} for issue in run.report.issues],

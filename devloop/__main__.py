@@ -161,9 +161,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Logs tests : {test_report.paths.run_dir}")
         if execution.report:
             report = execution.report
+            criterion_text = {item.id: item.text for item in task.identified_acceptance_criteria}
             print(f"Résumé : {report.summary}")
             for criterion in report.acceptance_criteria:
-                print(f"Critère [{criterion.status}] : {criterion.criterion} — {criterion.evidence}")
+                print(f"Critère {criterion.criterion_id} [{criterion.status}] : "
+                      f"{criterion_text.get(criterion.criterion_id, 'inconnu')} — {criterion.evidence}")
             for issue in report.issues:
                 print(f"Problème {issue.id} [{issue.severity}] : {issue.description}")
                 print(f"  Correction : {issue.suggested_fix}")
