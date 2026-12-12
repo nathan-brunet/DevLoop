@@ -149,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
             inspector=ProjectOrchestrator(lambda manager,runs: None, project_runs_dir=root)
             try: info=inspector.status(args.run_id)
             except ValueError as exc: print(f"Project run introuvable : {exc}"); return 2
-            print(f"Project run : {info['run_id']}\nStatut : {info['status']}\nTâches terminées : {', '.join(info.get('completed',[])) or 'aucune'}\nTâche active : {info.get('active_task') or '-'}\nCheckpoint : {info.get('last_checkpoint') or '-'}\nWorkflow enfant : {info.get('active_workflow_id') or '-'}\nBudget : {info.get('budget') or '-'}\nÉtape sûre : {info.get('safe_step') or '-'}\nReprise : {'oui' if info.get('resume_eligible') else 'non'}{(' — '+str(info.get('resume_reason'))) if info.get('resume_reason') else ''}")
+            print(f"Project run : {info['run_id']}\nStatut : {info['status']}\nTâches terminées : {', '.join(info.get('completed',[])) or 'aucune'}\nTâche active : {info.get('active_task') or '-'}\nCheckpoint : {info.get('last_checkpoint') or '-'}\nWorkflow enfant : {info.get('active_workflow_id') or '-'}\nBudget : {info.get('budget') or '-'}\nÉtape sûre : {info.get('safe_step') or '-'}\nReprise : {'oui' if info.get('resume_eligible') else 'non'}{(' — '+str(info.get('resume_reason'))) if info.get('resume_reason') else ''}\nReprise enfant : {'oui' if info.get('child_resume_eligible') else 'non'}{(' — '+str(info.get('child_resume_reason'))) if info.get('child_resume_reason') else ''}")
             return 0
         if args.project_runs_command=="resume":
             def factory(manager,runs): return Orchestrator(DeveloperAgent(CodexClient()),ReviewerAgent(CodexClient()),TestRunner(),workspace_manager=manager,runs_dir=runs)

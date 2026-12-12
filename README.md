@@ -38,6 +38,8 @@ python -m devloop project-runs resume PROJECT_RUN_ID --allow-local-test-executio
 
 `project-runs status` est consultatif : il n'exécute ni agent, ni test, ni mutation Git. `project-runs resume` exige une nouvelle autorisation explicite du backend de tests et ne reprend qu'à une frontière durable entre tâches. Il vérifie le dépôt, le worktree, la branche, les empreintes du plan et des tâches, le contexte, les checkpoints et les preuves de budget. Seules des augmentations explicites de limites sont admises. Une tâche enfant active ou un checkpoint créé mais non finalisé reste refusé jusqu'à une réconciliation dédiée ; DevLoop ne nettoie, ne reset ni ne recrée jamais le worktree.
 
+Lorsqu'un workflow enfant s'est arrêté après une étape V0.2 sûre (par exemple après Developer avant Reviewer), `project-runs resume` peut le reprendre sous le verrou global du projet. Le même workflow enfant, le même worktree et son contexte historique sont conservés. Une interruption pendant Developer, ou un checkpoint enfant créé mais non finalisé par le parent, reste explicitement refusé. La commande `status` distingue l'éligibilité du Project Run de celle de son enfant actif.
+
 Les rapports sont sous `project-runs/`. L’exécution refuse un plan altéré, obsolète, invalide ou bloqué, ainsi qu’une autorisation de tests absente. Elle ne parallélise pas les tâches et ne reprend pas automatiquement un projet interrompu.
 
 Le budget et l’échéance sont globaux : avant chaque tâche, DevLoop transmet au workflow V0.2 les appels et tokens restants ainsi que le temps restant. Chaque tâche utilise le même worktree et doit produire un checkpoint; son commit de référence est enregistré séparément du commit initial.

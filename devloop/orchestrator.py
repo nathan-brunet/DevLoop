@@ -448,11 +448,32 @@ class Orchestrator:
     def resume(self, workflow_id: str, *, allow_local_test_execution: bool, allow_docker_test_execution: bool = False,
                max_agent_calls: int | None = None, max_input_tokens: int | None = None,
                max_output_tokens: int | None = None) -> OrchestratorResult:
+        return self._resume(workflow_id, allow_local_test_execution=allow_local_test_execution,
+                            allow_docker_test_execution=allow_docker_test_execution, max_agent_calls=max_agent_calls,
+                            max_input_tokens=max_input_tokens, max_output_tokens=max_output_tokens)
+
+    def _resume_project_child(self, workflow_id: str, *, parent_lock: ProjectLock, shared_context: str,
+                              allow_local_test_execution: bool, allow_docker_test_execution: bool = False,
+                              max_agent_calls: int | None = None, max_input_tokens: int | None = None,
+                              max_output_tokens: int | None = None, run_timeout_seconds: float | None = None) -> OrchestratorResult:
+        """Internal-only resume path for a verified Project Orchestrator child."""
+        return self._resume(workflow_id, allow_local_test_execution=allow_local_test_execution,
+                            allow_docker_test_execution=allow_docker_test_execution, max_agent_calls=max_agent_calls,
+                            max_input_tokens=max_input_tokens, max_output_tokens=max_output_tokens,
+                            parent_lock=parent_lock, shared_context=shared_context,
+                            run_timeout_seconds=run_timeout_seconds)
+
+    def _resume(self, workflow_id: str, *, allow_local_test_execution: bool, allow_docker_test_execution: bool = False,
+                max_agent_calls: int | None = None, max_input_tokens: int | None = None,
+                max_output_tokens: int | None = None, parent_lock: ProjectLock | None = None,
+                shared_context: str | None = None, run_timeout_seconds: float | None = None) -> OrchestratorResult:
         """Continue a verified worktree workflow from its persisted next step."""
         started = time.monotonic()
         plan = ResumeManager(self._runs_dir).inspect(workflow_id)
-        if plan.config.get("project_parent_lock") is True:
+        if plan.config.get("project_parent_lock") is True and parent_lock is None:
             raise ValueError("project child workflows cannot be resumed independently")
+        if parent_lock is not None:
+            parent_lock.require_for(plan.workspace.original_project_dir)
         config = _config_from_persistence(plan.config, allow_local_test_execution, allow_docker_test_execution)
         if config.test_backend == "local" and not allow_local_test_execution:
             raise ValueError("resuming requires explicit --allow-local-test-execution confirmation")
@@ -467,8 +488,8 @@ class Orchestrator:
             raise ValueError("budget-exhausted workflow requires an explicit budget increase")
         old_values=(previous_limits.max_agent_calls, previous_limits.max_input_tokens, previous_limits.max_output_tokens)
         new_values=(proposed.max_agent_calls, proposed.max_input_tokens, proposed.max_output_tokens)
-        if any(new is not None and old is not None and new < old for new, old in zip(new_values, old_values)) or not any(
-                new is not None and (old is None or new > old) for new, old in zip(new_values, old_values)):
+        if any(new is not None and old is not None and new < old for new, old in zip(new_values, old_values)) or (
+                parent_lock is None and not any(new is not None and (old is None or new > old) for new, old in zip(new_values, old_values))):
             raise ValueError("resume budget limits must explicitly increase at least one limit")
         config = OrchestratorConfig(config.project_dir, config.task_path, config.test_preset, config.allow_local_test_execution,
             test_backend=config.test_backend, docker_image=config.docker_image, docker_memory=config.docker_memory,
@@ -476,10 +497,12 @@ class Orchestrator:
             allow_docker_test_execution=config.allow_docker_test_execution,
             docker_image_identity=config.docker_image_identity,
             max_corrections=config.max_corrections, agent_timeout_seconds=config.agent_timeout_seconds,
-            test_timeout_seconds=config.test_timeout_seconds, run_timeout_seconds=config.run_timeout_seconds,
+            test_timeout_seconds=config.test_timeout_seconds,
+            run_timeout_seconds=min(config.run_timeout_seconds, run_timeout_seconds) if run_timeout_seconds is not None else config.run_timeout_seconds,
             developer_model=config.developer_model, reviewer_model=config.reviewer_model, base_ref=config.base_ref,
             developer_effort=config.developer_effort, reviewer_effort=config.reviewer_effort,
             mode=config.mode, workspace_mode=config.workspace_mode, checkpoint=config.checkpoint,
+            shared_context=shared_context, parent_lock=parent_lock, lock_is_inherited=parent_lock is not None,
             max_agent_calls=proposed.max_agent_calls, max_input_tokens=proposed.max_input_tokens, max_output_tokens=proposed.max_output_tokens)
         deadline = started + config.run_timeout_seconds
         store = RunStateStore.open(plan.paths.run_dir)
@@ -495,13 +518,14 @@ class Orchestrator:
         history = list(state.get("history", []))
         budget = BudgetManager(proposed, history)
         protected = dict(state.get("protected_files", {}))
+        protected_artifacts = dict(state.get("protected_artifacts", {}))
         self._workspace_context = _workspace_context("worktree", original, workspace)
         resumes = list(state.get("resume_history", []))
         resumes.append({"at": datetime.now(UTC).isoformat(), "reason": plan.reason,
                         "previous_phase": state.get("phase"), "next_step": plan.next_step, "result": "running"})
         self._persistence_context = {"persistence_format": PERSISTENCE_FORMAT_VERSION, "workflow_id": workflow_id,
                                      "task_sha256": hashlib.sha256(task_text.encode("utf-8")).hexdigest(),
-                                     "protected_files": protected, "resume_history": resumes,
+                                     "protected_files": protected, "protected_artifacts": protected_artifacts, "resume_history": resumes,
                                      "initial_head": state.get("initial_head", workspace.base_commit),
                                      "initial_fingerprint": state.get("initial_fingerprint", state.get("expected_fingerprint")),
                                      "active_duration_seconds": float(state.get("active_duration_seconds", 0.0))}
@@ -515,7 +539,8 @@ class Orchestrator:
         checkpoint: CheckpointReport | None = None
         status, reason, next_step = WorkflowStatus.FAILED, "resume did not complete", plan.next_step
         try:
-            with ProjectLock(self._locks_dir, original):
+            lock_guard = _HeldProjectLock(parent_lock, original) if parent_lock is not None else ProjectLock(self._locks_dir, original)
+            with lock_guard:
                 while True:
                     self._check_timeout(deadline)
                     if next_step == "tests":
@@ -546,6 +571,7 @@ class Orchestrator:
                         final_reviewer = self._reviewer.review(task, project,
                             developer_report=_saved_developer_report(state), test_report=final_test, base_ref=config.base_ref,
                             **_agent_options(config.reviewer_model, self._remaining_timeout(deadline, config.agent_timeout_seconds), config.reviewer_effort),
+                            shared_context=config.shared_context,
                             test_policy=AgentTestPolicy(config.test_backend))
                         history.append(_review_event(final_reviewer, task))
                         budget.record(str(final_reviewer.codex_result.paths.run_dir), "reviewer", final_reviewer.codex_result.usage)
@@ -558,6 +584,12 @@ class Orchestrator:
                                    next_step="correction")
                         _require_agent(final_reviewer.technical_succeeded, "Reviewer failed")
                         expected_fingerprint = self._verify(project, expected_head, task_path, task_text)
+                        changed = _protected_test_changes(protected, _protected_test_files(project))
+                        changed.extend(_protected_artifact_changes(protected_artifacts))
+                        if changed:
+                            changed = sorted(changed)
+                            history.append({"stage": "protected_files_violation", "paths": changed, "reason": "review"})
+                            raise ValueError("protected files changed during review: " + ", ".join(changed))
                         report = final_reviewer.report
                         if report is None:
                             raise ValueError(final_reviewer.validation_error or "Reviewer returned no report")
@@ -589,6 +621,7 @@ class Orchestrator:
                         developer_run = self._developer._correct_controlled(task, tuple(problems), project,
                             expected_head=expected_head, expected_fingerprint=expected_fingerprint,
                             protected_paths=tuple(sorted(protected)),
+                            shared_context=config.shared_context,
                             **_agent_options(config.developer_model, self._remaining_timeout(deadline, config.agent_timeout_seconds), config.developer_effort),
                             test_policy=AgentTestPolicy(config.test_backend))
                         iterations += 1
@@ -597,6 +630,7 @@ class Orchestrator:
                         _require_agent(developer_run.technical_succeeded, "Developer correction failed")
                         expected_fingerprint = self._verify(project, expected_head, task_path, task_text)
                         changed = _protected_test_changes(protected, _protected_test_files(project))
+                        changed.extend(_protected_artifact_changes(protected_artifacts))
                         if changed:
                             history.append({"stage": "protected_files_violation", "paths": changed})
                             raise ValueError("protected pre-existing tests changed during correction: " + ", ".join(changed))

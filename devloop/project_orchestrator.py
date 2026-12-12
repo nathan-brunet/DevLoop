@@ -21,6 +21,7 @@ from .test_runner import project_fingerprint
 from .workspace import WorkspaceInfo, WorkspaceManager
 from .project_context import add_completed, initial as initial_context, render as render_context, save as save_context
 from .project_state import ProjectStateStore
+from .resume import ResumeManager
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +115,25 @@ class ProjectOrchestrator:
                     state.get("safe_step") == "task_finalized" and state.get("active_task") is None and
                     state.get("active_workflow_id") is None)
         reason = None if eligible else "run is terminal, active, or not at a safe task boundary"
+        child_eligible, child_reason = False, None
+        if isinstance(state.get("active_workflow_id"), str):
+            try:
+                saved = _load_json(directory / "config.json")
+                project = validate_git_target_project(Path(str(saved.get("project_dir", ""))), require_clean=True)
+                task_order, task_paths = _resume_task_paths(state)
+                workspace = _workspace_from_state(state, project)
+                child_completed = _completed_tasks(state, task_order)
+                expected_head = _verify_resume_workspace(state, workspace, child_completed, allow_active_child=True)
+                if not isinstance(state.get("active_task"), str):
+                    raise ValueError("active child workflow identity is incomplete")
+                self._validate_active_child(state["active_task"], state["active_workflow_id"], state,
+                                            task_order, task_paths, child_completed, workspace, expected_head)
+                plan = ResumeManager(self._runs_dir / "workflows").inspect(state["active_workflow_id"])
+                if plan.next_step == "checkpoint" or plan.existing_checkpoint:
+                    raise ValueError("child checkpoint reconciliation is not available")
+                child_eligible = True
+            except ValueError as exc:
+                child_reason = str(exc)
         if eligible:
             try:
                 saved = _load_json(directory / "config.json")
@@ -139,7 +159,8 @@ class ProjectOrchestrator:
         return {"run_id": run_id, "status": state.get("status", "unknown"), "completed": completed,
                 "active_task": state.get("active_task"), "active_workflow_id": state.get("active_workflow_id"),
                 "last_checkpoint": checkpoints[-1] if checkpoints else None, "budget": state.get("budget"),
-                "safe_step": state.get("safe_step"), "resume_eligible": eligible, "resume_reason": reason}
+                "safe_step": state.get("safe_step"), "resume_eligible": eligible, "resume_reason": reason,
+                "child_resume_eligible": child_eligible, "child_resume_reason": child_reason}
 
     def _resume_locked(self, directory: Path, state: dict[str, object], saved: dict[str, object], lock: ProjectLock,
                        allow_local: bool, allow_docker: bool, calls: int | None, inputs: int | None,
@@ -148,10 +169,14 @@ class ProjectOrchestrator:
             raise ValueError("project state identifier does not match its directory")
         if state.get("status") not in {"budget_exhausted", "timed_out", "interrupted"}:
             raise ValueError("project run is not resumable")
-        if state.get("active_task") is not None or state.get("active_workflow_id") is not None:
-            raise ValueError("active child workflow requires reconciliation before project resume")
-        if state.get("safe_step") != "task_finalized":
+        active_task = state.get("active_task")
+        active_workflow = state.get("active_workflow_id")
+        if (active_task is None) != (active_workflow is None):
+            raise ValueError("active child workflow identity is incomplete")
+        if active_task is None and state.get("safe_step") != "task_finalized":
             raise ValueError("project run is not at a safe task boundary")
+        if active_task is not None and state.get("safe_step") != "child_returned":
+            raise ValueError("active child checkpoint reconciliation is not available")
         project = validate_git_target_project(Path(str(saved.get("project_dir", ""))), require_clean=True)
         config = _resume_config(saved, allow_local, allow_docker, calls, inputs, outputs)
         self._validate_authorization(config)
@@ -166,11 +191,17 @@ class ProjectOrchestrator:
             raise ValueError("project artifact fingerprint changed")
         workspace = _workspace_from_state(state, project)
         completed = _completed_tasks(state, task_order)
-        expected_head = _verify_resume_workspace(state, workspace, completed)
+        expected_head = _verify_resume_workspace(state, workspace, completed, allow_active_child=active_task is not None)
         context = _load_json(directory / "context.json")
         if _sha256(directory / "context.json") != state.get("context_sha256") or not _context_matches(context, completed):
             raise ValueError("persistent context is incoherent")
+        if isinstance(active_task, str) and isinstance(active_workflow, str):
+            self._validate_active_child(active_task, active_workflow, state, task_order, task_paths, completed, workspace, expected_head)
         budget = self._restore_budget(state, BudgetLimits(config.max_agent_calls, config.max_input_tokens, config.max_output_tokens))
+        if isinstance(active_workflow, str):
+            child_plan = ResumeManager(self._runs_dir / "workflows").inspect(active_workflow)
+            if child_plan.config.get("project_parent_lock") is not True or child_plan.next_step == "checkpoint" or child_plan.existing_checkpoint:
+                raise ValueError("active child checkpoint reconciliation is not available")
         started = time.monotonic() - _duration(state)
         state["status"] = "running"; state["reason"] = None; state["terminal_status"] = None
         history = state.get("resume_history")
@@ -182,6 +213,52 @@ class ProjectOrchestrator:
         self._write(directory, "config.json", {**asdict(config), "project_dir": str(project)})
         self._save(directory, state, "project_resumed", task=completed[-1] if completed else None)
         try:
+            if active_task is not None:
+                if not isinstance(active_task, str) or not isinstance(active_workflow, str) or active_task not in task_order[len(completed):]:
+                    raise ValueError("active child workflow does not match the first unfinished task")
+                task_path = task_paths[active_task]
+                child = state["tasks"].get(active_task)
+                if not isinstance(child, dict) or child.get("workflow_id") != active_workflow or not isinstance(child.get("reference_head"), str):
+                    raise ValueError("active child workflow evidence is incoherent")
+                reference_head = child["reference_head"]
+                if reference_head != expected_head:
+                    raise ValueError("active child workflow has an unexpected reference HEAD")
+                protected_tests = child.get("protected_tests")
+                if not isinstance(protected_tests, dict) or not all(isinstance(key, str) and isinstance(value, str) for key, value in protected_tests.items()):
+                    raise ValueError("active child protected-test evidence is incoherent")
+                remaining_time = config.project_timeout_seconds - (time.monotonic() - started)
+                if remaining_time <= 0:
+                    raise TimeoutError("project deadline reached before child workflow resume")
+                worker = self._factory(SharedWorkspaceManager(workspace), self._runs_dir / "workflows")
+                used = budget.snapshot()
+                child_usage = _workflow_usage(self._runs_dir / "workflows" / active_workflow / "report.json")
+                result = worker._resume_project_child(active_workflow, parent_lock=lock, shared_context=render_context(context),
+                    allow_local_test_execution=config.allow_local_test_execution,
+                    allow_docker_test_execution=config.allow_docker_test_execution,
+                    max_agent_calls=_child_resume_limit(config.max_agent_calls, used.agent_calls, child_usage.agent_calls),
+                    max_input_tokens=_child_resume_limit(config.max_input_tokens, used.input_tokens, child_usage.input_tokens),
+                    max_output_tokens=_child_resume_limit(config.max_output_tokens, used.output_tokens, child_usage.output_tokens),
+                    run_timeout_seconds=remaining_time)
+                checkpoint = result.checkpoint.commit_hash if result.checkpoint else None
+                state["tasks"][active_task] = {"status": str(result.status), "document": str(task_path),
+                    "workflow_id": active_workflow, "reference_head": reference_head, "checkpoint": checkpoint,
+                    "protected_tests": protected_tests, "violations": []}
+                state["safe_step"] = "child_returned"; ProjectStateStore(directory).save(state)
+                self._record_usage(budget, result.paths.report)
+                state["budget"] = asdict(budget.snapshot())
+                state["agent_call_references"] = _merge_agent_references(state.get("agent_call_references"), _agent_references(result.paths.report, active_workflow))
+                ProjectStateStore(directory).save(state)
+                state["tasks"][active_task]["violations"] = _workflow_violations(result.paths.report)
+                if changed := _changed_files(artifacts):
+                    return self._artifact_failure(directory, state, active_task, changed, completed, workspace, budget, started)
+                if str(result.status) != "succeeded" or not checkpoint:
+                    status = str(result.status) if str(result.status) in {"budget_exhausted", "timed_out", "blocked", "interrupted"} else "failed"
+                    return self._finish(directory, state, status, result.reason, completed, workspace, budget, started)
+                self._verify_checkpoint(workspace, reference_head, checkpoint)
+                expected_head = checkpoint; state["expected_head"] = checkpoint; state["safe_step"] = "checkpoint_verified"; ProjectStateStore(directory).save(state)
+                add_completed(context, active_task, checkpoint, _load_json(result.paths.report)); save_context(directory, context)
+                state["context_sha256"] = _sha256(directory / "context.json"); completed.append(active_task); state["completed"] = completed
+                state["active_task"] = None; state["active_workflow_id"] = None; state["safe_step"] = "task_finalized"; ProjectStateStore(directory).save(state)
             for task_id in task_order[len(completed):]:
                 task_path = task_paths[task_id]
                 self._verify_task_boundary(project, workspace, expected_head, state["initial_fingerprint"])
@@ -224,6 +301,26 @@ class ProjectOrchestrator:
             return self._finish(directory, state, "failed", str(exc), completed, workspace, budget, started)
         return self._finish(directory, state, "succeeded", "all tasks succeeded", completed, workspace, budget, started)
 
+    def _validate_active_child(self, task_id: str, workflow_id: str, state: dict[str, object],
+                               task_order: tuple[str, ...], task_paths: dict[str, Path], completed: list[str],
+                               workspace: WorkspaceInfo, expected_head: str) -> None:
+        if task_order[len(completed):len(completed) + 1] != (task_id,):
+            raise ValueError("active child workflow does not match the first unfinished task")
+        task = state.get("tasks", {}).get(task_id) if isinstance(state.get("tasks"), dict) else None
+        if not isinstance(task, dict) or task.get("workflow_id") != workflow_id or task.get("reference_head") != expected_head:
+            raise ValueError("active child workflow evidence is incoherent")
+        if Path(str(task.get("document", ""))).resolve() != task_paths[task_id].resolve():
+            raise ValueError("active child task document does not match its parent task")
+        child_dir = self._runs_dir / "workflows" / workflow_id
+        config, child_state = _load_json(child_dir / "config.json"), _load_json(child_dir / "state.json")
+        if config.get("project_parent_lock") is not True or Path(str(config.get("workspace_dir", ""))).resolve() != workspace.workspace_dir.resolve():
+            raise ValueError("active child worktree does not match its parent")
+        if Path(str(config.get("original_project_dir", ""))).resolve() != workspace.original_project_dir.resolve() or Path(str(config.get("task", ""))).resolve() != task_paths[task_id].resolve():
+            raise ValueError("active child identity does not match its parent")
+        protected = task.get("protected_tests")
+        if not isinstance(protected, dict) or child_state.get("protected_files") != protected:
+            raise ValueError("active child protected-test evidence is incoherent")
+
     def _restore_budget(self, state: dict[str, object], limits: BudgetLimits | None = None) -> BudgetManager:
         references = state.get("agent_call_references")
         if not isinstance(references, list):
@@ -233,7 +330,13 @@ class ProjectOrchestrator:
         if not isinstance(completed, list) or not isinstance(tasks, dict):
             raise ValueError("project usage references are incoherent")
         expected: dict[str, tuple[str, str, dict[str, object]]] = {}
-        for task_id in completed:
+        workflow_tasks = list(completed)
+        active_task = state.get("active_task")
+        if active_task is not None:
+            if not isinstance(active_task, str) or active_task in workflow_tasks:
+                raise ValueError("active workflow usage evidence is incoherent")
+            workflow_tasks.append(active_task)
+        for task_id in workflow_tasks:
             item = tasks.get(task_id)
             if not isinstance(task_id, str) or not isinstance(item, dict) or not isinstance(item.get("workflow_id"), str):
                 raise ValueError("completed workflow usage evidence is unavailable")
@@ -261,7 +364,10 @@ class ProjectOrchestrator:
             expected_row = expected.get(reference["key"])
             if expected_row != (reference["workflow_id"], reference["stage"], reference["usage"]):
                 raise ValueError("project usage references do not match child reports")
-            budget.record(reference["key"], reference["stage"], reference["usage"])
+            # Runtime reporting deduplicates by the child-reported log path;
+            # restore with that same identity so resumed reports cannot count an
+            # already persisted Developer intervention twice.
+            budget.record(reference["agent_run"], reference["stage"], reference["usage"])
             seen.add(reference["key"])
         if seen != set(expected):
             raise ValueError("project usage references are incomplete")
@@ -511,6 +617,30 @@ def _remaining(limit: int | None, used: int | None) -> int | None:
     return None if limit is None else max(0, limit - (used or 0))
 
 
+def _child_resume_limit(global_limit: int | None, global_used: int | None, child_used: int | None) -> int | None:
+    """Convert global remaining capacity into an absolute V0.2 child limit."""
+    if global_limit is None:
+        return None
+    if not isinstance(global_used, int) or not isinstance(child_used, int):
+        raise ValueError("child usage is unknown under a token-limited project")
+    return child_used + max(0, global_limit - global_used)
+
+
+def _workflow_usage(report_path: Path):
+    report = _load_json(report_path)
+    steps = report.get("steps")
+    if not isinstance(steps, list):
+        raise ValueError("child workflow usage evidence is incoherent")
+    budget = BudgetManager(BudgetLimits())
+    for step in steps:
+        if not isinstance(step, dict) or step.get("stage") not in {"implementation", "correction", "review"}:
+            continue
+        if not isinstance(step.get("logs"), str) or not isinstance(step.get("usage"), dict):
+            raise ValueError("child workflow usage evidence is incoherent")
+        budget.record(step["logs"], str(step["stage"]), step["usage"])
+    return budget.snapshot()
+
+
 def _resume_config(saved: dict[str, object], allow_local: bool, allow_docker: bool, calls: int | None,
                    inputs: int | None, outputs: int | None) -> ProjectRunConfig:
     def increase(name: str, requested: int | None) -> int | None:
@@ -578,7 +708,8 @@ def _completed_tasks(state: dict[str, object], task_order: tuple[str, ...]) -> l
     return list(completed)
 
 
-def _verify_resume_workspace(state: dict[str, object], workspace: WorkspaceInfo, completed: list[str]) -> str:
+def _verify_resume_workspace(state: dict[str, object], workspace: WorkspaceInfo, completed: list[str], *,
+                             allow_active_child: bool = False) -> str:
     original = workspace.original_project_dir
     if not isinstance(state.get("initial_fingerprint"), str) or project_fingerprint(original) != state["initial_fingerprint"]:
         raise ValueError("original project changed outside the project run")
@@ -601,7 +732,11 @@ def _verify_resume_workspace(state: dict[str, object], workspace: WorkspaceInfo,
         expected = item["checkpoint"]
     if state.get("expected_head") != expected:
         raise ValueError("persisted project HEAD does not match checkpoints")
-    ProjectOrchestrator._verify_task_boundary(original, workspace, expected, state["initial_fingerprint"])
+    if allow_active_child:
+        if git_head(workspace.workspace_dir) != expected or _git_text(workspace.workspace_dir, "branch", "--show-current") != workspace.workspace_branch:
+            raise ValueError("active child worktree HEAD or branch changed")
+    else:
+        ProjectOrchestrator._verify_task_boundary(original, workspace, expected, state["initial_fingerprint"])
     return expected
 
 

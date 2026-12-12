@@ -611,6 +611,131 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
                 runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=4)
         self.assertEqual(developer.calls, ["TASK-001"])
 
+    def test_project_resumes_budget_exhausted_child_after_developer_then_reaches_task_three(self) -> None:
+        store, plan_id = self.prepare(["TASK-001", "TASK-002", "TASK-003"])
+        developer = Developer(self.root); runner = self.project_runner(store, developer)
+        first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=3))
+        child = ProjectStateStore(first.directory).load()["active_workflow_id"]
+        resumed = runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=6)
+        state = ProjectStateStore(first.directory).load()
+        self.assertEqual((first.status, resumed.status), ("budget_exhausted", "succeeded"))
+        self.assertTrue(child)
+        self.assertEqual(developer.calls, ["TASK-001", "TASK-002", "TASK-003"])
+        self.assertEqual(state["completed"], ["TASK-001", "TASK-002", "TASK-003"])
+        self.assertEqual(state["budget"]["agent_calls"], 6)
+
+    def test_project_resumes_interrupted_reviewer_without_relaunching_developer(self) -> None:
+        class InterruptingReviewer(Reviewer):
+            def __init__(inner, root): super().__init__(root); inner.interrupted = False
+            def review(inner, task, project_dir, **kwargs):
+                if task.identifier == "TASK-002" and not inner.interrupted:
+                    inner.interrupted = True; inner.calls.append(task.identifier); raise KeyboardInterrupt
+                return super(InterruptingReviewer, inner).review(task, project_dir, **kwargs)
+        store, plan_id = self.prepare(["TASK-001", "TASK-002", "TASK-003"])
+        developer, reviewer = Developer(self.root), InterruptingReviewer(self.root)
+        runner = self.project_runner(store, developer, reviewer)
+        first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=8))
+        resumed = runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=10)
+        self.assertEqual((first.status, resumed.status), ("interrupted", "succeeded"))
+        self.assertEqual(developer.calls, ["TASK-001", "TASK-002", "TASK-003"])
+        self.assertEqual(reviewer.calls, ["TASK-001", "TASK-002", "TASK-002", "TASK-003"])
+
+    def test_project_refuses_ambiguous_interrupted_developer_child(self) -> None:
+        class InterruptingDeveloper(Developer):
+            def implement(inner, task, project_dir, **kwargs):
+                if task.identifier == "TASK-002": raise KeyboardInterrupt
+                return super(InterruptingDeveloper, inner).implement(task, project_dir, **kwargs)
+        store, plan_id = self.prepare(["TASK-001", "TASK-002"])
+        developer = InterruptingDeveloper(self.root); runner = self.project_runner(store, developer)
+        first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=6))
+        with self.assertRaisesRegex(ValueError, "Developer operation"):
+            runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=8)
+        self.assertEqual(developer.calls, ["TASK-001"])
+
+    def test_project_child_direct_v2_resume_remains_refused(self) -> None:
+        store, plan_id = self.prepare(["TASK-001", "TASK-002"])
+        developer = Developer(self.root); runner = self.project_runner(store, developer)
+        first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=3))
+        state = ProjectStateStore(first.directory).load(); workspace = first.workspace
+        worker = runner._factory(SharedWorkspaceManager(workspace), runner._runs_dir / "workflows")
+        with self.assertRaisesRegex(ValueError, "project child workflows"):
+            worker.resume(state["active_workflow_id"], allow_local_test_execution=True, max_agent_calls=3)
+
+    def test_project_child_resume_preserves_context_checkpoints_budget_and_duration(self) -> None:
+        store, plan_id = self.prepare(["TASK-001", "TASK-002", "TASK-003"])
+        developer = Developer(self.root); runner = self.project_runner(store, developer)
+        first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=3))
+        before = ProjectStateStore(first.directory).load(); first_checkpoint = before["tasks"]["TASK-001"]["checkpoint"]
+        resumed = runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=6)
+        after = ProjectStateStore(first.directory).load(); context = json.loads((first.directory / "context.json").read_text(encoding="utf-8"))
+        self.assertEqual(resumed.status, "succeeded")
+        self.assertEqual(after["tasks"]["TASK-001"]["checkpoint"], first_checkpoint)
+        self.assertEqual(len(after["agent_call_references"]), 6)
+        self.assertEqual(after["budget"]["agent_calls"], 6)
+        self.assertEqual([item["id"] for item in context["completed_tasks"]], ["TASK-001", "TASK-002", "TASK-003"])
+        self.assertGreaterEqual(after["duration_seconds"], before["duration_seconds"])
+
+    def test_child_resume_uses_prior_child_usage_plus_exact_global_remainder(self) -> None:
+        store, plan_id = self.prepare(["TASK-001", "TASK-002"])
+        developer = Developer(self.root); runner = self.project_runner(store, developer)
+        first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=3))
+        resumed = runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=4)
+        state = ProjectStateStore(first.directory).load()
+        self.assertEqual((first.status, resumed.status), ("budget_exhausted", "succeeded"))
+        self.assertEqual(developer.calls, ["TASK-001", "TASK-002"])
+        self.assertEqual(state["budget"]["agent_calls"], 4)
+
+    def test_interrupted_reviewer_child_resumes_without_budget_increase(self) -> None:
+        class InterruptingReviewer(Reviewer):
+            def __init__(inner, root): super().__init__(root); inner.interrupted = False
+            def review(inner, task, project_dir, **kwargs):
+                if task.identifier == "TASK-002" and not inner.interrupted:
+                    inner.interrupted = True; inner.calls.append(task.identifier); raise KeyboardInterrupt
+                return super(InterruptingReviewer, inner).review(task, project_dir, **kwargs)
+        store, plan_id = self.prepare(["TASK-001", "TASK-002"])
+        developer, reviewer = Developer(self.root), InterruptingReviewer(self.root)
+        runner = self.project_runner(store, developer, reviewer)
+        first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=6))
+        resumed = runner.resume(first.run_id, allow_local_test_execution=True)
+        self.assertEqual((first.status, resumed.status), ("interrupted", "succeeded"))
+        self.assertEqual(developer.calls, ["TASK-001", "TASK-002"])
+
+    def test_child_resume_refuses_incoherent_parent_attachment_or_worktree(self) -> None:
+        for kind in ("task", "document", "worktree"):
+            with self.subTest(kind=kind):
+                store, plan_id = self.prepare(["TASK-001", "TASK-002", "TASK-003"])
+                developer = Developer(self.root); runner = self.project_runner(store, developer)
+                first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=3))
+                state = ProjectStateStore(first.directory).load()
+                if kind == "task": state["active_task"] = "TASK-003"
+                elif kind == "document": state["tasks"]["TASK-002"]["document"] = str(self.plan_paths.directory / "tasks" / "TASK-003.md")
+                else: state["workspace"]["directory"] = str(self.root / "wrong-worktree")
+                ProjectStateStore(first.directory).save(state)
+                expected = "worktree" if kind == "worktree" else "active child"
+                with self.assertRaisesRegex(ValueError, expected):
+                    runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=6)
+                self.assertEqual(developer.calls, ["TASK-001", "TASK-002"])
+
+    def test_resumed_reviewer_receives_context_and_protections_remain_enforced(self) -> None:
+        class ContextAndMutationReviewer(Reviewer):
+            def __init__(inner, root): super().__init__(root); inner.interrupted = False; inner.contexts = []
+            def review(inner, task, project_dir, **kwargs):
+                inner.contexts.append(kwargs.get("shared_context"))
+                if task.identifier == "TASK-002" and not inner.interrupted:
+                    inner.interrupted = True; inner.calls.append(task.identifier); raise KeyboardInterrupt
+                if task.identifier == "TASK-002":
+                    (Path(project_dir) / "tests" / "test_feature_1.py").write_text("altered\n", encoding="utf-8")
+                return super(ContextAndMutationReviewer, inner).review(task, project_dir, **kwargs)
+        store, plan_id = self.prepare(["TASK-001", "TASK-002"])
+        developer, reviewer = Developer(self.root), ContextAndMutationReviewer(self.root)
+        runner = self.project_runner(store, developer, reviewer)
+        first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=6))
+        resumed = runner.resume(first.run_id, allow_local_test_execution=True)
+        self.assertEqual((first.status, resumed.status), ("interrupted", "failed"))
+        self.assertIn("TASK-001", reviewer.contexts[-1])
+        state = ProjectStateStore(first.directory).load()
+        self.assertNotIn("TASK-002", state["completed"])
+
 
 if __name__ == "__main__":
     unittest.main()
