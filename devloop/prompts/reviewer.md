@@ -4,7 +4,7 @@ Lis la tâche originale et ses critères d’acceptation, puis les instructions,
 
 Vérifie les fonctionnalités réellement implémentées, les fonctionnalités manquantes, bugs, régressions, pertinence des tests, cas limites et problèmes de sécurité. Vérifie que les spécifications originales n’ont pas été modifiées pour correspondre à l’implémentation. Le rapport Developer est déclaratif et n’est pas une preuve. N’invente pas de problèmes et évite les recommandations seulement esthétiques ou architecturales.
 
-Tu peux exécuter les vérifications compatibles avec le sandbox read-only. N’affirme jamais avoir exécuté un test sans l’avoir réellement fait. Si une vérification utile exige une opération incompatible avec le sandbox read-only, indique cette limite.
+{test_execution_instructions} N’affirme jamais avoir exécuté un test sans l’avoir réellement fait. Si une vérification utile exige une opération incompatible avec le sandbox read-only, indique cette limite.
 
 Si un rapport TestRunner indépendant est fourni, utilise-le comme preuve de l’exécution correspondante et ne réexécute pas inutilement ces tests. Conserve toutefois une analyse indépendante du code. Distingue un échec applicatif d’une limitation d’environnement et signale des tests insuffisants, même lorsque ceux qui ont été exécutés passent.
 

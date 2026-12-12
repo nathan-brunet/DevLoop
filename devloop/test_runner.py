@@ -49,6 +49,14 @@ class TestReport:
     run_id: str
     project_fingerprint: str
     paths: TestRunPaths
+    backend: str = "local"
+    image_identity: str | None = None
+    snapshot_fingerprint: str | None = None
+    isolation: dict[str, object] | None = None
+    cleanup: str | None = None
+    snapshot_duration_seconds: float | None = None
+    container_duration_seconds: float | None = None
+    cleanup_duration_seconds: float | None = None
 
     def as_evidence(self) -> dict[str, object]:
         """Produce the non-sensitive fields supplied to the Reviewer."""
@@ -61,6 +69,14 @@ class TestReport:
             "error_message": self.error_message,
             "run_id": self.run_id,
             "project_fingerprint": self.project_fingerprint,
+            "backend": self.backend,
+            "image_identity": self.image_identity,
+            "snapshot_fingerprint": self.snapshot_fingerprint,
+            "isolation": self.isolation,
+            "cleanup": self.cleanup,
+            "snapshot_duration_seconds": self.snapshot_duration_seconds,
+            "container_duration_seconds": self.container_duration_seconds,
+            "cleanup_duration_seconds": self.cleanup_duration_seconds,
         }
 
 
@@ -80,6 +96,9 @@ class TestRunner:
         *,
         allow_local_execution: bool,
         timeout_seconds: float = 300.0,
+        backend: str = "local",
+        docker_options: object | None = None,
+        allow_docker_execution: bool = False,
     ) -> TestReport:
         project = validate_git_target_project(project_dir, require_clean=False)
         if preset != self.PYTHON_UNITTEST:
@@ -89,7 +108,62 @@ class TestRunner:
         command = (self._python_executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-v")
         fingerprint = project_fingerprint(project)
         paths, run_id = self._create_paths()
-        if not allow_local_execution:
+        if backend not in {"local", "docker"}:
+            raise ValueError("unsupported test backend")
+        if backend == "docker":
+            if not allow_docker_execution:
+                report = self._report(TestStatus.UNVERIFIED, command, None, 0.0, None, "", "",
+                    "Docker test execution requires --allow-docker-test-execution.", run_id, fingerprint, paths)
+                self._persist(report, "", ""); return report
+            from .docker_runner import DockerOptions, DockerRunner, build_snapshot, remove_snapshot
+            options = docker_options if isinstance(docker_options, DockerOptions) else DockerOptions("python:3.12-slim")
+            snapshot = None
+            started = time.monotonic()
+            snapshot_duration = None
+            verification = None
+            try:
+                runner = DockerRunner(); verification = runner.verify(options)
+                snapshot_started = time.monotonic(); snapshot = build_snapshot(project)
+                snapshot_duration = time.monotonic() - snapshot_started
+                execution = runner.run(snapshot, options, verification, timeout_seconds=timeout_seconds)
+                stdout, stderr = execution.stdout, execution.stderr
+                tests_run = _tests_run(stdout + "\n" + stderr)
+                status = TestStatus.PASSED if execution.exit_code == 0 and tests_run not in (None, 0) else TestStatus.FAILED
+                message = "No tests were detected." if execution.exit_code == 0 and tests_run == 0 else None
+                report = self._report(status, execution.command, execution.exit_code, time.monotonic() - started, tests_run, stdout, stderr, message, run_id, fingerprint, paths,
+                    backend="docker", image_identity=verification.image_id, snapshot_fingerprint=snapshot.fingerprint,
+                    isolation=_docker_isolation(options, verification.endpoint), cleanup=execution.cleanup,
+                    snapshot_duration_seconds=snapshot_duration, container_duration_seconds=execution.execution_duration_seconds,
+                    cleanup_duration_seconds=execution.cleanup_duration_seconds)
+                self._persist(report, stdout, stderr); return report
+            except subprocess.TimeoutExpired as exc:
+                stdout, stderr = _as_text(exc.stdout), _as_text(exc.stderr)
+                report = self._report(TestStatus.TIMEOUT, tuple(exc.cmd) if isinstance(exc.cmd, (list, tuple)) else command, None, time.monotonic() - started, _tests_run(stdout + "\n" + stderr), stdout, stderr,
+                    f"Tests timed out after {timeout_seconds:g} seconds.", run_id, fingerprint, paths, backend="docker",
+                    image_identity=verification.image_id if verification else None, snapshot_fingerprint=snapshot.fingerprint if snapshot else None,
+                    isolation=_docker_isolation(options, verification.endpoint) if verification else None,
+                    cleanup=getattr(exc, "cleanup", "unconfirmed"), snapshot_duration_seconds=snapshot_duration,
+                    container_duration_seconds=getattr(exc, "execution_duration_seconds", None), cleanup_duration_seconds=getattr(exc, "cleanup_duration_seconds", None))
+                self._persist(report, stdout, stderr); return report
+            except KeyboardInterrupt as exc:
+                report = self._report(TestStatus.ERROR, command, None, time.monotonic() - started, None, "", "",
+                    "Docker test execution was interrupted.", run_id, fingerprint, paths, backend="docker",
+                    image_identity=verification.image_id if verification else None, snapshot_fingerprint=snapshot.fingerprint if snapshot else None,
+                    isolation=_docker_isolation(options, verification.endpoint) if verification else None,
+                    cleanup=getattr(exc, "cleanup", "unconfirmed"), snapshot_duration_seconds=snapshot_duration,
+                    container_duration_seconds=getattr(exc, "execution_duration_seconds", None), cleanup_duration_seconds=getattr(exc, "cleanup_duration_seconds", None))
+                self._persist(report, "", "")
+                raise
+            except (ValueError, OSError) as exc:
+                report = self._report(TestStatus.ERROR, command, None, time.monotonic() - started, None, "", str(exc), str(exc), run_id, fingerprint, paths,
+                    backend="docker", image_identity=verification.image_id if verification else None,
+                    snapshot_fingerprint=snapshot.fingerprint if snapshot else None, snapshot_duration_seconds=snapshot_duration,
+                    cleanup="unconfirmed" if snapshot else None)
+                self._persist(report, "", str(exc)); return report
+            finally:
+                if snapshot is not None:
+                    remove_snapshot(snapshot)
+        if backend == "local" and not allow_local_execution:
             report = self._report(TestStatus.UNVERIFIED, command, None, 0.0, None, "", "", 
                 "Local test execution requires --allow-local-test-execution.", run_id, fingerprint, paths)
             self._persist(report, "", "")
@@ -125,9 +199,9 @@ class TestRunner:
     @staticmethod
     def _report(status: TestStatus, command: tuple[str, ...], exit_code: int | None, duration: float,
                 tests_run: int | None, stdout: str, stderr: str, message: str | None, run_id: str,
-                fingerprint: str, paths: TestRunPaths) -> TestReport:
+                fingerprint: str, paths: TestRunPaths, **details: object) -> TestReport:
         return TestReport(status, command, exit_code, duration, tests_run, paths.stdout_log, paths.stderr_log,
-                          message, run_id, fingerprint, paths)
+                          message, run_id, fingerprint, paths, **details)
 
     @staticmethod
     def _persist(report: TestReport, stdout: str, stderr: str) -> None:
@@ -139,6 +213,12 @@ class TestRunner:
             "stdout_log": report.stdout_log.name, "stderr_log": report.stderr_log.name,
             "error_message": report.error_message, "run_id": report.run_id,
             "project_fingerprint": report.project_fingerprint,
+            "backend": report.backend, "image_identity": report.image_identity,
+            "snapshot_fingerprint": report.snapshot_fingerprint, "isolation": report.isolation,
+            "cleanup": report.cleanup,
+            "snapshot_duration_seconds": report.snapshot_duration_seconds,
+            "container_duration_seconds": report.container_duration_seconds,
+            "cleanup_duration_seconds": report.cleanup_duration_seconds,
         }
         report.paths.report.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
@@ -172,3 +252,10 @@ def _as_text(value: str | bytes | None) -> str:
 
 def _default_runs_dir() -> Path:
     return Path(__file__).resolve().parents[1] / "runs"
+
+
+def _docker_isolation(options: object, endpoint: str) -> dict[str, object]:
+    return {"network": "none", "read_only_root": True, "user": "65534:65534", "cap_drop": "ALL",
+            "no_new_privileges": True, "memory": getattr(options, "memory"), "cpus": getattr(options, "cpus"),
+            "pids_limit": getattr(options, "pids_limit"), "tmpfs": "/tmp:rw,noexec,nosuid,size=64m",
+            "endpoint": endpoint}

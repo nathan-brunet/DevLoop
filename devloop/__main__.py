@@ -73,6 +73,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--checkpoint", action="store_true", default=None, help="commit an approved worktree checkpoint")
     run.add_argument("--no-checkpoint", action="store_false", dest="checkpoint", help="disable a profile checkpoint")
     run.add_argument("--test-preset", choices=[TestRunner.PYTHON_UNITTEST])
+    run.add_argument("--test-backend", choices=["local","docker"])
+    run.add_argument("--docker-image")
+    run.add_argument("--docker-memory")
+    run.add_argument("--docker-cpus")
+    run.add_argument("--docker-pids-limit", type=int)
+    run.add_argument("--allow-docker-test-execution", action="store_true")
     run.add_argument("--allow-local-test-execution", action="store_true")
     run.add_argument("--max-corrections", type=int)
     run.add_argument("--timeout", type=float, help="agent timeout in seconds")
@@ -90,6 +96,8 @@ def build_parser() -> argparse.ArgumentParser:
     resume.add_argument("workflow_id", help="workflow directory identifier")
     resume.add_argument("--allow-local-test-execution", action="store_true",
                         help="explicitly reconfirm execution of trusted local tests")
+    resume.add_argument("--allow-docker-test-execution", action="store_true",
+                        help="explicitly reconfirm restricted Docker test execution")
     resume.add_argument("--verbose", action="store_true")
     resume.add_argument("--max-agent-calls", type=int)
     resume.add_argument("--max-input-tokens", type=int)
@@ -216,6 +224,9 @@ def main(argv: list[str] | None = None) -> int:
         try: values=_run_values(args)
         except ValueError as exc: print(f"Configuration run invalide : {exc}"); return 2
         config = OrchestratorConfig(values["project"], values["task"], values["test_preset"], args.allow_local_test_execution,
+                                    test_backend=values["test_backend"], docker_image=values.get("docker_image"),
+                                    docker_memory=values["docker_memory"], docker_cpus=values["docker_cpus"], docker_pids_limit=values["docker_pids_limit"],
+                                    allow_docker_test_execution=args.allow_docker_test_execution,
                                     max_corrections=values["max_corrections"], agent_timeout_seconds=values["timeout"],
                                     test_timeout_seconds=values["test_timeout"], run_timeout_seconds=values["run_timeout"],
                                     developer_model=values.get("developer_model"), reviewer_model=values.get("reviewer_model"),
@@ -262,6 +273,7 @@ def main(argv: list[str] | None = None) -> int:
                                     progress=_progress(args.verbose))
         try:
             result = orchestrator.resume(args.workflow_id, allow_local_test_execution=args.allow_local_test_execution,
+                allow_docker_test_execution=args.allow_docker_test_execution,
                 max_agent_calls=args.max_agent_calls, max_input_tokens=args.max_input_tokens,
                 max_output_tokens=args.max_output_tokens)
         except ValueError as exc:
@@ -319,13 +331,13 @@ def _load_developer_report(path: Path) -> dict[str, object]:
 
 def _run_values(args: object) -> dict[str, object]:
     if args.profile and args.project: raise ValueError("--profile and --project cannot be combined")
-    base={"mode":"develop","workspace":"direct","checkpoint":False,"test_preset":"python-unittest","max_corrections":3,"timeout":600.0,"test_timeout":300.0,"run_timeout":1800.0}
+    base={"mode":"develop","workspace":"direct","checkpoint":False,"test_preset":"python-unittest","test_backend":"local","docker_image":None,"docker_memory":"512m","docker_cpus":"1","docker_pids_limit":128,"max_corrections":3,"timeout":600.0,"test_timeout":300.0,"run_timeout":1800.0}
     if args.profile:
         item=profile(args.profile,args.config or default_path()); base.update(item.values); base["project"]=item.project; base["task"]=item.task
     else:
         if not args.project or not args.task: raise ValueError("--project and --task are required without --profile")
         base.update({"project":args.project,"task":args.task})
-    for key in ("task","mode","workspace","checkpoint","test_preset","max_corrections","timeout","test_timeout","run_timeout","developer_model","reviewer_model","developer_effort","reviewer_effort","max_agent_calls","max_input_tokens","max_output_tokens"):
+    for key in ("task","mode","workspace","checkpoint","test_preset","test_backend","docker_image","docker_memory","docker_cpus","docker_pids_limit","max_corrections","timeout","test_timeout","run_timeout","developer_model","reviewer_model","developer_effort","reviewer_effort","max_agent_calls","max_input_tokens","max_output_tokens"):
         value=getattr(args,key,None)
         if value is not None:
             base[key]=(base["project"] / value if key=="task" and args.profile and not value.is_absolute() else value)

@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from devloop.docker_runner import DockerExecution, DockerRunInterrupted
 from devloop.test_runner import TestRunner, TestStatus, project_fingerprint
 
 
@@ -67,6 +68,67 @@ class TestRunnerTests(unittest.TestCase):
         self.assertEqual(report.status, TestStatus.UNVERIFIED)
         self.assertTrue(report.paths.report.is_file())
         run.assert_not_called()
+
+    def test_docker_requires_its_own_authorization_without_local_fallback(self) -> None:
+        with self._git_target(), patch("devloop.test_runner.subprocess.run") as run:
+            report = self.runner.run_preset(self.project, "python-unittest", allow_local_execution=True,
+                backend="docker", allow_docker_execution=False)
+        self.assertEqual(report.status, TestStatus.UNVERIFIED)
+        run.assert_not_called()
+
+    def test_docker_records_monotonic_durations_and_cleanup_after_timeout(self) -> None:
+        verification = type("Verification", (), {"image_id": "sha256:image", "endpoint": "npipe://local"})()
+        snapshot = type("Snapshot", (), {"fingerprint": "snapshot"})()
+        timeout = subprocess.TimeoutExpired(("docker", "run"), 2, output="partial", stderr="slow")
+        timeout.cleanup, timeout.execution_duration_seconds, timeout.cleanup_duration_seconds = "removed", 2.0, 0.3
+        with self._git_target(), \
+             patch("devloop.docker_runner.DockerRunner.verify", return_value=verification), \
+             patch("devloop.docker_runner.build_snapshot", return_value=snapshot), \
+             patch("devloop.docker_runner.remove_snapshot"), \
+             patch("devloop.docker_runner.DockerRunner.run", side_effect=timeout):
+            report = self.runner.run_preset(self.project, "python-unittest", allow_local_execution=False,
+                backend="docker", allow_docker_execution=True, timeout_seconds=2)
+        self.assertEqual(report.status, TestStatus.TIMEOUT)
+        self.assertEqual(report.cleanup, "removed")
+        self.assertEqual(report.container_duration_seconds, 2.0)
+        self.assertEqual(report.cleanup_duration_seconds, 0.3)
+        self.assertGreaterEqual(report.duration_seconds, 0.0)
+        persisted = json.loads(report.paths.report.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["cleanup"], "removed")
+
+    def test_docker_success_has_duration_breakdown(self) -> None:
+        verification = type("Verification", (), {"image_id": "sha256:image", "endpoint": "npipe://local"})()
+        snapshot = type("Snapshot", (), {"fingerprint": "snapshot"})()
+        execution = DockerExecution(("docker", "run"), 0, "Ran 1 test in 0.1s\nOK", "", "removed", "devloop-test-x", 0.2, 0.1)
+        with self._git_target(), \
+             patch("devloop.docker_runner.DockerRunner.verify", return_value=verification), \
+             patch("devloop.docker_runner.build_snapshot", return_value=snapshot), \
+             patch("devloop.docker_runner.remove_snapshot"), \
+             patch("devloop.docker_runner.DockerRunner.run", return_value=execution):
+            report = self.runner.run_preset(self.project, "python-unittest", allow_local_execution=False,
+                backend="docker", allow_docker_execution=True)
+        # The runner is mocked here; production total time includes this stage.
+        self.assertGreaterEqual(report.duration_seconds, 0.0)
+        self.assertEqual(report.container_duration_seconds, 0.2)
+        self.assertEqual(report.cleanup, "removed")
+
+    def test_docker_interrupt_persists_cleanup_evidence_before_reraising(self) -> None:
+        verification = type("Verification", (), {"image_id": "sha256:image", "endpoint": "npipe://local"})()
+        snapshot = type("Snapshot", (), {"fingerprint": "snapshot"})()
+        interrupted = DockerRunInterrupted(cleanup="removed", execution_duration_seconds=0.5, cleanup_duration_seconds=0.1)
+        with self._git_target(), \
+             patch("devloop.docker_runner.DockerRunner.verify", return_value=verification), \
+             patch("devloop.docker_runner.build_snapshot", return_value=snapshot), \
+             patch("devloop.docker_runner.remove_snapshot"), \
+             patch("devloop.docker_runner.DockerRunner.run", side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                self.runner.run_preset(self.project, "python-unittest", allow_local_execution=False,
+                    backend="docker", allow_docker_execution=True)
+        reports = list((self.root / "devloop-runs").glob("*/report.json"))
+        self.assertEqual(len(reports), 1)
+        persisted = json.loads(reports[0].read_text(encoding="utf-8"))
+        self.assertEqual(persisted["cleanup"], "removed")
+        self.assertEqual(persisted["error_message"], "Docker test execution was interrupted.")
 
     def test_fingerprint_includes_untracked_file_content(self) -> None:
         initial = project_fingerprint(self.project)

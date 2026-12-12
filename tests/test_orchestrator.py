@@ -13,7 +13,9 @@ from devloop.models import CodexRunResult, CodexUsage, RunPaths, RunStatus
 from devloop.orchestrator import Orchestrator, OrchestratorConfig, ProjectLock
 from devloop.run_state import WorkflowStatus
 from devloop.test_runner import TestReport, TestRunPaths, TestStatus, project_fingerprint
+from devloop.tasks import load_task
 from devloop.workspace import WorkspaceInfo
+from devloop.workspace import WorkspaceManager
 
 
 class FakeDeveloper:
@@ -22,10 +24,12 @@ class FakeDeveloper:
         self.root, self.fail, self.change_task, self.change_test, self.new_test = root, fail, change_task, change_test, new_test
         self.implement_calls = self.correction_calls = 0
         self.correction_kwargs: list[dict[str, object]] = []
+        self.test_policies: list[object] = []
         self.projects: list[Path] = []
 
-    def implement(self, task, project_dir, *, model, timeout_seconds):
+    def implement(self, task, project_dir, *, model, timeout_seconds, **kwargs):
         self.implement_calls += 1
+        self.test_policies.append(kwargs.get("test_policy"))
         self.projects.append(project_dir)
         if self.change_task:
             self.change_task.write_text("# Changed\n\n## Critères d'acceptation\n- changed\n", encoding="utf-8")
@@ -34,6 +38,7 @@ class FakeDeveloper:
     def _correct_controlled(self, task, problems, project_dir, **kwargs):
         self.correction_calls += 1
         self.correction_kwargs.append(kwargs)
+        self.test_policies.append(kwargs.get("test_policy"))
         if self.change_test:
             self.change_test.write_text("weakened", encoding="utf-8")
         if self.new_test:
@@ -45,7 +50,7 @@ class FakeTests:
     def __init__(self, root: Path, statuses: list[TestStatus]) -> None:
         self.root, self.statuses, self.calls = root, statuses, 0
 
-    def run_preset(self, project_dir, preset, *, allow_local_execution, timeout_seconds):
+    def run_preset(self, project_dir, preset, *, allow_local_execution, timeout_seconds, **kwargs):
         status = self.statuses[min(self.calls, len(self.statuses) - 1)]
         self.calls += 1
         run_dir = self.root / f"test-{self.calls}"
@@ -59,8 +64,10 @@ class FakeTests:
 class FakeReviewer:
     def __init__(self, root: Path, reports: list[ReviewerReport], *, fail: bool = False) -> None:
         self.root, self.reports, self.fail, self.calls = root, reports, fail, 0
+        self.test_policies: list[object] = []
 
     def review(self, *args, **kwargs):
+        self.test_policies.append(kwargs.get("test_policy"))
         report = self.reports[min(self.calls, len(self.reports) - 1)]
         self.calls += 1
         return _review_run(self.root, report, RunStatus.CODEX_ERROR if self.fail else RunStatus.SUCCEEDED)
@@ -106,7 +113,8 @@ class OrchestratorTests(unittest.TestCase):
                                     workspace_manager=workspace_manager, checkpoint_manager=checkpoint_manager)
         with patch("devloop.orchestrator.validate_target_project", side_effect=lambda path: Path(path).resolve()), \
              patch("devloop.orchestrator._git_head", return_value="head"), \
-             patch("devloop.orchestrator._git_status", return_value=[]):
+             patch("devloop.orchestrator._git_status", return_value=[]), \
+             patch.object(Orchestrator, "_preflight_tests", return_value="sha256:image"):
             return orchestrator.run(config)
 
     def test_worktree_mode_uses_isolated_project_for_develop_and_repair(self) -> None:
@@ -180,6 +188,79 @@ class OrchestratorTests(unittest.TestCase):
                            FakeTests(self.root, [TestStatus.FAILED]), checkpoint_manager=FakeCheckpoint(), checkpoint=True,
                            max_corrections=0)
         self.assertEqual(result.status, WorkflowStatus.MAX_CORRECTIONS_REACHED)
+
+    def test_checkpoint_refuses_incoherent_docker_evidence(self) -> None:
+        run_dir = self.root / "docker-evidence"; run_dir.mkdir()
+        paths = TestRunPaths(run_dir, run_dir / "out", run_dir / "err", run_dir / "report")
+        tests = TestReport(TestStatus.PASSED, ("docker",), 0, 1.0, 1, paths.stdout_log, paths.stderr_log,
+            None, "docker-evidence", project_fingerprint(self.project), paths, backend="docker",
+            image_identity="sha256:image", snapshot_fingerprint="snapshot", cleanup="unconfirmed")
+        config = OrchestratorConfig(self.project, self.task, "python-unittest", False, test_backend="docker",
+                                    docker_image="python:3.12-slim", checkpoint=True)
+        workspace = WorkspaceInfo("docker", self.project, self.project, "devloop/docker", "head")
+        report = Orchestrator(FakeDeveloper(self.root), FakeReviewer(self.root, [_report("approved")]), FakeTests(self.root, [TestStatus.PASSED]),
+                              runs_dir=self.root / "runs")._checkpoint(config, workspace, load_task(self.task), "head",
+                                  tests.project_fingerprint, 0, tests, "approved", "workflow-test", [])
+        self.assertEqual(report.status, CheckpointStatus.FAILED)
+        self.assertIn("Docker evidence", report.error_message)
+
+    def test_docker_policy_reaches_initial_correction_and_reviewer(self) -> None:
+        developer = FakeDeveloper(self.root)
+        reviewer = FakeReviewer(self.root, [_report("changes_required", True), _report("approved")])
+        result = self._run(developer, reviewer, FakeTests(self.root, [TestStatus.FAILED, TestStatus.PASSED]),
+            test_backend="docker", docker_image="python:3.12-slim", allow_docker_test_execution=True)
+        # Fake test evidence is intentionally local, so Docker checkpoint validation rejects it.
+        self.assertEqual(result.status, WorkflowStatus.FAILED)
+        self.assertEqual([policy.backend for policy in developer.test_policies], ["docker", "docker"])
+        self.assertEqual([policy.backend for policy in reviewer.test_policies], ["docker", "docker"])
+
+    def test_budget_exhaustion_then_resume_reaches_checkpoint_with_simulated_agents(self) -> None:
+        """Exercise the persisted orchestrator path, not budget helpers in isolation."""
+        subprocess = __import__("subprocess")
+        subprocess.run(["git", "-C", str(self.project), "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.project), "config", "user.email", "tests@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(self.project), "config", "user.name", "DevLoop Tests"], check=True)
+        (self.project / "app.py").write_text("value = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.project), "add", "app.py"], check=True)
+        subprocess.run(["git", "-C", str(self.project), "commit", "-m", "initial"], check=True, capture_output=True)
+        class Checkpoint:
+            def create(self, workspace, task, **kwargs):
+                return CheckpointReport(CheckpointStatus.CREATED, "synthetic-head", kwargs["expected_head"], workspace.workspace_branch,
+                    "devloop checkpoint", (), kwargs["approved_fingerprint"], 0.0)
+        developer, reviewer = FakeDeveloper(self.root), FakeReviewer(self.root, [_report("approved")])
+        runs = self.root / "runs-budget"
+        manager = WorkspaceManager(workspaces_dir=self.root / "workspaces-budget")
+        orchestrator = Orchestrator(developer, reviewer, FakeTests(self.root, [TestStatus.PASSED]), runs_dir=runs,
+                                    workspace_manager=manager, checkpoint_manager=Checkpoint())
+        config = OrchestratorConfig(self.project, self.task, "python-unittest", True, workspace_mode="worktree",
+                                    checkpoint=True, max_agent_calls=1)
+        first = orchestrator.run(config)
+        self.assertEqual(first.status, WorkflowStatus.BUDGET_EXHAUSTED)
+        resumed = orchestrator.resume(first.paths.run_dir.name, allow_local_test_execution=True, max_agent_calls=2)
+        self.assertEqual(resumed.status, WorkflowStatus.SUCCEEDED)
+        self.assertEqual(resumed.checkpoint.status, CheckpointStatus.CREATED)
+
+    def test_docker_policy_reaches_correction_after_resume(self) -> None:
+        subprocess = __import__("subprocess")
+        subprocess.run(["git", "-C", str(self.project), "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.project), "config", "user.email", "tests@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(self.project), "config", "user.name", "DevLoop Tests"], check=True)
+        (self.project / "app.py").write_text("value = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.project), "add", "app.py"], check=True)
+        subprocess.run(["git", "-C", str(self.project), "commit", "-m", "initial"], check=True, capture_output=True)
+        developer = FakeDeveloper(self.root)
+        reviewer = FakeReviewer(self.root, [_report("changes_required", True), _report("approved")])
+        orchestrator = Orchestrator(developer, reviewer, FakeTests(self.root, [TestStatus.FAILED, TestStatus.PASSED]),
+            runs_dir=self.root / "runs-resume-docker", workspace_manager=WorkspaceManager(workspaces_dir=self.root / "workspaces-resume-docker"))
+        config = OrchestratorConfig(self.project, self.task, "python-unittest", False, workspace_mode="worktree",
+            test_backend="docker", docker_image="python:3.12-slim", allow_docker_test_execution=True, max_agent_calls=2)
+        with patch.object(Orchestrator, "_preflight_tests", return_value="sha256:image"):
+            first = orchestrator.run(config)
+            self.assertEqual(first.status, WorkflowStatus.BUDGET_EXHAUSTED)
+            resumed = orchestrator.resume(first.paths.run_dir.name, allow_local_test_execution=False,
+                                          allow_docker_test_execution=True, max_agent_calls=4)
+        self.assertEqual(resumed.status, WorkflowStatus.FAILED)
+        self.assertEqual([policy.backend for policy in developer.test_policies], ["docker", "docker"])
 
     def test_immediate_success_persists_state_report_and_usage(self) -> None:
         result = self._run(FakeDeveloper(self.root), FakeReviewer(self.root, [_report("approved")]),

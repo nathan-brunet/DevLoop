@@ -12,6 +12,7 @@ from jsonschema.validators import validator_for
 from devloop.agents.developer import DeveloperAgent, developer_schema, validate_target_project
 from devloop.models import CodexRunResult, CodexUsage, RunPaths, RunStatus
 from devloop.tasks import DevelopmentTask, load_task
+from devloop.test_policy import AgentTestPolicy
 
 
 class FakeClient:
@@ -94,6 +95,20 @@ class DeveloperAgentTests(unittest.TestCase):
         self.assertIn("tests/test_existing.py", prompt)
         self.assertIn("prioritaire", prompt)
         self.assertIn("recommandations non bloquantes", prompt)
+
+    def test_docker_policy_is_explicit_for_initial_and_correction_prompts(self) -> None:
+        policy = AgentTestPolicy("docker")
+        initial = DeveloperAgent._build_prompt(self.task, "developer.md", (), test_policy=policy)
+        correction = DeveloperAgent._build_prompt(self.task, "correction.md", ("Bug.",), (), policy)
+        for prompt in (initial, correction):
+            self.assertIn("backend TestRunner effectif est Docker", prompt)
+            self.assertIn("n’exécute ni tests ni code applicatif sur l’hôte", prompt)
+            self.assertIn("ne lance pas Docker", prompt)
+            self.assertNotIn("exécute les vérifications disponibles", prompt)
+
+    def test_local_policy_preserves_available_verifications(self) -> None:
+        prompt = DeveloperAgent._build_prompt(self.task, "developer.md", ())
+        self.assertIn("exécute les vérifications disponibles", prompt)
 
     def test_schema_accepts_all_developer_statuses_and_rejects_extra_property(self) -> None:
         validator = validator_for(developer_schema())(developer_schema())

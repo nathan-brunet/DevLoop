@@ -230,6 +230,16 @@ Les arguments CLI explicites priment sur le profil, puis sur les valeurs par dé
 
 ## Smoke tests manuels
 
+### Tests Docker restreints
+
+Le backend Docker est optionnel. Il exige une image locale explicitement choisie et `--allow-docker-test-execution`; DevLoop ne télécharge ni ne construit aucune image, et ne bascule jamais vers le backend local.
+
+```powershell
+python -m devloop run --project ../project --task ../project/TASK.md --test-preset python-unittest --test-backend docker --docker-image python:3.12-slim --allow-docker-test-execution
+```
+
+La commande utilise un conteneur Linux avec réseau désactivé, racine en lecture seule, utilisateur non-root, capabilities supprimées, `no-new-privileges`, seccomp Docker standard, limites CPU/mémoire/PID et `/tmp` temporaire. Docker n’est pas une protection absolue contre du code hostile. Cette première étape n’installe pas de dépendances et ne monte ni socket Docker, ni dossier personnel, ni secrets.
+
 Les smoke tests effectuent volontairement une vraie invocation Codex et ne font pas partie des tests unitaires :
 
 ```powershell
@@ -251,6 +261,32 @@ Chaque appel crée un dossier unique dans `runs/` (ignoré par Git) :
 - `metadata.json` : statut, durée, code de sortie, usage, identifiant de thread et options non sensibles.
 
 Les variables d’environnement et identifiants sensibles ne sont jamais journalisés.
+
+## Backend Docker (V0.2)
+
+Le backend Docker est explicitement opt-in : `--test-backend docker`, une image locale explicite et `--allow-docker-test-execution` sont tous requis. Il n'y a ni pull, ni build, ni fallback local. DevLoop refuse les variables de redirection Docker, n'accepte qu'un endpoint socket Unix ou pipe nomme local et execute l'identifiant immuable `sha256:` inspecte localement, pas seulement un nom de contexte.
+
+La cible n'est jamais montee directement. Une copie temporaire hors du depot contient les fichiers reguliers (y compris les fichiers non suivis utiles), est empreintee puis montee lecture seule. Les metadonnees Git, environnements et caches connus sont exclus; liens, jonctions, fichiers speciaux et fichiers aux noms identifiables sensibles sont refuses. Cette politique n'est pas un detecteur exhaustif de secrets et ne le pretend pas. Le conteneur utilise `--network none`, racine lecture seule, UID non-root, capabilities supprimees, `no-new-privileges`, limites CPU/memoire/PID, tmpfs limite et `--entrypoint python`; aucun socket Docker ni repertoire personnel n'est monte. Chaque conteneur DevLoop a un nom unique et seul celui-ci est arrete/supprime; aucun nettoyage global n'est employe.
+
+Les rapports contiennent backend, image, isolation, commande, empreintes projet/copie, sorties et nettoyage. Une reprise Docker exige de nouveau `--allow-docker-test-execution`; elle n'est jamais couverte par `--allow-local-test-execution`. En mode Docker, les agents doivent ne pas lancer de tests hote; cette instruction ne constitue pas une isolation technique supplementaire.
+
+Les rapports Docker V0.2.1 conservent `duration_seconds` (durée totale, compatible avec les rapports historiques) et ajoutent les durées monotones de préparation du snapshot, d'exécution du conteneur et de nettoyage. Après un timeout ou `Ctrl+C`, DevLoop force la suppression du seul conteneur nommé pour cette exécution, avec un budget de nettoyage distinct et borné. Un checkpoint ou une reprise exige la preuve `cleanup: "removed"`; tout résultat ambigu est refusé.
+
+Lorsque le backend effectif est Docker, les prompts Developer et Reviewer indiquent explicitement que seul l'orchestrateur lance le TestRunner : ils ne doivent exécuter ni tests ni code applicatif sur l'hôte, ni lancer Docker. Le Reviewer exploite le rapport indépendant. Cette consigne est transmise aux interventions initiales, corrections et reprises; le backend local conserve les vérifications agent historiques.
+
+Cette règle est une instruction, pas une isolation technique des agents. La CLI Codex locale utilisée par DevLoop propose les sandboxes `read-only`, `workspace-write` et `danger-full-access`, mais pas de politique fiable d'autorisation/interdiction de commandes par agent. Les événements JSONL bruts restent l'audit disponible pour identifier a posteriori une commande manifestement contraire; une détection textuelle ne serait ni exhaustive ni une frontière de sécurité. Docker isole uniquement le TestRunner indépendant, pas le Developer ni le Reviewer.
+
+### Intégration Docker opt-in
+
+La suite réelle n'est jamais lancée par les tests unitaires. Elle n'effectue ni pull ni build et ne touche qu'à des dépôts Git temporaires inoffensifs. Vérifiez d'abord que l'image est présente localement, puis lancez :
+
+```powershell
+$env:DEVLOOP_DOCKER_INTEGRATION='1'
+$env:DEVLOOP_DOCKER_IMAGE='python:3.12-slim' # facultatif, image locale explicite
+python -m unittest tests.test_docker_integration
+```
+
+Elle vérifie l'isolation, les limites déclarées, les empreintes, un échec, un timeout, les durées et l'absence du conteneur nommé après chaque exécution. Une interruption Ctrl+C reste documentée et persistée par le backend, mais n'est pas automatisée : elle n'est pas portable dans une suite `unittest` et ne doit pas être assimilée à une validation passée.
 
 ## Limites actuelles
 

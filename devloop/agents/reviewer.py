@@ -12,6 +12,7 @@ from ..config import JsonValue
 from ..models import CodexRunResult, RunStatus
 from ..tasks import DevelopmentTask
 from ..test_runner import TestReport, TestStatus, project_fingerprint
+from ..test_policy import AgentTestPolicy
 from .developer import CodexRunner, validate_git_target_project
 
 
@@ -80,14 +81,14 @@ class ReviewerAgent:
         base_ref: str = "HEAD",
         model: str | None = None,
         timeout_seconds: float = 300.0,
-        reasoning_effort: str | None = None,
+        reasoning_effort: str | None = None, test_policy: AgentTestPolicy = AgentTestPolicy(),
     ) -> ReviewerRun:
         if not base_ref.strip():
             raise ValueError("base_ref must not be empty")
         project = validate_review_target(project_dir)
         if test_report is not None and test_report.project_fingerprint != project_fingerprint(project):
             raise ValueError("test report is stale: the target project changed after test execution")
-        prompt = self._build_prompt(task, developer_report, test_report, base_ref)
+        prompt = self._build_prompt(task, developer_report, test_report, base_ref, test_policy)
         result = self._client.run(
             prompt, project, sandbox="read-only", timeout_seconds=timeout_seconds, model=model,
             runs_dir=self._runs_dir, output_schema=reviewer_schema(), reasoning_effort=reasoning_effort,
@@ -102,7 +103,7 @@ class ReviewerAgent:
 
     @staticmethod
     def _build_prompt(task: DevelopmentTask, developer_report: JsonValue | None, test_report: TestReport | None,
-                      base_ref: str) -> str:
+                      base_ref: str, test_policy: AgentTestPolicy = AgentTestPolicy()) -> str:
         source = files("devloop").joinpath("prompts", "reviewer.md").read_text(encoding="utf-8")
         criteria = "\n".join(f"- {item.id}: {item.text}" for item in task.identified_acceptance_criteria)
         constraints = "\n".join(f"- {item}" for item in task.constraints) or "- Aucune contrainte supplémentaire."
@@ -118,6 +119,7 @@ class ReviewerAgent:
             acceptance_criteria=criteria, constraints=constraints, base_ref=base_ref,
             developer_report=declarative_report,
             test_report=test_evidence,
+            test_execution_instructions=test_policy.reviewer_instructions(),
         )
 
 

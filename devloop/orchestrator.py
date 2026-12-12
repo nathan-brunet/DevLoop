@@ -6,7 +6,7 @@ import hashlib
 import json
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Callable, Protocol
@@ -22,24 +22,27 @@ from .test_runner import TestReport, TestRunPaths, TestRunner, TestStatus, proje
 from .workspace import WorkspaceInfo, WorkspaceManager
 from .workflow_reports import classify_issues
 from .budget import BudgetLimits, BudgetManager
+from .test_policy import AgentTestPolicy
 
 
 class DeveloperWorkflowAgent(Protocol):
-    def implement(self, task: DevelopmentTask, project_dir: Path, *, model: str | None, timeout_seconds: float) -> DeveloperRun: ...
+    def implement(self, task: DevelopmentTask, project_dir: Path, *, model: str | None, timeout_seconds: float,
+                  test_policy: AgentTestPolicy = ...) -> DeveloperRun: ...
     def _correct_controlled(self, task: DevelopmentTask, problems: tuple[str, ...], project_dir: Path, *,
                             expected_head: str, expected_fingerprint: str, model: str | None,
-                            timeout_seconds: float, protected_paths: tuple[str, ...]) -> DeveloperRun: ...
+                            timeout_seconds: float, protected_paths: tuple[str, ...], test_policy: AgentTestPolicy = ...) -> DeveloperRun: ...
 
 
 class ReviewerWorkflowAgent(Protocol):
     def review(self, task: DevelopmentTask, project_dir: Path, *, developer_report: object | None,
                test_report: TestReport | None, base_ref: str, model: str | None,
-               timeout_seconds: float) -> ReviewerRun: ...
+               timeout_seconds: float, test_policy: AgentTestPolicy = ...) -> ReviewerRun: ...
 
 
 class TestWorkflowRunner(Protocol):
     def run_preset(self, project_dir: Path, preset: str, *, allow_local_execution: bool,
-                   timeout_seconds: float) -> TestReport: ...
+                   timeout_seconds: float, backend: str = "local", docker_options: object | None = None,
+                   allow_docker_execution: bool = False) -> TestReport: ...
 
 class BudgetExceeded(RuntimeError): pass
 
@@ -53,6 +56,13 @@ class OrchestratorConfig:
     task_path: Path
     test_preset: str
     allow_local_test_execution: bool
+    test_backend: str = "local"
+    docker_image: str | None = None
+    docker_memory: str = "512m"
+    docker_cpus: str = "1"
+    docker_pids_limit: int = 128
+    allow_docker_test_execution: bool = False
+    docker_image_identity: str | None = None
     max_corrections: int = 3
     agent_timeout_seconds: float = 600.0
     test_timeout_seconds: float = 300.0
@@ -78,6 +88,10 @@ class OrchestratorConfig:
             raise ValueError("mode must be develop or repair")
         if self.workspace_mode not in {"direct", "worktree"}:
             raise ValueError("workspace_mode must be direct or worktree")
+        if self.test_backend not in {"local", "docker"}:
+            raise ValueError("test_backend must be local or docker")
+        if self.test_backend == "docker" and not self.docker_image:
+            raise ValueError("docker test backend requires an explicit image")
         BudgetLimits(self.max_agent_calls, self.max_input_tokens, self.max_output_tokens)
 
 
@@ -135,6 +149,7 @@ class Orchestrator:
         self._persistence_context: dict[str, object] = {}
 
     def run(self, config: OrchestratorConfig) -> OrchestratorResult:
+        config = replace(config, docker_image_identity=self._preflight_tests(config))
         started = time.monotonic()
         original_project = validate_target_project(config.project_dir)
         task_source = config.task_path.expanduser().resolve()
@@ -204,7 +219,9 @@ class Orchestrator:
                     self._announce("implementation started")
                     self._save(store, "implementation_running", iterations, corrections, initial_head, expected_fingerprint, history,
                                next_step="tests")
-                    developer_run = self._developer.implement(task, project, **_agent_options(config.developer_model, config.agent_timeout_seconds, config.developer_effort))
+                    developer_run = self._developer.implement(task, project,
+                        **_agent_options(config.developer_model, config.agent_timeout_seconds, config.developer_effort),
+                        test_policy=AgentTestPolicy(config.test_backend))
                     iterations = 1
                     _require_agent(developer_run.technical_succeeded, "Developer implementation failed")
                     expected_fingerprint = self._verify(project, initial_head, task_path, task_text)
@@ -220,8 +237,7 @@ class Orchestrator:
                     self._announce(f"tests started (iteration {iterations})")
                     self._save(store, "testing_running", iterations, corrections, initial_head, expected_fingerprint, history,
                                next_step="review")
-                    final_test = self._test_runner.run_preset(project, config.test_preset,
-                        allow_local_execution=config.allow_local_test_execution, timeout_seconds=config.test_timeout_seconds)
+                    final_test = self._run_tests(project, config)
                     if final_test.status in {TestStatus.TIMEOUT, TestStatus.ERROR, TestStatus.UNVERIFIED}:
                         status, reason = WorkflowStatus.BLOCKED, f"TestRunner {final_test.status}"
                         history.append(_test_event(final_test))
@@ -234,14 +250,17 @@ class Orchestrator:
                     history.append(_test_event(final_test))
                     store.event("tests_finished", iteration=iterations, status=final_test.status,
                                 logs=str(final_test.paths.run_dir))
-                    self._save(store, "tested", iterations, corrections, initial_head, expected_fingerprint, history)
+                    # Persist the resumable intention before the budget gate for review.
+                    self._save(store, "tested", iterations, corrections, initial_head, expected_fingerprint, history,
+                               next_step="review")
                     self._announce(f"review started (iteration {iterations})")
                     _require_budget(budget)
                     self._save(store, "review_running", iterations, corrections, initial_head, expected_fingerprint, history,
                                next_step="review")
                     final_reviewer = self._reviewer.review(task, project,
                         developer_report=_developer_json(developer_run) if developer_run else None, test_report=final_test, base_ref=config.base_ref,
-                        **_agent_options(config.reviewer_model, config.agent_timeout_seconds, config.reviewer_effort))
+                        **_agent_options(config.reviewer_model, config.agent_timeout_seconds, config.reviewer_effort),
+                        test_policy=AgentTestPolicy(config.test_backend))
                     history.append(_review_event(final_reviewer, task))
                     budget.record(str(final_reviewer.codex_result.paths.run_dir), "reviewer", final_reviewer.codex_result.usage)
                     store.event("review_finished", iteration=iterations,
@@ -292,7 +311,8 @@ class Orchestrator:
                     developer_run = self._developer._correct_controlled(task, tuple(problems), project,
                         expected_head=initial_head, expected_fingerprint=expected_fingerprint,
                         protected_paths=tuple(sorted(protected_tests or {})),
-                        **_agent_options(config.developer_model, config.agent_timeout_seconds, config.developer_effort))
+                        **_agent_options(config.developer_model, config.agent_timeout_seconds, config.developer_effort),
+                        test_policy=AgentTestPolicy(config.test_backend))
                     iterations += 1
                     history.append(_developer_event("correction", developer_run))
                     budget.record(str(developer_run.codex_result.paths.run_dir), "developer", developer_run.codex_result.usage)
@@ -340,15 +360,18 @@ class Orchestrator:
                                   final_reviewer.report.status if final_reviewer and final_reviewer.report else None,
                                   final_test.status if final_test else None, workspace, checkpoint)
 
-    def resume(self, workflow_id: str, *, allow_local_test_execution: bool,
+    def resume(self, workflow_id: str, *, allow_local_test_execution: bool, allow_docker_test_execution: bool = False,
                max_agent_calls: int | None = None, max_input_tokens: int | None = None,
                max_output_tokens: int | None = None) -> OrchestratorResult:
         """Continue a verified worktree workflow from its persisted next step."""
         started = time.monotonic()
         plan = ResumeManager(self._runs_dir).inspect(workflow_id)
-        if not allow_local_test_execution:
+        config = _config_from_persistence(plan.config, allow_local_test_execution, allow_docker_test_execution)
+        if config.test_backend == "local" and not allow_local_test_execution:
             raise ValueError("resuming requires explicit --allow-local-test-execution confirmation")
-        config = _config_from_persistence(plan.config, allow_local_test_execution)
+        if config.test_backend == "docker" and not allow_docker_test_execution:
+            raise ValueError("resuming requires explicit --allow-docker-test-execution confirmation")
+        config = replace(config, docker_image_identity=self._preflight_tests(config))
         previous_limits = BudgetLimits(config.max_agent_calls, config.max_input_tokens, config.max_output_tokens)
         proposed = BudgetLimits(max_agent_calls if max_agent_calls is not None else previous_limits.max_agent_calls,
                                 max_input_tokens if max_input_tokens is not None else previous_limits.max_input_tokens,
@@ -361,6 +384,10 @@ class Orchestrator:
                 new is not None and (old is None or new > old) for new, old in zip(new_values, old_values)):
             raise ValueError("resume budget limits must explicitly increase at least one limit")
         config = OrchestratorConfig(config.project_dir, config.task_path, config.test_preset, config.allow_local_test_execution,
+            test_backend=config.test_backend, docker_image=config.docker_image, docker_memory=config.docker_memory,
+            docker_cpus=config.docker_cpus, docker_pids_limit=config.docker_pids_limit,
+            allow_docker_test_execution=config.allow_docker_test_execution,
+            docker_image_identity=config.docker_image_identity,
             max_corrections=config.max_corrections, agent_timeout_seconds=config.agent_timeout_seconds,
             test_timeout_seconds=config.test_timeout_seconds, run_timeout_seconds=config.run_timeout_seconds,
             developer_model=config.developer_model, reviewer_model=config.reviewer_model, base_ref=config.base_ref,
@@ -406,8 +433,7 @@ class Orchestrator:
                     if next_step == "tests":
                         self._save(store, "testing_running", iterations, corrections, expected_head, expected_fingerprint,
                                    history, next_step="review")
-                        final_test = self._test_runner.run_preset(project, config.test_preset,
-                            allow_local_execution=True, timeout_seconds=config.test_timeout_seconds)
+                        final_test = self._run_tests(project, config)
                         history.append(_test_event(final_test))
                         if final_test.status in {TestStatus.TIMEOUT, TestStatus.ERROR, TestStatus.UNVERIFIED}:
                             status, reason = WorkflowStatus.BLOCKED, f"TestRunner {final_test.status}"
@@ -431,7 +457,8 @@ class Orchestrator:
                                    history, next_step="review")
                         final_reviewer = self._reviewer.review(task, project,
                             developer_report=_saved_developer_report(state), test_report=final_test, base_ref=config.base_ref,
-                            **_agent_options(config.reviewer_model, config.agent_timeout_seconds, config.reviewer_effort))
+                            **_agent_options(config.reviewer_model, config.agent_timeout_seconds, config.reviewer_effort),
+                            test_policy=AgentTestPolicy(config.test_backend))
                         history.append(_review_event(final_reviewer, task))
                         budget.record(str(final_reviewer.codex_result.paths.run_dir), "reviewer", final_reviewer.codex_result.usage)
                         store.event("review_finished", iteration=iterations, resumed=True,
@@ -474,7 +501,8 @@ class Orchestrator:
                         developer_run = self._developer._correct_controlled(task, tuple(problems), project,
                             expected_head=expected_head, expected_fingerprint=expected_fingerprint,
                             protected_paths=tuple(sorted(protected)),
-                            **_agent_options(config.developer_model, config.agent_timeout_seconds, config.developer_effort))
+                            **_agent_options(config.developer_model, config.agent_timeout_seconds, config.developer_effort),
+                            test_policy=AgentTestPolicy(config.test_backend))
                         iterations += 1
                         history.append(_developer_event("correction", developer_run))
                         budget.record(str(developer_run.codex_result.paths.run_dir), "developer", developer_run.codex_result.usage)
@@ -580,10 +608,40 @@ class Orchestrator:
     def _announce(self, message: str) -> None:
         self._progress(message)
 
+    def _preflight_tests(self, config: OrchestratorConfig) -> str | None:
+        """Reject absent authorization/Docker prerequisites before side effects."""
+        if config.test_backend == "local":
+            if not config.allow_local_test_execution:
+                raise ValueError("local tests require --allow-local-test-execution")
+            return None
+        if not config.allow_docker_test_execution:
+            raise ValueError("Docker tests require --allow-docker-test-execution")
+        from .docker_runner import DockerOptions, DockerRunner
+        verified = DockerRunner().verify(DockerOptions(config.docker_image or "", config.docker_memory, config.docker_cpus, config.docker_pids_limit))
+        expected = config.docker_image_identity
+        if expected is not None and expected != verified.image_id:
+            raise ValueError("persisted Docker image identity no longer matches the local image")
+        return verified.image_id
+
+    def _run_tests(self, project: Path, config: OrchestratorConfig) -> TestReport:
+        if config.test_backend == "local":
+            return self._test_runner.run_preset(project, config.test_preset, allow_local_execution=config.allow_local_test_execution,
+                                                timeout_seconds=config.test_timeout_seconds)
+        from .docker_runner import DockerOptions
+        return self._test_runner.run_preset(project, config.test_preset, allow_local_execution=False,
+            timeout_seconds=config.test_timeout_seconds, backend="docker",
+            docker_options=DockerOptions(config.docker_image or "", config.docker_memory, config.docker_cpus, config.docker_pids_limit),
+            allow_docker_execution=config.allow_docker_test_execution)
+
     def _checkpoint(self, config: OrchestratorConfig, workspace: WorkspaceInfo | None, task: DevelopmentTask,
                     expected_head: str, fingerprint: str, corrections: int, tests: TestReport, reviewer_status: str,
                     workflow_id: str, history: list[dict[str, object]]) -> CheckpointReport:
-        if not config.checkpoint:
+        if config.test_backend == "docker" and (tests.backend != "docker" or not tests.image_identity or
+                                                   not tests.snapshot_fingerprint or tests.cleanup != "removed"):
+            report = CheckpointReport(CheckpointStatus.FAILED, None, expected_head,
+                                      workspace.workspace_branch if workspace else None, None, (), fingerprint, 0.0,
+                                      "checkpoint requires complete coherent Docker evidence")
+        elif not config.checkpoint:
             report = CheckpointReport(CheckpointStatus.SKIPPED, None, expected_head,
                                       workspace.workspace_branch if workspace else None, None, (), fingerprint, 0.0)
         elif workspace is None:
@@ -669,7 +727,12 @@ def _test_event(report: TestReport) -> dict[str, object]:
     return {"stage": "tests", "status": str(report.status), "tests_run": report.tests_run,
             "logs": str(report.paths.run_dir), "exit_code": report.exit_code, "command": list(report.command),
             "duration_seconds": report.duration_seconds, "error_message": report.error_message,
-            "project_fingerprint": report.project_fingerprint}
+            "project_fingerprint": report.project_fingerprint, "backend": report.backend,
+            "image_identity": report.image_identity, "snapshot_fingerprint": report.snapshot_fingerprint,
+            "isolation": report.isolation, "cleanup": report.cleanup,
+            "snapshot_duration_seconds": report.snapshot_duration_seconds,
+            "container_duration_seconds": report.container_duration_seconds,
+            "cleanup_duration_seconds": report.cleanup_duration_seconds}
 
 
 def _checkpoint_event(report: CheckpointReport) -> dict[str, object]:
@@ -742,6 +805,10 @@ def _config_json(config: OrchestratorConfig, original_project: Path, workspace: 
             "workspace_id": workspace.workspace_id if workspace else None,
             "base_commit": workspace.base_commit if workspace else None,
             "task": str(config.task_path.resolve()), "test_preset": config.test_preset,
+            "test_backend": config.test_backend, "docker_image": config.docker_image,
+            "docker_image_identity": config.docker_image_identity,
+            "docker_memory": config.docker_memory, "docker_cpus": config.docker_cpus,
+            "docker_pids_limit": config.docker_pids_limit,
             "max_corrections": config.max_corrections, "agent_timeout_seconds": config.agent_timeout_seconds,
             "test_timeout_seconds": config.test_timeout_seconds, "run_timeout_seconds": config.run_timeout_seconds,
             "developer_model": config.developer_model, "reviewer_model": config.reviewer_model, "mode": config.mode,
@@ -751,11 +818,15 @@ def _config_json(config: OrchestratorConfig, original_project: Path, workspace: 
             "profile_name": config.profile_name, "profile_source": config.profile_source}
 
 
-def _config_from_persistence(value: dict[str, object], allow_local_test_execution: bool) -> OrchestratorConfig:
+def _config_from_persistence(value: dict[str, object], allow_local_test_execution: bool, allow_docker_test_execution: bool = False) -> OrchestratorConfig:
     """Recreate only the documented configuration fields; never trust extra JSON."""
     try:
         return OrchestratorConfig(Path(str(value["original_project_dir"])), Path(str(value["task"])),
             str(value["test_preset"]), allow_local_test_execution, max_corrections=int(value["max_corrections"]),
+            test_backend=str(value.get("test_backend", "local")), docker_image=value.get("docker_image") if isinstance(value.get("docker_image"),str) else None,
+            docker_memory=str(value.get("docker_memory", "512m")), docker_cpus=str(value.get("docker_cpus", "1")),
+            docker_pids_limit=int(value.get("docker_pids_limit", 128)), allow_docker_test_execution=allow_docker_test_execution,
+            docker_image_identity=value.get("docker_image_identity") if isinstance(value.get("docker_image_identity"),str) else None,
             agent_timeout_seconds=float(value["agent_timeout_seconds"]),
             test_timeout_seconds=float(value["test_timeout_seconds"]), run_timeout_seconds=float(value["run_timeout_seconds"]),
             developer_model=value.get("developer_model") if isinstance(value.get("developer_model"), str) else None,
@@ -779,7 +850,14 @@ def _test_from_event(value: object) -> TestReport | None:
         return TestReport(TestStatus(str(value["status"])), command, value.get("exit_code"), float(value.get("duration_seconds", 0.0)),
                           value.get("tests_run"), run_dir / "stdout.log", run_dir / "stderr.log", None,
                           run_dir.name, str(value.get("project_fingerprint", "")),
-                          TestRunPaths(run_dir, run_dir / "stdout.log", run_dir / "stderr.log", run_dir / "report.json"))
+                          TestRunPaths(run_dir, run_dir / "stdout.log", run_dir / "stderr.log", run_dir / "report.json"),
+                          backend=str(value.get("backend", "local")), image_identity=value.get("image_identity") if isinstance(value.get("image_identity"),str) else None,
+                          snapshot_fingerprint=value.get("snapshot_fingerprint") if isinstance(value.get("snapshot_fingerprint"),str) else None,
+                          isolation=value.get("isolation") if isinstance(value.get("isolation"),dict) else None,
+                          cleanup=value.get("cleanup") if isinstance(value.get("cleanup"),str) else None,
+                          snapshot_duration_seconds=float(value["snapshot_duration_seconds"]) if isinstance(value.get("snapshot_duration_seconds"),(int,float)) else None,
+                          container_duration_seconds=float(value["container_duration_seconds"]) if isinstance(value.get("container_duration_seconds"),(int,float)) else None,
+                          cleanup_duration_seconds=float(value["cleanup_duration_seconds"]) if isinstance(value.get("cleanup_duration_seconds"),(int,float)) else None)
     except (KeyError, TypeError, ValueError):
         return None
 

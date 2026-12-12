@@ -132,6 +132,17 @@ class ResumeManagerTests(unittest.TestCase):
         plan = ResumeManager(self.runs).inspect(store.paths.run_dir.name)
         self.assertEqual(plan.existing_checkpoint, self._git(self.workspace.workspace_dir, "rev-parse", "HEAD"))
 
+    def test_refuses_checkpoint_resume_with_unconfirmed_docker_cleanup(self) -> None:
+        store, state = self._workflow("checkpoint_intent", next_step="checkpoint")
+        config = store.load_config(); config["test_backend"] = "docker"; store.update_config(config)
+        state["last_reviewer_report"] = {"stage": "review", "report_status": "approved"}
+        state["last_test_report"] = {"stage": "tests", "status": "passed", "backend": "docker",
+            "image_identity": "sha256:image", "snapshot_fingerprint": "snapshot", "cleanup": "unconfirmed",
+            "project_fingerprint": state["expected_fingerprint"]}
+        store.save_state(state)
+        with self.assertRaisesRegex(ValueError, "cleanup evidence"):
+            ResumeManager(self.runs).inspect(store.paths.run_dir.name)
+
 
 if __name__ == "__main__":
     unittest.main()

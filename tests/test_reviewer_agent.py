@@ -12,6 +12,7 @@ from devloop.agents.reviewer import ReviewerAgent, reviewer_schema, validate_rev
 from devloop.models import CodexRunResult, CodexUsage, RunPaths, RunStatus
 from devloop.tasks import DevelopmentTask, load_task
 from devloop.test_runner import TestReport, TestRunPaths, TestStatus, project_fingerprint
+from devloop.test_policy import AgentTestPolicy
 
 
 class FakeClient:
@@ -88,6 +89,16 @@ class ReviewerAgentTests(unittest.TestCase):
             ReviewerAgent(client).review(self.task, self.project, test_report=self._test_report())
         self.assertIn('"run_id": "test-one"', client.calls[0]["prompt"])
         self.assertIn('"tests_run": 1', client.calls[0]["prompt"])
+
+    def test_docker_policy_tells_reviewer_to_use_evidence_without_execution(self) -> None:
+        client = FakeClient(self._result(report=self.report))
+        with self._git_target():
+            ReviewerAgent(client).review(self.task, self.project, test_policy=AgentTestPolicy("docker"))
+        prompt = client.calls[0]["prompt"]
+        self.assertIn("Utilise les preuves indépendantes fournies par le TestRunner", prompt)
+        self.assertIn("n’exécute ni tests ni code applicatif sur l’hôte", prompt)
+        self.assertIn("ne lance pas Docker", prompt)
+        self.assertNotIn("Tu peux exécuter les vérifications compatibles", prompt)
 
     def test_schema_accepts_statuses_and_rejects_extra_property(self) -> None:
         validator = validator_for(reviewer_schema())(reviewer_schema())

@@ -87,6 +87,10 @@ class ResumeManager:
                 raise ValueError("checkpoint intent lacks a valid approved review")
             if not isinstance(tests, dict) or tests.get("status") != "passed" or tests.get("project_fingerprint") != expected_fingerprint:
                 raise ValueError("checkpoint intent lacks matching passing test evidence")
+            if config.get("test_backend") == "docker" and (tests.get("backend") != "docker" or
+                    not isinstance(tests.get("image_identity"), str) or not isinstance(tests.get("snapshot_fingerprint"), str) or
+                    tests.get("cleanup") != "removed"):
+                raise ValueError("checkpoint intent lacks coherent Docker cleanup evidence")
         if next_step == "correction" and int(state.get("corrections", -1)) >= int(config.get("max_corrections", -1)):
             raise ValueError("workflow has reached its correction limit")
         existing = head if phase == "checkpoint_intent" and head != expected_head else None

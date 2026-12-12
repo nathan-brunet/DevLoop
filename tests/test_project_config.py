@@ -13,4 +13,10 @@ class ProjectConfigTests(unittest.TestCase):
    with self.assertRaisesRegex(ValueError,'unknown'):load_profiles(p)
    p.write_text('[projects.x]\nproject="r"\ntask="t"\nmode="bad"\n',encoding='utf-8')
    with self.assertRaisesRegex(ValueError,'invalid'):profile('x',p)
+ def test_accepts_docker_values_but_not_authorization(self):
+  with tempfile.TemporaryDirectory() as d:
+   p=Path(d)/'c.toml'; p.write_text('[projects.x]\nproject="r"\ntask="t"\ntest_backend="docker"\ndocker_image="python:3.12-slim"\ndocker_memory="256m"\ndocker_cpus="0.5"\ndocker_pids_limit=64\n',encoding='utf-8')
+   item=profile('x',p); self.assertEqual(item.values['test_backend'],'docker')
+   p.write_text('[projects.x]\nproject="r"\ntask="t"\nallow_docker_test_execution=true\n',encoding='utf-8')
+   with self.assertRaisesRegex(ValueError,'unknown'): load_profiles(p)
 if __name__=='__main__':unittest.main()
