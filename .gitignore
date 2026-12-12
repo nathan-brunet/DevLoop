@@ -11,6 +11,8 @@ runs/*
 plans/*
 !plans/.gitkeep
 workspaces/
+project-runs/
+/locks/
 
 # Local/editor temporary files
 .env

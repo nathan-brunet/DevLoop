@@ -21,4 +21,10 @@ Contraintes :
 
 Utilise `python -B` lorsque possible afin de limiter les `__pycache__`. Ne supprime jamais automatiquement de fichiers générés ou utilisateur.
 
+## Fichiers protégés
+
+Les fichiers ci-dessous sont des tests déjà validés : ne les modifie, ne les supprime et ne les renomme jamais. Tu peux ajouter de nouveaux tests. Toute violation arrête le workflow, sans checkpoint.
+
+{protected_paths}
+
 Réponds uniquement avec le JSON conforme au schéma demandé. Le statut `implemented` exprime seulement ton appréciation de l'achèvement, pas une validation indépendante. Les chemins de `files_changed` sont déclaratifs.

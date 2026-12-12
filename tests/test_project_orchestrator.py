@@ -1,0 +1,394 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+from pathlib import Path
+
+from devloop.agents.developer import DeveloperReport, DeveloperRun
+from devloop.agents.reviewer import ReviewCriterion, ReviewIssue, ReviewerReport, ReviewerRun
+from devloop.models import CodexRunResult, CodexUsage, RunPaths, RunStatus
+from devloop.orchestrator import Orchestrator, ProjectLock
+from devloop.planning import PlanStore, load_specification, plan_from_json, plan_json, validate_plan, validation_json
+from devloop.project_orchestrator import ProjectOrchestrator, ProjectRunConfig, SharedWorkspaceManager, _remaining
+from devloop.task_generator import TaskGenerator
+from devloop.test_runner import TestReport, TestRunPaths, TestStatus, project_fingerprint
+from devloop.workspace import WorkspaceManager
+
+
+def plan_payload(ids: list[str]) -> dict[str, object]:
+    tasks = []
+    for index, task_id in enumerate(ids, 1):
+        tasks.append({"id": task_id, "title": f"Task {index}", "description": f"Build {index}",
+            "objective": f"Feature {index}", "scope": [f"feature_{index}.py"],
+            "requirement_ids": [f"REQ-{index:03d}"], "dependencies": ids[index - 2:index - 1],
+            "acceptance_criteria": [f"Feature {index} works."], "constraints": ["standard library"],
+            "test_strategy": "python -B -m unittest discover -s tests -v"})
+    return {"project_name": "Integration", "summary": "Three increments", "objectives": ["deliver"],
+        "architecture": "modules", "technologies": ["Python"], "decisions": ["simple modules"],
+        "requirements": [{"id": f"REQ-{i:03d}", "text": f"Feature {i}", "source": "specification"} for i in range(1, len(ids) + 1)],
+        "assumptions": [], "blocking_questions": [], "risks": [], "validation_strategy": "unittest", "tasks": tasks}
+
+
+def codex(root: Path, name: str, status: RunStatus = RunStatus.SUCCEEDED) -> CodexRunResult:
+    directory = root / "agent-runs" / name
+    directory.mkdir(parents=True, exist_ok=True)
+    paths = RunPaths(directory, directory / "prompt", directory / "events", directory / "stderr", directory / "response", directory / "metadata")
+    return CodexRunResult(status, None, 0, 0.1, paths, usage=CodexUsage(input_tokens=1, output_tokens=1))
+
+
+class Developer:
+    def __init__(self, root: Path, failure: str | None = None, mutate=None, correction_mutate=None) -> None:
+        self.root, self.failure, self.mutate, self.correction_mutate = root, failure, mutate, correction_mutate
+        self.calls, self.visible_tests = [], []
+
+    def implement(self, task, project_dir, **kwargs):
+        self.calls.append(task.identifier)
+        if task.identifier == self.failure:
+            return DeveloperRun(codex(self.root, task.identifier, RunStatus.CODEX_ERROR), None)
+        index = int(task.identifier.rsplit("-", 1)[-1])
+        self.visible_tests.append(sorted(p.relative_to(project_dir).as_posix() for p in Path(project_dir, "tests").glob("*.py")) if Path(project_dir, "tests").is_dir() else [])
+        Path(project_dir, f"feature_{index}.py").write_text(f"VALUE = {index}\n", encoding="utf-8")
+        Path(project_dir, "tests").mkdir(exist_ok=True)
+        Path(project_dir, "tests", f"test_feature_{index}.py").write_text(f"# task {index}\n", encoding="utf-8")
+        if self.mutate:
+            self.mutate(task.identifier, Path(project_dir))
+        return DeveloperRun(codex(self.root, task.identifier), DeveloperReport("implemented", "done", (), (), (), ()))
+
+    def _correct_controlled(self, task, problems, project_dir, **kwargs):
+        if self.correction_mutate:
+            self.correction_mutate(task.identifier, Path(project_dir))
+        return DeveloperRun(codex(self.root, f"correct-{task.identifier}"), DeveloperReport("implemented", "done", (), (), (), ()))
+
+
+class Tests:
+    def __init__(self, root: Path) -> None:
+        self.root, self.calls = root, 0
+
+    def run_preset(self, project_dir, preset, **kwargs):
+        self.calls += 1
+        directory = self.root / f"test-{self.calls}"
+        directory.mkdir(exist_ok=True)
+        paths = TestRunPaths(directory, directory / "out", directory / "err", directory / "report")
+        return TestReport(TestStatus.PASSED, ("python", "-m", "unittest"), 0, 0.1, 1,
+            paths.stdout_log, paths.stderr_log, None, directory.name, project_fingerprint(project_dir), paths)
+
+
+class Reviewer:
+    def __init__(self, root: Path, correction_for: str | None = None) -> None:
+        self.root, self.correction_for, self.calls = root, correction_for, []
+
+    def review(self, task, project_dir, **kwargs):
+        self.calls.append(task.identifier)
+        if task.identifier == self.correction_for and self.calls.count(task.identifier) == 1:
+            issue = ReviewIssue("FIX-1", "error", "implementation", True, "feature.py", "simulated correction", "simulated", "apply correction")
+            return ReviewerRun(codex(self.root, f"review-{task.identifier}-retry"), ReviewerReport("changes_required", "fix", (), (issue,), (), (), ()))
+        criteria = tuple(ReviewCriterion(item.id, "passed", "simulated") for item in task.identified_acceptance_criteria)
+        return ReviewerRun(codex(self.root, f"review-{task.identifier}"), ReviewerReport("approved", "ok", criteria, (), (), (), ()))
+
+
+class ProjectOrchestratorIntegrationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.project = self.root / "project"
+        self.project.mkdir()
+        self.locks = self.root / "locks"
+        (self.project / "PROJECT.md").write_text("# Project\n\nDescription", encoding="utf-8")
+        self.git("init")
+        self.git("config", "user.email", "tests@example.invalid")
+        self.git("config", "user.name", "DevLoop Tests")
+        self.git("add", "PROJECT.md")
+        self.git("commit", "-m", "initial")
+        self.initial = self.git("rev-parse", "HEAD")
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def git(self, *args: str) -> str:
+        result = subprocess.run(["git", "-C", str(self.project), *args], text=True, encoding="utf-8", capture_output=True, check=True)
+        return result.stdout.strip()
+
+    def prepare(self, ids: list[str]) -> tuple[PlanStore, str]:
+        store = PlanStore(self.root / "plans")
+        paths = store.create(load_specification(self.project / "PROJECT.md"), self.project, self.initial, project_fingerprint(self.project), {})
+        plan = plan_from_json(plan_payload(ids))
+        store.write(paths.plan, plan_json(plan))
+        store.write(paths.validation, validation_json(validate_plan(plan)))
+        store.write(paths.report, {"status": "valid"})
+        TaskGenerator(plans_dir=store.root).generate(paths.directory.name)
+        self.plan_paths = paths
+        return store, paths.directory.name
+
+    def execute(self, ids: list[str], failure: str | None = None, mutate=None, correction_mutate=None, correction_for=None,
+                config_kwargs=None, developer_obj=None, reviewer_obj=None, orchestrator_type=Orchestrator):
+        store, plan_id = self.prepare(ids)
+        developer = developer_obj or Developer(self.root, failure, mutate, correction_mutate)
+        reviewer, tests = reviewer_obj or Reviewer(self.root, correction_for), Tests(self.root)
+        def factory(manager, runs):
+            return orchestrator_type(developer, reviewer, tests, runs_dir=runs, workspace_manager=manager)
+        runner = ProjectOrchestrator(factory, plans_dir=store.root, project_runs_dir=self.root / "project-runs",
+            workspace_manager=WorkspaceManager(workspaces_dir=self.root / "workspaces"), locks_dir=self.locks)
+        values = config_kwargs or {}
+        return runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", allow_local_test_execution=True, **values)), developer
+
+    def test_project_budget_is_shared_across_tasks(self) -> None:
+        result, developer = self.execute(["TASK-001", "TASK-002", "TASK-003"], config_kwargs={"max_agent_calls": 4})
+        report = json.loads((result.directory / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual((result.status, developer.calls), ("budget_exhausted", ["TASK-001", "TASK-002"]))
+        self.assertEqual(report["budget"]["agent_calls"], 4)
+        self.assertTrue(report["tasks"]["TASK-001"]["checkpoint"])
+        self.assertTrue(report["tasks"]["TASK-002"]["checkpoint"])
+        self.assertNotIn("TASK-003", report["tasks"])
+        with ProjectLock(self.locks, self.project): pass
+
+    def test_project_budget_exhaustion_during_task(self) -> None:
+        reviewer = Reviewer(self.root)
+        result, developer = self.execute(["TASK-001", "TASK-002", "TASK-003"], reviewer_obj=reviewer,
+                                         config_kwargs={"max_agent_calls": 3})
+        report = json.loads((result.directory / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(result.status, "budget_exhausted")
+        self.assertEqual(developer.calls, ["TASK-001", "TASK-002"])
+        self.assertEqual(reviewer.calls, ["TASK-001"])
+        self.assertIsNone(report["tasks"]["TASK-002"]["checkpoint"])
+        self.assertNotIn("TASK-003", report["tasks"])
+        self.assertEqual(report["budget"]["agent_calls"], 3)
+
+    def test_remaining_token_limits_are_forwarded(self) -> None:
+        seen = []
+        class Recording(Orchestrator):
+            def run(self, config):
+                seen.append((config.max_input_tokens, config.max_output_tokens))
+                return super().run(config)
+        result, _ = self.execute(["TASK-001", "TASK-002"], config_kwargs={"max_input_tokens": 10, "max_output_tokens": 10}, orchestrator_type=Recording)
+        report = json.loads((result.directory / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(result.status, "succeeded")
+        self.assertEqual(seen, [(10, 10), (8, 8)])
+        self.assertEqual((report["budget"]["input_tokens"], report["budget"]["output_tokens"]), (4, 4))
+
+    def test_failed_or_integrity_violating_developer_is_counted(self) -> None:
+        for kind in ("failed", "integrity"):
+            with self.subTest(kind=kind):
+                def mutate(task_id, workspace):
+                    if kind == "integrity" and task_id == "TASK-002":
+                        (workspace / "tests" / "test_feature_1.py").write_text("bad\n", encoding="utf-8")
+                result, _ = self.execute(["TASK-001", "TASK-002"], "TASK-002" if kind == "failed" else None, mutate=mutate)
+                report = json.loads((result.directory / "report.json").read_text(encoding="utf-8"))
+                self.assertEqual(result.status, "failed")
+                self.assertEqual(report["budget"]["agent_calls"], 3)
+                self.assertIsNone(report["tasks"]["TASK-002"]["checkpoint"])
+
+    def test_unknown_usage_blocks_token_limited_project(self) -> None:
+        class UnknownDeveloper(Developer):
+            def implement(self, task, project_dir, **kwargs):
+                self.calls.append(task.identifier)
+                return DeveloperRun(codex(self.root, task.identifier), DeveloperReport("implemented", "done", (), (), (), ()))
+        developer = UnknownDeveloper(self.root)
+        # Replace the returned usage with unknown counters while retaining real workflow execution.
+        original = codex
+        # A dedicated instance method avoids any nested Codex invocation.
+        def unknown(task, project_dir, **kwargs):
+            developer.calls.append(task.identifier)
+            run = original(self.root, task.identifier)
+            run = CodexRunResult(run.status, run.error_message, run.exit_code, run.duration_seconds, run.paths, usage=CodexUsage())
+            return DeveloperRun(run, DeveloperReport("implemented", "done", (), (), (), ()))
+        developer.implement = unknown
+        result, _ = self.execute(["TASK-001", "TASK-002"], developer_obj=developer, config_kwargs={"max_input_tokens": 10})
+        report = json.loads((result.directory / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual((result.status, developer.calls), ("budget_exhausted", ["TASK-001"]))
+        self.assertEqual(report["budget"]["unknown_usage_calls"], 1)
+
+    def test_invalid_child_report_preserves_workflow_identifier(self) -> None:
+        class CorruptReport(Orchestrator):
+            def run(self, config):
+                result = super().run(config)
+                result.paths.report.write_text("not-json", encoding="utf-8")
+                return result
+        result, developer = self.execute(["TASK-001", "TASK-002"], orchestrator_type=CorruptReport)
+        report = json.loads((result.directory / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(developer.calls, ["TASK-001"])
+        self.assertIn("workflow_id", report["tasks"]["TASK-001"])
+        self.assertNotIn("TASK-002", report["tasks"])
+
+    def test_three_tasks_create_a_checkpoint_chain_in_one_worktree(self) -> None:
+        result, developer = self.execute(["TASK-001", "TASK-002", "TASK-003"])
+        self.assertEqual(result.status, "succeeded")
+        self.assertEqual(developer.calls, ["TASK-001", "TASK-002", "TASK-003"])
+        self.assertEqual(developer.visible_tests, [[], ["tests/test_feature_1.py"], ["tests/test_feature_1.py", "tests/test_feature_2.py"]])
+        workspace = result.workspace.workspace_dir
+        self.assertEqual(len(list((self.root / "workspaces").iterdir())), 1)
+        self.assertTrue(all((workspace / f"feature_{i}.py").is_file() for i in (1, 2, 3)))
+        report = json.loads((result.directory / "report.json").read_text(encoding="utf-8"))
+        commits = [report["tasks"][task]["checkpoint"] for task in report["task_order"]]
+        self.assertEqual(self.git("rev-parse", "--git-dir"), ".git")
+        self.assertFalse((self.project / "feature_1.py").exists())
+        self.assertEqual(subprocess.run(["git", "-C", str(workspace), "rev-parse", "HEAD"], text=True, capture_output=True, check=True).stdout.strip(), commits[-1])
+        for child, parent in zip(commits, [self.initial, *commits[:-1]]):
+            actual = subprocess.run(["git", "-C", str(workspace), "rev-parse", f"{child}^"], text=True, capture_output=True, check=True).stdout.strip()
+            self.assertEqual(actual, parent)
+        self.assertEqual(subprocess.run(["git", "-C", str(workspace), "status", "--porcelain"], text=True, capture_output=True, check=True).stdout, "")
+
+    def test_second_task_can_add_a_test_without_changing_prior_tests(self) -> None:
+        result, developer = self.execute(["TASK-001", "TASK-002"])
+        self.assertEqual(result.status, "succeeded")
+        self.assertEqual(developer.visible_tests[1], ["tests/test_feature_1.py"])
+        self.assertTrue((result.workspace.workspace_dir / "tests" / "test_feature_2.py").is_file())
+
+    def test_global_lock_is_held_during_every_task_and_released_after_success(self) -> None:
+        def mutate(task_id, workspace):
+            with self.assertRaisesRegex(ValueError, "already holds"):
+                with ProjectLock(self.locks, self.project):
+                    pass
+        result, developer = self.execute(["TASK-001", "TASK-002"], mutate=mutate)
+        self.assertEqual(result.status, "succeeded")
+        self.assertEqual(developer.calls, ["TASK-001", "TASK-002"])
+        with ProjectLock(self.locks, self.project):
+            pass
+
+    def test_global_lock_is_released_after_workflow_failure(self) -> None:
+        result, _ = self.execute(["TASK-001", "TASK-002"], "TASK-002")
+        self.assertEqual(result.status, "failed")
+        with ProjectLock(self.locks, self.project):
+            pass
+
+    def test_modifying_or_deleting_prior_test_stops_without_a_checkpoint(self) -> None:
+        for operation in ("modify", "delete"):
+            with self.subTest(operation=operation):
+                def mutate(task_id, workspace):
+                    if task_id == "TASK-002":
+                        path = workspace / "tests" / "test_feature_1.py"
+                        path.write_text("changed\n", encoding="utf-8") if operation == "modify" else path.unlink()
+                result, developer = self.execute(["TASK-001", "TASK-002", "TASK-003"], mutate=mutate)
+                report = json.loads((result.directory / "report.json").read_text(encoding="utf-8"))
+                self.assertEqual(result.status, "failed")
+                self.assertEqual(developer.calls, ["TASK-001", "TASK-002"], result.reason)
+                self.assertTrue(report["tasks"]["TASK-001"]["checkpoint"])
+                self.assertIsNone(report["tasks"]["TASK-002"]["checkpoint"])
+                self.assertNotIn("TASK-003", report["tasks"])
+                self.assertIn("tests/test_feature_1.py", report["tasks"]["TASK-002"]["violations"])
+
+    def test_correction_cannot_change_prior_test(self) -> None:
+        def correction(task_id, workspace):
+            if task_id == "TASK-002":
+                (workspace / "tests" / "test_feature_1.py").write_text("changed\n", encoding="utf-8")
+        result, developer = self.execute(["TASK-001", "TASK-002", "TASK-003"], correction_mutate=correction,
+                                         correction_for="TASK-002")
+        report = json.loads((result.directory / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(developer.calls, ["TASK-001", "TASK-002"])
+        self.assertTrue(report["tasks"]["TASK-001"]["checkpoint"])
+        self.assertIsNone(report["tasks"]["TASK-002"]["checkpoint"])
+        self.assertNotIn("TASK-003", report["tasks"])
+        self.assertIn("tests/test_feature_1.py", report["tasks"]["TASK-002"]["violations"])
+
+    def test_changing_specification_or_generated_artifact_stops_project(self) -> None:
+        for kind in ("specification", "document", "manifest"):
+            with self.subTest(kind=kind):
+                def mutate(task_id, workspace):
+                    if task_id == "TASK-001":
+                        if kind == "specification":
+                            target = self.project / "PROJECT.md"
+                        elif kind == "document":
+                            target = self.plan_paths.directory / "tasks" / "TASK-001.md"
+                        else:
+                            target = self.plan_paths.directory / "tasks" / "manifest.json"
+                        target.write_text("altered\n", encoding="utf-8")
+                result, developer = self.execute(["TASK-001", "TASK-002"], mutate=mutate)
+                report = json.loads((result.directory / "report.json").read_text(encoding="utf-8"))
+                self.assertEqual(result.status, "failed")
+                self.assertEqual(developer.calls, ["TASK-001"])
+                self.assertIsNone(report["tasks"]["TASK-001"]["checkpoint"])
+                self.assertNotIn("TASK-002", report["tasks"])
+                self.assertTrue(report["violations"] or report["tasks"]["TASK-001"]["violations"])
+                if kind == "specification":
+                    (self.project / "PROJECT.md").write_text("# Project\n\nDescription", encoding="utf-8")
+
+    def test_second_task_failure_stops_third_and_keeps_first_checkpoint(self) -> None:
+        result, developer = self.execute(["TASK-001", "TASK-002", "TASK-003"], "TASK-002")
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(developer.calls, ["TASK-001", "TASK-002"])
+        report = json.loads((result.directory / "report.json").read_text(encoding="utf-8"))
+        self.assertTrue(report["tasks"]["TASK-001"]["checkpoint"])
+        self.assertIsNone(report["tasks"]["TASK-002"]["checkpoint"])
+        self.assertNotIn("TASK-003", report["tasks"])
+        self.assertTrue((result.workspace.workspace_dir / "feature_1.py").is_file())
+        self.assertFalse((self.project / "feature_1.py").exists())
+
+    def test_missing_docker_authorization_is_refused_before_prevalidation(self) -> None:
+        runner = ProjectOrchestrator(lambda manager, runs: None, plans_dir=self.root / "plans",
+            project_runs_dir=self.root / "project-runs")
+        with self.assertRaisesRegex(ValueError, "Docker tests"):
+            runner.run(ProjectRunConfig("missing", self.project, "python-unittest", test_backend="docker"))
+
+    def test_remaining_budget_and_shared_workspace_target_are_checked(self) -> None:
+        self.assertEqual(_remaining(10, 3), 7)
+        self.assertEqual(_remaining(2, None), 2)
+        self.assertIsNone(_remaining(None, 9))
+        info = WorkspaceManager(workspaces_dir=self.root / "other-workspaces").create(self.project, workspace_id="shared")
+        manager = SharedWorkspaceManager(info)
+        self.assertEqual(manager.create(self.project), info)
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            manager.create(self.root / "other")
+
+    def test_project_deadline_is_shared_across_tasks(self) -> None:
+        seen = []
+        class Recording(Orchestrator):
+            def run(self, config):
+                seen.append(config.run_timeout_seconds)
+                return super().run(config)
+        clock = [0.0]
+        def tick(): clock[0] += 0.1; return clock[0]
+        with patch("devloop.project_orchestrator.time.monotonic", side_effect=tick):
+            result, _ = self.execute(["TASK-001", "TASK-002"], orchestrator_type=Recording,
+                                     config_kwargs={"project_timeout_seconds": 100.0})
+        self.assertEqual(result.status, "succeeded")
+        self.assertGreater(seen[0], seen[1])
+
+    def test_remaining_timeout_is_recomputed_before_each_operation(self) -> None:
+        class RecordingTests(Tests):
+            def __init__(self, root): super().__init__(root); self.timeouts=[]
+            def run_preset(self, project_dir, preset, **kwargs): self.timeouts.append(kwargs["timeout_seconds"]); return super().run_preset(project_dir,preset,**kwargs)
+        # Real child workflow receives the project remainder; its TestRunner sees a bounded timeout.
+        tests = RecordingTests(self.root)
+        developer, reviewer = Developer(self.root), Reviewer(self.root)
+        store, plan_id = self.prepare(["TASK-001"])
+        def factory(manager, runs): return Orchestrator(developer, reviewer, tests, runs_dir=runs, workspace_manager=manager)
+        runner = ProjectOrchestrator(factory, plans_dir=store.root, project_runs_dir=self.root/"project-runs", workspace_manager=WorkspaceManager(workspaces_dir=self.root/"workspaces"), locks_dir=self.locks)
+        result = runner.run(ProjectRunConfig(plan_id,self.project,"python-unittest",allow_local_test_execution=True,project_timeout_seconds=5,test_timeout_seconds=20))
+        self.assertEqual(result.status,"succeeded"); self.assertLessEqual(tests.timeouts[0],5)
+
+    def test_expired_deadline_prevents_next_operation(self) -> None:
+        with patch("devloop.project_orchestrator.time.monotonic", side_effect=[0.0, 0.0, 1.0, 1.0, 1.0]):
+            result, developer = self.execute(["TASK-001", "TASK-002"], config_kwargs={"project_timeout_seconds": 1.0})
+        self.assertEqual(result.status, "timed_out")
+        self.assertEqual(developer.calls, [])
+        with ProjectLock(self.locks, self.project): pass
+
+    def test_worktree_specification_cannot_be_modified(self) -> None:
+        def mutate(task_id, workspace):
+            (workspace / "PROJECT.md").write_text("altered worktree spec\n", encoding="utf-8")
+        result, developer = self.execute(["TASK-001", "TASK-002"], mutate=mutate)
+        report = json.loads((result.directory / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual((result.status, developer.calls), ("failed", ["TASK-001"]))
+        self.assertIsNone(report["tasks"]["TASK-001"]["checkpoint"])
+        self.assertEqual((self.project / "PROJECT.md").read_text(encoding="utf-8"), "# Project\n\nDescription")
+
+    def test_project_rejects_unexpected_workspace_changes(self) -> None:
+        for kind in ("head", "file"):
+            with self.subTest(kind=kind):
+                class Boundary(Orchestrator):
+                    def run(inner, config):
+                        result = super(Boundary, inner).run(config)
+                        if config.task_path.name == "TASK-001.md":
+                            if kind == "file": (inner._workspace_manager._workspace.workspace_dir / "outside.py").write_text("x\n")
+                            else: subprocess.run(["git", "-C", str(inner._workspace_manager._workspace.workspace_dir), "commit", "--allow-empty", "-m", "outside"], check=True, capture_output=True)
+                        return result
+                result, developer = self.execute(["TASK-001", "TASK-002"], orchestrator_type=Boundary)
+                self.assertEqual(result.status,"failed"); self.assertEqual(developer.calls,["TASK-001"])
+
+
+if __name__ == "__main__":
+    unittest.main()

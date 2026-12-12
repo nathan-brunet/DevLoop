@@ -56,9 +56,10 @@ class DeveloperAgent:
 
     def implement(self, task: DevelopmentTask, project_dir: Path | str, *, model: str | None = None,
                   timeout_seconds: float = 300.0, reasoning_effort: str | None = None,
-                  test_policy: AgentTestPolicy = AgentTestPolicy()) -> DeveloperRun:
+                  protected_paths: tuple[str, ...] = (), test_policy: AgentTestPolicy = AgentTestPolicy()) -> DeveloperRun:
         return self._run(task, project_dir, template="developer.md", problems=(), model=model,
-                         timeout_seconds=timeout_seconds, reasoning_effort=reasoning_effort, test_policy=test_policy)
+                         timeout_seconds=timeout_seconds, reasoning_effort=reasoning_effort,
+                         protected_paths=protected_paths, test_policy=test_policy)
 
     def correct(self, task: DevelopmentTask, problems: tuple[str, ...] | list[str], project_dir: Path | str, *,
                 model: str | None = None, timeout_seconds: float = 300.0, test_policy: AgentTestPolicy = AgentTestPolicy()) -> DeveloperRun:
@@ -84,9 +85,9 @@ class DeveloperAgent:
 
     def _run(self, task: DevelopmentTask, project_dir: Path | str, *, template: str, problems: tuple[str, ...],
              model: str | None, timeout_seconds: float, reasoning_effort: str | None = None,
-             test_policy: AgentTestPolicy = AgentTestPolicy()) -> DeveloperRun:
+             protected_paths: tuple[str, ...] = (), test_policy: AgentTestPolicy = AgentTestPolicy()) -> DeveloperRun:
         project = validate_target_project(project_dir)
-        prompt = self._build_prompt(task, template, problems, (), test_policy)
+        prompt = self._build_prompt(task, template, problems, protected_paths, test_policy)
         result = self._client.run(prompt, project, sandbox="workspace-write", timeout_seconds=timeout_seconds,
                                   model=model, reasoning_effort=reasoning_effort, runs_dir=self._runs_dir, output_schema=developer_schema())
         report = _report_from_response(result.structured_response) if result.status is RunStatus.SUCCEEDED else None

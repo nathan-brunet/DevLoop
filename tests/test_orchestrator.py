@@ -110,7 +110,8 @@ class OrchestratorTests(unittest.TestCase):
     def _run(self, developer, reviewer, tests, workspace_manager=None, checkpoint_manager=None, **kwargs):
         config = OrchestratorConfig(self.project, self.task, "python-unittest", True, **kwargs)
         orchestrator = Orchestrator(developer, reviewer, tests, runs_dir=self.root / "runs",
-                                    workspace_manager=workspace_manager, checkpoint_manager=checkpoint_manager)
+                                    workspace_manager=workspace_manager, checkpoint_manager=checkpoint_manager,
+                                    locks_dir=self.root / "runs" / "locks")
         with patch("devloop.orchestrator.validate_target_project", side_effect=lambda path: Path(path).resolve()), \
              patch("devloop.orchestrator._git_head", return_value="head"), \
              patch("devloop.orchestrator._git_status", return_value=[]), \

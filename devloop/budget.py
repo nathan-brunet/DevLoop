@@ -21,12 +21,21 @@ class BudgetManager:
     def allowed(self)->str|None:
         snap=self.snapshot()
         if self.limits.max_agent_calls is not None and snap.agent_calls>=self.limits.max_agent_calls:return "max_agent_calls"
+        if self.limits.max_input_tokens == 0:return "max_input_tokens"
+        if self.limits.max_output_tokens == 0:return "max_output_tokens"
+        if snap.unknown_usage_calls and (self.limits.max_input_tokens is not None or self.limits.max_output_tokens is not None): return "unknown_usage"
         if self.limits.max_input_tokens is not None and snap.input_tokens is not None and snap.input_tokens>=self.limits.max_input_tokens:return "max_input_tokens"
         if self.limits.max_output_tokens is not None and snap.output_tokens is not None and snap.output_tokens>=self.limits.max_output_tokens:return "max_output_tokens"
         return None
     def record(self,key:str,agent:str,usage:CodexUsage|dict[str,object])->None:
         if key in self._seen:return
-        self._seen.add(key); data=usage if isinstance(usage,CodexUsage) else CodexUsage(**{k:usage.get(k) for k in CodexUsage.__dataclass_fields__})
+        data=usage if isinstance(usage,CodexUsage) else CodexUsage(**{k:usage.get(k) for k in CodexUsage.__dataclass_fields__})
+        values=tuple(getattr(data,key) for key in CodexUsage.__dataclass_fields__)
+        if any(value is not None and (isinstance(value,bool) or not isinstance(value,int) or value<0) for value in values):
+            raise ValueError("invalid reported token usage")
+        if data.input_tokens is not None and data.cached_input_tokens is not None and data.cached_input_tokens>data.input_tokens:
+            raise ValueError("cached input tokens exceed input tokens")
+        self._seen.add(key)
         self._rows.append((agent,data))
     def snapshot(self)->BudgetSnapshot:
         def total(name:str):

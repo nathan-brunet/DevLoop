@@ -20,6 +20,7 @@ from .agents.planner import PlannerAgent
 from .project_planner import ProjectPlanner
 from .planning import PlanStore
 from .task_generator import TaskGenerator
+from .project_orchestrator import ProjectOrchestrator,ProjectRunConfig
 
 SMOKE_PROMPT = "Reply with exactly DEVLOOP_OK and no other text."
 SMOKE_JSON_SCHEMA = {
@@ -122,11 +123,29 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--project",type=Path,required=True); plan.add_argument("--spec",type=Path,required=True); plan.add_argument("--planner-model"); plan.add_argument("--planner-effort"); plan.add_argument("--timeout",type=float,default=300.0); plan.add_argument("--verbose",action="store_true")
     plans=subcommands.add_parser("plans",help="inspect persisted plans without launching an agent")
     psub=plans.add_subparsers(dest="plans_command",required=True); psub.add_parser("list"); pshow=psub.add_parser("show"); pshow.add_argument("plan_id"); pvalidate=psub.add_parser("validate"); pvalidate.add_argument("plan_id"); pgenerate=psub.add_parser("generate-tasks"); pgenerate.add_argument("plan_id"); ptasks=psub.add_parser("tasks"); ptasks.add_argument("plan_id")
+    project_run=subcommands.add_parser("project-run",help="execute validated plan tasks sequentially in one worktree")
+    project_run.add_argument("--plan",required=True); project_run.add_argument("--project",type=Path,required=True); project_run.add_argument("--test-preset",default=TestRunner.PYTHON_UNITTEST,choices=[TestRunner.PYTHON_UNITTEST]); project_run.add_argument("--test-backend",choices=["local","docker"],default="local"); project_run.add_argument("--docker-image"); project_run.add_argument("--allow-local-test-execution",action="store_true"); project_run.add_argument("--allow-docker-test-execution",action="store_true"); project_run.add_argument("--max-corrections",type=int,default=3); project_run.add_argument("--timeout",type=float,default=600.); project_run.add_argument("--test-timeout",type=float,default=300.); project_run.add_argument("--project-timeout",type=float,default=3600.); project_run.add_argument("--max-agent-calls",type=int); project_run.add_argument("--max-input-tokens",type=int); project_run.add_argument("--max-output-tokens",type=int)
+    project_runs=subcommands.add_parser("project-runs",help="inspect persisted project runs")
+    prsub=project_runs.add_subparsers(dest="project_runs_command",required=True); prsub.add_parser("list"); prshow=prsub.add_parser("show"); prshow.add_argument("run_id")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command=="project-run":
+        def factory(manager,runs): return Orchestrator(DeveloperAgent(CodexClient()),ReviewerAgent(CodexClient()),TestRunner(),workspace_manager=manager,runs_dir=runs)
+        try: result=ProjectOrchestrator(factory).run(ProjectRunConfig(args.plan,args.project,args.test_preset,args.allow_local_test_execution,args.test_backend,args.docker_image,args.allow_docker_test_execution,args.max_corrections,args.timeout,args.test_timeout,args.project_timeout,args.max_agent_calls,args.max_input_tokens,args.max_output_tokens))
+        except ValueError as exc: print(f"Exécution projet impossible : {exc}"); return 2
+        print(f"Project run : {result.run_id}\nStatut : {result.status}\nTâches réussies : {', '.join(result.completed_tasks) or 'aucune'}\nArtefacts : {result.directory}"); return 0 if result.status=="succeeded" else 1
+    if args.command=="project-runs":
+        root=Path(__file__).resolve().parents[1]/"project-runs"
+        if args.project_runs_command=="list":
+            for d in sorted(root.glob("project-*"),reverse=True) if root.is_dir() else ():
+                report=load_json(d/"report.json") or {}; print(f"{d.name} | {report.get('plan_id','-')} | {report.get('status','-')} | tâches={len(report.get('completed',[]))}")
+            return 0
+        report=load_json(root/args.run_id/"report.json")
+        if report is None: print("Project run introuvable."); return 2
+        print(json.dumps(report,ensure_ascii=False,indent=2)); return 0
     if args.command == "plan":
         try:
             result=ProjectPlanner(PlannerAgent(CodexClient(event_sink=_verbose_event if args.verbose else None))).create(args.project,args.spec,model=args.planner_model,reasoning_effort=args.planner_effort,timeout_seconds=args.timeout)

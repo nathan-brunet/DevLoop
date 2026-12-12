@@ -24,6 +24,32 @@ python -m devloop plans tasks PLAN_ID
 
 Les documents sont sous `plans/PLAN_ID/tasks/`, accompagnés d’un manifeste avec empreintes, dépendances et ordre topologique. La génération refuse un plan bloqué/invalide, toute incohérence d’intégrité et tout document généré modifié ; elle ne constitue pas une autorisation d’exécution.
 
+## Exécution séquentielle d’un projet
+
+`project-run` exécute explicitement les tâches d’un plan valide dans un unique worktree partagé, en ordre topologique. Chaque tâche utilise le moteur V0.2 existant et son checkpoint avant le passage à la suivante.
+
+```powershell
+python -m devloop project-run --plan PLAN_ID --project ../MyProject --test-backend docker --docker-image python:3.12-slim --allow-docker-test-execution
+python -m devloop project-runs list
+python -m devloop project-runs show PROJECT_RUN_ID
+```
+
+Les rapports sont sous `project-runs/`. L’exécution refuse un plan altéré, obsolète, invalide ou bloqué, ainsi qu’une autorisation de tests absente. Elle ne parallélise pas les tâches et ne reprend pas automatiquement un projet interrompu.
+
+Le budget et l’échéance sont globaux : avant chaque tâche, DevLoop transmet au workflow V0.2 les appels et tokens restants ainsi que le temps restant. Chaque tâche utilise le même worktree et doit produire un checkpoint; son commit de référence est enregistré séparément du commit initial.
+
+Avant chaque tâche, pour le preset `python-unittest`, DevLoop fige par SHA-256 tous les fichiers déjà présents sous `tests/` au dernier checkpoint validé. Le Developer initial et les corrections reçoivent la liste et ne peuvent ni modifier, supprimer ni renommer ces tests ; de nouveaux fichiers restent permis. Les empreintes sont contrôlées après chaque intervention et juste avant le checkpoint. Les nouveaux tests validés deviennent ainsi protégés à la tâche suivante.
+
+Au démarrage, DevLoop fige également le cahier des charges source, sa copie de plan, `plan.json`, le manifeste et les documents de tâches générés (ainsi que les métadonnées du plan). Toute altération arrête le projet sans rollback ni checkpoint de succès et reste consignée dans les rapports workflow et projet. Cette protection par empreintes détecte les modifications persistantes ; elle ne constitue pas une isolation système absolue contre un processus hostile ou des changements transitoires.
+
+Un verrou exclusif est acquis avant la prévalidation et couvre l’intégralité d’un `project-run`, jusqu’à l’écriture de l’état terminal. Sa clé repose sur le `git-common-dir` canonique : le dépôt principal et tous ses worktrees partagent donc le même verrou, y compris face à une autre exécution DevLoop. Les workflows enfants vérifient et réutilisent le lease parent sans réacquisition ; les workflows V0.2 publics acquièrent toujours leur propre lease. Un arrêt brutal peut laisser un fichier de verrou : DevLoop ne le supprime pas automatiquement si sa propriété ne peut pas être établie.
+
+Les budgets projet sont cumulés après chaque workflow enfant, y compris lorsqu’il échoue. Les usages inconnus ne sont jamais assimilés à zéro : si une limite de tokens est active, ils empêchent une nouvelle intervention. Les limites sont contrôlées entre les appels et non pendant un appel déjà engagé ; elles ne permettent pas de déduire un quota Codex. Le timeout projet utilise une échéance monotone commune ; les délais système ou de nettoyage non interruptibles peuvent la dépasser légèrement.
+
+Avant chaque tâche et après chaque checkpoint, DevLoop vérifie le HEAD, la branche et la propreté du worktree partagé, le parent et le HEAD du checkpoint, ainsi que l’empreinte immuable du dépôt original. Une divergence concurrente arrête le projet sans réécrire le worktree.
+
+L’échéance projet est monotone et partagée : chaque workflow enfant ne reçoit que le temps restant, sans durée minimale artificielle après expiration. La copie worktree de la spécification source, lorsqu’elle appartient au dépôt, est également protégée par empreinte avant checkpoint.
+
 ## Developer Agent
 
 Le premier agent implémente une tâche dans un dépôt Git cible distinct, explicitement fourni et propre. Il utilise `workspace-write`, l’approbation Codex `never`, conserve ses logs dans `runs/` de DevLoop (jamais dans le dépôt cible) et demande à Codex un rapport JSON strict. Le statut `implemented` est déclaratif : il ne remplace pas une revue indépendante.

@@ -116,7 +116,7 @@ class PlanStore:
  def create(self,spec:ProjectSpecification,project:Path,head:str,fingerprint:str,config:dict[str,Any])->PlanPaths:
   ident=f"plan-{datetime.now(UTC):%Y%m%dT%H%M%S.%fZ}-{uuid.uuid4().hex[:8]}"; d=self.root.resolve()/ident; d.mkdir(parents=True)
   paths=PlanPaths(d,d/"specification.md",d/"config.json",d/"plan.json",d/"validation.json",d/"report.json")
-  paths.specification.write_text(spec.original,encoding="utf-8"); self.write(paths.config,{**config,"plan_id":ident,"format_version":PLAN_FORMAT_VERSION,"project":str(project),"head":head,"project_fingerprint":fingerprint,"specification_fingerprint":spec.fingerprint}); return paths
+  paths.specification.write_text(spec.original,encoding="utf-8"); self.write(paths.config,{**config,"plan_id":ident,"format_version":PLAN_FORMAT_VERSION,"project":str(project),"head":head,"project_fingerprint":fingerprint,"specification_fingerprint":spec.fingerprint,"specification_source":str(spec.path)}); return paths
  def write(self,path:Path,value:dict[str,Any])->None:path.write_text(json.dumps(value,ensure_ascii=False,indent=2,default=str)+"\n",encoding="utf-8")
  def open(self,ident:str)->PlanPaths:
   if not ident.startswith("plan-") or Path(ident).name!=ident: raise ValueError("invalid plan identifier")

@@ -27,7 +27,7 @@ from .test_policy import AgentTestPolicy
 
 class DeveloperWorkflowAgent(Protocol):
     def implement(self, task: DevelopmentTask, project_dir: Path, *, model: str | None, timeout_seconds: float,
-                  test_policy: AgentTestPolicy = ...) -> DeveloperRun: ...
+                  protected_paths: tuple[str, ...] = ..., test_policy: AgentTestPolicy = ...) -> DeveloperRun: ...
     def _correct_controlled(self, task: DevelopmentTask, problems: tuple[str, ...], project_dir: Path, *,
                             expected_head: str, expected_fingerprint: str, model: str | None,
                             timeout_seconds: float, protected_paths: tuple[str, ...], test_policy: AgentTestPolicy = ...) -> DeveloperRun: ...
@@ -80,6 +80,10 @@ class OrchestratorConfig:
     max_output_tokens: int | None = None
     profile_name: str | None = None
     profile_source: str | None = None
+    protected_test_files: tuple[tuple[str, str], ...] = ()
+    protected_artifacts: tuple[tuple[str, str], ...] = ()
+    parent_lock: "ProjectLock | None" = None
+    lock_is_inherited: bool = False
 
     def __post_init__(self) -> None:
         if self.max_corrections < 0 or self.agent_timeout_seconds <= 0 or self.test_timeout_seconds <= 0 or self.run_timeout_seconds <= 0:
@@ -110,25 +114,56 @@ class OrchestratorResult:
 
 
 class ProjectLock:
-    """Advisory lock held outside the target repository for one local process."""
+    """Exclusive, process-visible lease keyed by Git's canonical common directory."""
 
     def __init__(self, locks_dir: Path, project: Path) -> None:
-        name = hashlib.sha256(str(project).encode("utf-8")).hexdigest() + ".lock"
+        self.repository = _git_common_dir(project)
+        name = hashlib.sha256(str(self.repository).casefold().encode("utf-8")).hexdigest() + ".lock"
         self.path = locks_dir / name
+        self._token = hashlib.sha256(f"{id(self)}:{time.monotonic_ns()}".encode()).hexdigest()
+        self._held = False
 
     def __enter__(self) -> "ProjectLock":
         self.path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            self.path.open("x", encoding="utf-8").close()
+            with self.path.open("x", encoding="utf-8") as handle:
+                handle.write(self._token)
         except FileExistsError as exc:
             raise ValueError("another DevLoop run already holds this target project lock") from exc
+        self._held = True
         return self
 
-    def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+    def require_for(self, project: Path) -> None:
+        if not self._held or _git_common_dir(project) != self.repository:
+            raise ValueError("inherited project lock does not cover this repository")
         try:
-            self.path.unlink()
+            if self.path.read_text(encoding="utf-8") != self._token:
+                raise ValueError("inherited project lock is no longer held")
+        except OSError as exc:
+            raise ValueError("inherited project lock is no longer held") from exc
+
+    def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+        if not self._held:
+            return
+        try:
+            if self.path.read_text(encoding="utf-8") == self._token:
+                self.path.unlink()
         except FileNotFoundError:
             pass
+        self._held = False
+
+
+class _HeldProjectLock:
+    """Internal child-workflow guard; it verifies but never reacquires a lease."""
+
+    def __init__(self, lock: ProjectLock, project: Path) -> None:
+        self._lock, self._project = lock, project
+
+    def __enter__(self) -> None:
+        self._lock.require_for(self._project)
+
+    def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+        return None
 
 
 class Orchestrator:
@@ -137,7 +172,7 @@ class Orchestrator:
     def __init__(self, developer: DeveloperWorkflowAgent, reviewer: ReviewerWorkflowAgent,
                  test_runner: TestWorkflowRunner, *, runs_dir: Path | str | None = None,
                  progress: Callable[[str], None] | None = None, workspace_manager: WorkspaceManager | None = None,
-                 checkpoint_manager: CheckpointManager | None = None) -> None:
+                 checkpoint_manager: CheckpointManager | None = None, locks_dir: Path | str | None = None) -> None:
         self._developer = developer
         self._reviewer = reviewer
         self._test_runner = test_runner
@@ -145,12 +180,37 @@ class Orchestrator:
         self._progress = progress or (lambda message: None)
         self._workspace_manager = workspace_manager or WorkspaceManager()
         self._checkpoint_manager = checkpoint_manager or CheckpointManager()
+        self._locks_dir = Path(locks_dir) if locks_dir is not None else Path(__file__).resolve().parents[1] / "locks"
         self._workspace_context: dict[str, object] = {}
         self._persistence_context: dict[str, object] = {}
 
     def run(self, config: OrchestratorConfig) -> OrchestratorResult:
+        if config.parent_lock is not None:
+            config.parent_lock.require_for(config.project_dir)
+            return self._run_with_lock(config)
+        lock = ProjectLock(self._locks_dir, config.project_dir)
+        try:
+            lock.__enter__()
+        except ValueError as exc:
+            return self._lock_refusal(config, str(exc))
+        try:
+            return self._run_with_lock(replace(config, parent_lock=lock))
+        finally:
+            lock.__exit__(None, None, None)
+
+    def _lock_refusal(self, config: OrchestratorConfig, reason: str) -> OrchestratorResult:
+        task_text = _read_task(config.task_path.expanduser().resolve())
+        project = Path(config.project_dir).expanduser().resolve()
+        store = RunStateStore(self._runs_dir, task_text, _config_json(config, project, None))
+        store.save_state({"phase": WorkflowStatus.FAILED, "iterations": 0, "corrections": 0,
+                          "expected_head": "", "expected_fingerprint": "", "history": []})
+        store.save_report({"status": WorkflowStatus.FAILED, "reason": reason, "steps": [], "checkpoint": None})
+        return OrchestratorResult(WorkflowStatus.FAILED, reason, 0.0, 0, 0, store.paths, None, None, None)
+
+    def _run_with_lock(self, config: OrchestratorConfig) -> OrchestratorResult:
         config = replace(config, docker_image_identity=self._preflight_tests(config))
         started = time.monotonic()
+        deadline = started + config.run_timeout_seconds
         original_project = validate_target_project(config.project_dir)
         task_source = config.task_path.expanduser().resolve()
         task_text = _read_task(task_source)
@@ -191,12 +251,16 @@ class Orchestrator:
                              "created_at": existing_config.get("created_at")})
         initial_head, initial_fingerprint = _git_head(project), project_fingerprint(project)
         base_initial_head = initial_head
-        protected_tests = _protected_test_files(project) if config.mode == "repair" else None
+        protected_tests = dict(config.protected_test_files)
+        if config.mode == "repair":
+            protected_tests.update(_protected_test_files(project))
+        protected_artifacts = dict(config.protected_artifacts)
         self._persistence_context = {
             "persistence_format": PERSISTENCE_FORMAT_VERSION,
             "workflow_id": store.paths.run_dir.name,
             "task_sha256": hashlib.sha256(task_text.encode("utf-8")).hexdigest(),
-            "protected_files": protected_tests or {},
+            "protected_files": protected_tests,
+            "protected_artifacts": protected_artifacts,
             "resume_history": [],
             "initial_head": initial_head, "initial_fingerprint": initial_fingerprint,
             "active_duration_seconds": 0.0,
@@ -210,8 +274,19 @@ class Orchestrator:
         status = WorkflowStatus.FAILED
         reason = "workflow did not complete"
         self._save(store, "started", iterations, corrections, initial_head, initial_fingerprint, history)
+        def verify_protection(stage: str) -> None:
+            changed = _protected_test_changes(protected_tests, _protected_test_files(project))
+            changed.extend(_protected_artifact_changes(protected_artifacts))
+            if changed:
+                changed = sorted(changed)
+                history.append({"stage": "protected_files_violation", "paths": changed, "reason": stage})
+                store.event("protected_files_violation", iteration=iterations, paths=changed, reason=stage)
+                self._save(store, "integrity_failed", iterations, corrections, initial_head, expected_fingerprint, history)
+                if stage == "correction" and not _protected_artifact_changes(protected_artifacts):
+                    raise ValueError("protected pre-existing tests changed during correction: " + ", ".join(changed))
+                raise ValueError("protected files changed during " + stage + ": " + ", ".join(changed))
         try:
-            with ProjectLock(self._runs_dir / "locks", original_project):
+            with _HeldProjectLock(_required_parent_lock(config), original_project):
                 developer_run: DeveloperRun | None = None
                 expected_fingerprint = initial_fingerprint
                 if config.mode == "develop":
@@ -220,24 +295,29 @@ class Orchestrator:
                     self._save(store, "implementation_running", iterations, corrections, initial_head, expected_fingerprint, history,
                                next_step="tests")
                     developer_run = self._developer.implement(task, project,
-                        **_agent_options(config.developer_model, config.agent_timeout_seconds, config.developer_effort),
+                        **_agent_options(config.developer_model, self._remaining_timeout(deadline, config.agent_timeout_seconds), config.developer_effort),
+                        protected_paths=tuple(sorted(protected_tests)),
                         test_policy=AgentTestPolicy(config.test_backend))
                     iterations = 1
-                    _require_agent(developer_run.technical_succeeded, "Developer implementation failed")
-                    expected_fingerprint = self._verify(project, initial_head, task_path, task_text)
+                    # The call has returned: preserve its evidence before any
+                    # technical, fingerprint, or integrity validation can fail.
                     history.append(_developer_event("implementation", developer_run))
                     budget.record(str(developer_run.codex_result.paths.run_dir), "developer", developer_run.codex_result.usage)
                     store.event("developer_finished", iteration=iterations, logs=str(developer_run.codex_result.paths.run_dir))
+                    self._save(store, "implementation_returned", iterations, corrections, initial_head, expected_fingerprint, history)
+                    _require_agent(developer_run.technical_succeeded, "Developer implementation failed")
+                    expected_fingerprint = self._verify(project, initial_head, task_path, task_text)
+                    verify_protection("implementation")
                     self._save(store, "implemented", iterations, corrections, initial_head, expected_fingerprint, history)
                 else:
                     store.event("repair_started", iteration=iterations, protected_tests=sorted(protected_tests))
                     self._save(store, "repair_started", iterations, corrections, initial_head, expected_fingerprint, history)
                 while True:
-                    self._check_timeout(started, config)
+                    self._check_timeout(deadline)
                     self._announce(f"tests started (iteration {iterations})")
                     self._save(store, "testing_running", iterations, corrections, initial_head, expected_fingerprint, history,
                                next_step="review")
-                    final_test = self._run_tests(project, config)
+                    final_test = self._run_tests(project, config, self._remaining_timeout(deadline, config.test_timeout_seconds))
                     if final_test.status in {TestStatus.TIMEOUT, TestStatus.ERROR, TestStatus.UNVERIFIED}:
                         status, reason = WorkflowStatus.BLOCKED, f"TestRunner {final_test.status}"
                         history.append(_test_event(final_test))
@@ -247,6 +327,7 @@ class Orchestrator:
                         history.append(_test_event(final_test))
                         break
                     expected_fingerprint = self._verify(project, initial_head, task_path, task_text)
+                    verify_protection("tests")
                     history.append(_test_event(final_test))
                     store.event("tests_finished", iteration=iterations, status=final_test.status,
                                 logs=str(final_test.paths.run_dir))
@@ -259,7 +340,7 @@ class Orchestrator:
                                next_step="review")
                     final_reviewer = self._reviewer.review(task, project,
                         developer_report=_developer_json(developer_run) if developer_run else None, test_report=final_test, base_ref=config.base_ref,
-                        **_agent_options(config.reviewer_model, config.agent_timeout_seconds, config.reviewer_effort),
+                        **_agent_options(config.reviewer_model, self._remaining_timeout(deadline, config.agent_timeout_seconds), config.reviewer_effort),
                         test_policy=AgentTestPolicy(config.test_backend))
                     history.append(_review_event(final_reviewer, task))
                     budget.record(str(final_reviewer.codex_result.paths.run_dir), "reviewer", final_reviewer.codex_result.usage)
@@ -271,10 +352,12 @@ class Orchestrator:
                     self._save(store, "reviewed", iterations, corrections, initial_head, expected_fingerprint, history)
                     _require_agent(final_reviewer.technical_succeeded, "Reviewer failed")
                     expected_fingerprint = self._verify(project, initial_head, task_path, task_text)
+                    verify_protection("review")
                     report = final_reviewer.report
                     if report is None:
                         raise ValueError(final_reviewer.validation_error or "Reviewer returned no report")
                     if report.status == "approved" and final_test.status is TestStatus.PASSED:
+                        verify_protection("checkpoint")
                         status, reason = WorkflowStatus.SUCCEEDED, "approved with independent passing tests"
                         self._save(store, "checkpoint_intent", iterations, corrections, initial_head, expected_fingerprint, history,
                                    next_step="checkpoint")
@@ -300,7 +383,7 @@ class Orchestrator:
                     if corrections >= config.max_corrections:
                         status, reason = WorkflowStatus.MAX_CORRECTIONS_REACHED, "maximum corrections reached"
                         break
-                    self._check_timeout(started, config)
+                    self._check_timeout(deadline)
                     _require_budget(budget)
                     self._announce(f"correction {corrections + 1} started")
                     corrections += 1
@@ -311,7 +394,7 @@ class Orchestrator:
                     developer_run = self._developer._correct_controlled(task, tuple(problems), project,
                         expected_head=initial_head, expected_fingerprint=expected_fingerprint,
                         protected_paths=tuple(sorted(protected_tests or {})),
-                        **_agent_options(config.developer_model, config.agent_timeout_seconds, config.developer_effort),
+                        **_agent_options(config.developer_model, self._remaining_timeout(deadline, config.agent_timeout_seconds), config.developer_effort),
                         test_policy=AgentTestPolicy(config.test_backend))
                     iterations += 1
                     history.append(_developer_event("correction", developer_run))
@@ -322,14 +405,7 @@ class Orchestrator:
                     self._save(store, "corrected", iterations, corrections, initial_head, expected_fingerprint, history)
                     _require_agent(developer_run.technical_succeeded, "Developer correction failed")
                     expected_fingerprint = self._verify(project, initial_head, task_path, task_text)
-                    if protected_tests is not None:
-                        changed_paths = _protected_test_changes(protected_tests, _protected_test_files(project))
-                        if changed_paths:
-                            history.append({"stage": "protected_files_violation", "paths": changed_paths})
-                            store.event("protected_files_violation", iteration=iterations, paths=changed_paths)
-                            self._save(store, "integrity_failed", iterations, corrections, initial_head,
-                                       expected_fingerprint, history)
-                            raise ValueError("protected pre-existing tests changed during correction: " + ", ".join(changed_paths))
+                    verify_protection("correction")
                     self._save(store, "corrected", iterations, corrections, initial_head, expected_fingerprint, history)
         except KeyboardInterrupt:
             status, reason = WorkflowStatus.INTERRUPTED, "interrupted by user"
@@ -366,6 +442,8 @@ class Orchestrator:
         """Continue a verified worktree workflow from its persisted next step."""
         started = time.monotonic()
         plan = ResumeManager(self._runs_dir).inspect(workflow_id)
+        if plan.config.get("project_parent_lock") is True:
+            raise ValueError("project child workflows cannot be resumed independently")
         config = _config_from_persistence(plan.config, allow_local_test_execution, allow_docker_test_execution)
         if config.test_backend == "local" and not allow_local_test_execution:
             raise ValueError("resuming requires explicit --allow-local-test-execution confirmation")
@@ -394,6 +472,7 @@ class Orchestrator:
             developer_effort=config.developer_effort, reviewer_effort=config.reviewer_effort,
             mode=config.mode, workspace_mode=config.workspace_mode, checkpoint=config.checkpoint,
             max_agent_calls=proposed.max_agent_calls, max_input_tokens=proposed.max_input_tokens, max_output_tokens=proposed.max_output_tokens)
+        deadline = started + config.run_timeout_seconds
         store = RunStateStore.open(plan.paths.run_dir)
         state = plan.state
         task_text = store.paths.task.read_text(encoding="utf-8")
@@ -427,13 +506,13 @@ class Orchestrator:
         checkpoint: CheckpointReport | None = None
         status, reason, next_step = WorkflowStatus.FAILED, "resume did not complete", plan.next_step
         try:
-            with ProjectLock(self._runs_dir / "locks", original):
+            with ProjectLock(self._locks_dir, original):
                 while True:
-                    self._check_timeout(started, config)
+                    self._check_timeout(deadline)
                     if next_step == "tests":
                         self._save(store, "testing_running", iterations, corrections, expected_head, expected_fingerprint,
                                    history, next_step="review")
-                        final_test = self._run_tests(project, config)
+                        final_test = self._run_tests(project, config, self._remaining_timeout(deadline, config.test_timeout_seconds))
                         history.append(_test_event(final_test))
                         if final_test.status in {TestStatus.TIMEOUT, TestStatus.ERROR, TestStatus.UNVERIFIED}:
                             status, reason = WorkflowStatus.BLOCKED, f"TestRunner {final_test.status}"
@@ -457,7 +536,7 @@ class Orchestrator:
                                    history, next_step="review")
                         final_reviewer = self._reviewer.review(task, project,
                             developer_report=_saved_developer_report(state), test_report=final_test, base_ref=config.base_ref,
-                            **_agent_options(config.reviewer_model, config.agent_timeout_seconds, config.reviewer_effort),
+                            **_agent_options(config.reviewer_model, self._remaining_timeout(deadline, config.agent_timeout_seconds), config.reviewer_effort),
                             test_policy=AgentTestPolicy(config.test_backend))
                         history.append(_review_event(final_reviewer, task))
                         budget.record(str(final_reviewer.codex_result.paths.run_dir), "reviewer", final_reviewer.codex_result.usage)
@@ -501,7 +580,7 @@ class Orchestrator:
                         developer_run = self._developer._correct_controlled(task, tuple(problems), project,
                             expected_head=expected_head, expected_fingerprint=expected_fingerprint,
                             protected_paths=tuple(sorted(protected)),
-                            **_agent_options(config.developer_model, config.agent_timeout_seconds, config.developer_effort),
+                            **_agent_options(config.developer_model, self._remaining_timeout(deadline, config.agent_timeout_seconds), config.developer_effort),
                             test_policy=AgentTestPolicy(config.test_backend))
                         iterations += 1
                         history.append(_developer_event("correction", developer_run))
@@ -578,9 +657,16 @@ class Orchestrator:
             raise ValueError("original task changed unexpectedly")
         return project_fingerprint(project)
 
-    def _check_timeout(self, started: float, config: OrchestratorConfig) -> None:
-        if time.monotonic() - started > config.run_timeout_seconds:
+    def _check_timeout(self, deadline: float) -> None:
+        if time.monotonic() >= deadline:
             raise TimeoutError("global run timeout reached")
+
+    @staticmethod
+    def _remaining_timeout(deadline: float, configured: float) -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("global run timeout reached")
+        return min(configured, remaining)
 
     def _save(self, store: RunStateStore, phase: object, iterations: int, corrections: int, head: str,
               fingerprint: str, history: list[dict[str, object]], *, next_step: str | None = None,
@@ -623,13 +709,14 @@ class Orchestrator:
             raise ValueError("persisted Docker image identity no longer matches the local image")
         return verified.image_id
 
-    def _run_tests(self, project: Path, config: OrchestratorConfig) -> TestReport:
+    def _run_tests(self, project: Path, config: OrchestratorConfig, timeout_seconds: float | None = None) -> TestReport:
+        timeout = config.test_timeout_seconds if timeout_seconds is None else timeout_seconds
         if config.test_backend == "local":
             return self._test_runner.run_preset(project, config.test_preset, allow_local_execution=config.allow_local_test_execution,
-                                                timeout_seconds=config.test_timeout_seconds)
+                                                timeout_seconds=timeout)
         from .docker_runner import DockerOptions
         return self._test_runner.run_preset(project, config.test_preset, allow_local_execution=False,
-            timeout_seconds=config.test_timeout_seconds, backend="docker",
+            timeout_seconds=timeout, backend="docker",
             docker_options=DockerOptions(config.docker_image or "", config.docker_memory, config.docker_cpus, config.docker_pids_limit),
             allow_docker_execution=config.allow_docker_test_execution)
 
@@ -667,6 +754,23 @@ def _git_head(project: Path) -> str:
     if completed.returncode != 0:
         raise ValueError("unable to read target HEAD")
     return completed.stdout.strip()
+
+
+def _git_common_dir(project: Path) -> Path:
+    completed = subprocess.run(["git", "-C", str(Path(project).resolve()), "rev-parse", "--git-common-dir"],
+                               text=True, encoding="utf-8", errors="replace", capture_output=True, check=False)
+    if completed.returncode != 0 or not completed.stdout.strip():
+        # Validation happens immediately after acquisition; retain a deterministic
+        # identity for legacy unit-test doubles until that validation rejects them.
+        return Path(project).resolve()
+    common = Path(completed.stdout.strip())
+    return (Path(project).resolve() / common).resolve() if not common.is_absolute() else common.resolve()
+
+
+def _required_parent_lock(config: OrchestratorConfig) -> ProjectLock:
+    if config.parent_lock is None:
+        raise ValueError("workflow lock was not established")
+    return config.parent_lock
 
 
 def _git_status(project: Path) -> list[str]:
@@ -815,7 +919,8 @@ def _config_json(config: OrchestratorConfig, original_project: Path, workspace: 
             "developer_effort": config.developer_effort, "reviewer_effort": config.reviewer_effort,
             "checkpoint": config.checkpoint, "max_agent_calls": config.max_agent_calls,
             "max_input_tokens": config.max_input_tokens, "max_output_tokens": config.max_output_tokens,
-            "profile_name": config.profile_name, "profile_source": config.profile_source}
+            "profile_name": config.profile_name, "profile_source": config.profile_source,
+            "project_parent_lock": config.lock_is_inherited}
 
 
 def _config_from_persistence(value: dict[str, object], allow_local_test_execution: bool, allow_docker_test_execution: bool = False) -> OrchestratorConfig:
@@ -901,6 +1006,20 @@ def _protected_test_files(project: Path) -> dict[str, str]:
 
 def _protected_test_changes(before: dict[str, str], after: dict[str, str]) -> list[str]:
     return sorted(path for path, digest in before.items() if after.get(path) != digest)
+
+
+def _protected_artifact_changes(before: dict[str, str]) -> list[str]:
+    """Report changed or missing external artifacts without attempting a repair."""
+    changed: list[str] = []
+    for raw_path, digest in before.items():
+        path = Path(raw_path)
+        try:
+            current = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+        except OSError:
+            current = None
+        if current != digest:
+            changed.append(raw_path)
+    return changed
 
 
 def _review_json(run: ReviewerRun, task: DevelopmentTask) -> dict[str, object] | None:
