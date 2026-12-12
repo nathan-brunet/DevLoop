@@ -24,3 +24,4 @@ Thumbs.db
 *.egg-info/
 build/
 dist/
+/DevLoop.code-workspace

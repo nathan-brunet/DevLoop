@@ -103,4 +103,3 @@ class Isolation(unittest.TestCase):
         self.assertGreater(timed_out.duration_seconds, 0.0)
         self.assertIsNotNone(timed_out.container_duration_seconds)
         self._assert_no_named_container(timed_out)
-
