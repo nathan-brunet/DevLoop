@@ -19,6 +19,7 @@ from .project_config import default_path, load_profiles, profile
 from .agents.planner import PlannerAgent
 from .project_planner import ProjectPlanner
 from .planning import PlanStore
+from .task_generator import TaskGenerator
 
 SMOKE_PROMPT = "Reply with exactly DEVLOOP_OK and no other text."
 SMOKE_JSON_SCHEMA = {
@@ -120,7 +121,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan=subcommands.add_parser("plan",help="create a read-only, non-executable project development plan")
     plan.add_argument("--project",type=Path,required=True); plan.add_argument("--spec",type=Path,required=True); plan.add_argument("--planner-model"); plan.add_argument("--planner-effort"); plan.add_argument("--timeout",type=float,default=300.0); plan.add_argument("--verbose",action="store_true")
     plans=subcommands.add_parser("plans",help="inspect persisted plans without launching an agent")
-    psub=plans.add_subparsers(dest="plans_command",required=True); psub.add_parser("list"); pshow=psub.add_parser("show"); pshow.add_argument("plan_id"); pvalidate=psub.add_parser("validate"); pvalidate.add_argument("plan_id")
+    psub=plans.add_subparsers(dest="plans_command",required=True); psub.add_parser("list"); pshow=psub.add_parser("show"); pshow.add_argument("plan_id"); pvalidate=psub.add_parser("validate"); pvalidate.add_argument("plan_id"); pgenerate=psub.add_parser("generate-tasks"); pgenerate.add_argument("plan_id"); ptasks=psub.add_parser("tasks"); ptasks.add_argument("plan_id")
     return parser
 
 
@@ -140,6 +141,16 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         try: paths=store.open(args.plan_id)
         except ValueError as exc: print(f"Plan introuvable : {exc}"); return 2
+        if args.plans_command=="generate-tasks":
+            try: generated=TaskGenerator(plans_dir=store.root).generate(args.plan_id)
+            except ValueError as exc: print(f"Génération impossible : {exc}"); return 2
+            print(f"Tâches générées : {generated.manifest}"); return 0
+        if args.plans_command=="tasks":
+            if not (paths.directory / "tasks" / "manifest.json").is_file(): print("Tâches indisponibles : générez-les d’abord."); return 2
+            try: generated=TaskGenerator(plans_dir=store.root).generate(args.plan_id)
+            except ValueError as exc: print(f"Tâches indisponibles : {exc}"); return 2
+            for task_id,path in zip(generated.task_order,generated.task_paths): print(f"{task_id} | {path.name}")
+            return 0
         if args.plans_command=="show":
             if not paths.plan.is_file(): print(paths.report.read_text(encoding="utf-8") if paths.report.is_file() else paths.config.read_text(encoding="utf-8")); return 0
             plan=json.loads(paths.plan.read_text(encoding="utf-8")); validation=load_json(paths.validation) or {}; print(json.dumps({"summary":store.summary(args.plan_id),"decisions":plan.get("decisions",[]),"assumptions":plan.get("assumptions",[]),"blocking_questions":plan.get("blocking_questions",[]),"tasks":[{"id":x.get("id"),"title":x.get("title"),"dependencies":x.get("dependencies",[]),"acceptance_criteria":x.get("acceptance_criteria",[]),"test_strategy":x.get("test_strategy")} for x in plan.get("tasks",[])],"validation":validation},ensure_ascii=False,indent=2)); return 0

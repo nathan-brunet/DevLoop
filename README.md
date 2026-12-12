@@ -15,6 +15,15 @@ Les plans sont conservés dans `plans/PLAN_ID/`, hors de la cible, avec la spéc
 
 Le Planner prend les décisions courantes, simples et réversibles, en privilégiant les conventions existantes et les documente comme décisions ou hypothèses. Il réserve un blocage aux contradictions, informations indispensables indéductibles, choix majeurs, autorisations absentes ou risques sérieux. Chaque tâche doit être validable indépendamment par le moteur V0.2 et intégrer ses propres tests ; avec `python-unittest`, elle doit prévoir `python -B -m unittest discover -s tests -v`.
 
+Une fois un plan `valid` enregistré, la génération déterministe prépare uniquement les documents compatibles V0.2, sans lancer agent ni tâche :
+
+```powershell
+python -m devloop plans generate-tasks PLAN_ID
+python -m devloop plans tasks PLAN_ID
+```
+
+Les documents sont sous `plans/PLAN_ID/tasks/`, accompagnés d’un manifeste avec empreintes, dépendances et ordre topologique. La génération refuse un plan bloqué/invalide, toute incohérence d’intégrité et tout document généré modifié ; elle ne constitue pas une autorisation d’exécution.
+
 ## Developer Agent
 
 Le premier agent implémente une tâche dans un dépôt Git cible distinct, explicitement fourni et propre. Il utilise `workspace-write`, l’approbation Codex `never`, conserve ses logs dans `runs/` de DevLoop (jamais dans le dépôt cible) et demande à Codex un rapport JSON strict. Le statut `implemented` est déclaratif : il ne remplace pas une revue indépendante.
