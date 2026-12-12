@@ -1,0 +1,218 @@
+"""Deterministic post-run validation for a completed Project Run."""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from .orchestrator import ProjectLock
+from .planning import PlanStore, git_head
+from .project_context import FORMAT_VERSION as CONTEXT_FORMAT_VERSION
+from .project_orchestrator import (_changed_files, _completed_tasks, _context_matches,
+                                   _load_json, _resume_task_paths, _sha256,
+                                   _verify_resume_workspace, _workspace_from_state)
+from .project_state import ProjectStateStore
+from .targets import validate_git_target_project
+from .test_runner import TestReport, TestRunner, TestStatus, project_fingerprint
+from .tasks import load_task
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectValidationResult:
+    run_id: str
+    status: str
+    reason: str
+    report_path: Path
+    report: dict[str, object]
+
+
+class ProjectValidator:
+    """Validate durable evidence and rerun independent tests without agents."""
+
+    def __init__(self, *, plans_dir: Path | str | None = None, project_runs_dir: Path | str | None = None,
+                 locks_dir: Path | str | None = None, test_runner: TestRunner | None = None) -> None:
+        self._plans = PlanStore(plans_dir)
+        self._runs_dir = Path(project_runs_dir) if project_runs_dir else Path(__file__).resolve().parents[1] / "project-runs"
+        self._locks_dir = Path(locks_dir) if locks_dir else Path(__file__).resolve().parents[1] / "locks"
+        self._tests = test_runner or TestRunner(runs_dir=self._runs_dir / "validation-tests")
+
+    def validate(self, run_id: str, *, allow_local_test_execution: bool = False,
+                 allow_docker_test_execution: bool = False) -> ProjectValidationResult:
+        directory = (self._runs_dir / run_id).resolve()
+        if directory.parent != self._runs_dir.resolve() or not run_id.startswith("project-"):
+            raise ValueError("invalid project run identifier")
+        saved = _load_json(directory / "config.json")
+        project = Path(str(saved.get("project_dir", ""))).expanduser().resolve()
+        with ProjectLock(self._locks_dir, project):
+            state = ProjectStateStore(directory).load()
+            saved = _load_json(directory / "config.json")
+            report: dict[str, object] = {"format_version": 1, "run_id": run_id,
+                                         "structural_validation": "not_run", "semantic_validation": "not_performed",
+                                         "checks": {}, "global_tests": None}
+            try:
+                workspace = self._structural_checks(directory, state, saved, report)
+                before = {"head": git_head(workspace.workspace_dir), "fingerprint": project_fingerprint(workspace.workspace_dir),
+                          "clean": not bool(_git_status(workspace.workspace_dir))}
+                test_report = self._run_tests(workspace.workspace_dir, saved, allow_local_test_execution,
+                                              allow_docker_test_execution)
+                report["global_tests"] = test_report.as_evidence()
+                after = {"head": git_head(workspace.workspace_dir), "fingerprint": project_fingerprint(workspace.workspace_dir),
+                         "clean": not bool(_git_status(workspace.workspace_dir))}
+                if before != after:
+                    raise ValueError("global tests modified validated project content")
+                self._validate_global_test_evidence(test_report, saved, before["fingerprint"])
+                if test_report.status is not TestStatus.PASSED:
+                    report["structural_validation"] = "passed"
+                    return self._persist(directory, run_id, "failed", f"global tests {test_report.status}", report)
+                report["structural_validation"] = "passed"
+                return self._persist(directory, run_id, "succeeded", "deterministic structural validation passed", report)
+            except ValueError as exc:
+                report["structural_validation"] = "impossible"
+                return self._persist(directory, run_id, "impossible", str(exc), report)
+
+    def _structural_checks(self, directory: Path, state: dict[str, object], saved: dict[str, object],
+                           report: dict[str, object]):
+        if state.get("run_id") != directory.name or state.get("status") != "succeeded":
+            raise ValueError("project run is not a completed success")
+        project = validate_git_target_project(Path(str(saved.get("project_dir", ""))), require_clean=True)
+        task_order, task_paths = _resume_task_paths(state)
+        completed = _completed_tasks(state, task_order)
+        plan_path = self._plans.open(str(saved.get("plan_id", ""))).plan
+        if _sha256(plan_path) != state.get("plan_fingerprint"):
+            raise ValueError("project plan fingerprint changed")
+        plan = _load_json(plan_path)
+        tasks = plan.get("tasks")
+        if not isinstance(tasks, list):
+            raise ValueError("plan tasks are unavailable")
+        planned = {item.get("id"): item for item in tasks if isinstance(item, dict) and isinstance(item.get("id"), str)}
+        plan_order = [item.get("id") for item in tasks if isinstance(item, dict) and isinstance(item.get("id"), str)]
+        if len(plan_order) != len(tasks) or task_order != tuple(plan_order) or completed != plan_order:
+            raise ValueError("completed tasks do not exactly match validated plan")
+        fingerprints = state.get("task_fingerprints")
+        if not isinstance(fingerprints, dict) or any(_sha256(path) != fingerprints.get(str(path)) for path in task_paths.values()):
+            raise ValueError("project task document fingerprint changed")
+        artifacts = state.get("protected_artifacts")
+        if not isinstance(artifacts, dict) or _changed_files(artifacts):
+            raise ValueError("protected project artifact changed")
+        workspace = _workspace_from_state(state, project)
+        expected_head = _verify_resume_workspace(state, workspace, completed)
+        if git_head(workspace.workspace_dir) != expected_head:
+            raise ValueError("final worktree HEAD is incoherent")
+        context = _load_json(directory / "context.json")
+        if context.get("format_version") != CONTEXT_FORMAT_VERSION or _sha256(directory / "context.json") != state.get("context_sha256") or not _context_matches(context, completed):
+            raise ValueError("persistent context is incoherent")
+        declared_requirements = {item.get("id") for item in plan.get("requirements", []) if isinstance(item, dict) and isinstance(item.get("id"), str)}
+        covered: set[str] = set()
+        task_results: dict[str, object] = {}
+        state_tasks = state.get("tasks")
+        if not isinstance(state_tasks, dict):
+            raise ValueError("project task evidence is unavailable")
+        for task_id in task_order:
+            item = state_tasks.get(task_id)
+            if not isinstance(item, dict) or item.get("status") != "succeeded" or not isinstance(item.get("checkpoint"), str) or not isinstance(item.get("workflow_id"), str):
+                raise ValueError(f"task evidence is incoherent: {task_id}")
+            child = _load_json(self._runs_dir / "workflows" / item["workflow_id"] / "report.json")
+            if child.get("status") != "succeeded" or child.get("last_test_status") != "passed" or child.get("last_reviewer_verdict") != "approved":
+                raise ValueError(f"child validation evidence is incoherent: {task_id}")
+            definition = planned.get(task_id)
+            if not isinstance(definition, dict):
+                raise ValueError(f"planned task is unavailable: {task_id}")
+            dependencies = definition.get("dependencies", [])
+            if not isinstance(dependencies, list) or any(dependency not in completed[:completed.index(task_id)] for dependency in dependencies):
+                raise ValueError(f"task dependency evidence is incoherent: {task_id}")
+            requirements = definition.get("requirement_ids", [])
+            if not isinstance(requirements, list) or not all(isinstance(value, str) for value in requirements):
+                raise ValueError(f"task requirement evidence is incoherent: {task_id}")
+            covered.update(requirements)
+            self._validate_child_attachment(child, item, task_paths[task_id], workspace, task_id)
+            self._validate_acceptance_criteria(child, task_paths[task_id], task_id)
+            task_results[task_id] = {"tests": child.get("last_test_status"), "review": child.get("last_reviewer_verdict"),
+                                     "checkpoint": item["checkpoint"], "acceptance_criteria": "approved_by_task_reviewer"}
+        if not declared_requirements.issubset(covered):
+            raise ValueError("declared requirement coverage is incomplete")
+        final_item = state_tasks[completed[-1]]
+        final_child = _load_json(self._runs_dir / "workflows" / final_item["workflow_id"] / "report.json")
+        checkpoint = final_child.get("checkpoint")
+        approved = checkpoint.get("approved_fingerprint") if isinstance(checkpoint, dict) else None
+        if not isinstance(approved, str) or project_fingerprint(workspace.workspace_dir) != approved:
+            raise ValueError("final worktree fingerprint does not match approved checkpoint")
+        report["checks"] = {"tasks_in_order": list(task_order), "requirement_coverage": sorted(covered),
+                            "requirements_declared": sorted(declared_requirements), "task_results": task_results,
+                            "checkpoint_head": expected_head, "workspace_clean": True,
+                            "semantic_note": "structural coverage only; semantic validation is deferred to Global Reviewer"}
+        return workspace
+
+    def _validate_child_attachment(self, child: dict[str, object], item: dict[str, object], task_path: Path,
+                                   workspace: object, task_id: str) -> None:
+        checkpoint = child.get("checkpoint")
+        reference = item.get("reference_head")
+        if not isinstance(checkpoint, dict) or checkpoint.get("status") != "created" or checkpoint.get("commit_hash") != item.get("checkpoint"):
+            raise ValueError(f"child checkpoint evidence is incoherent: {task_id}")
+        if checkpoint.get("parent_commit") != reference or checkpoint.get("branch") != getattr(workspace, "workspace_branch"):
+            raise ValueError(f"child checkpoint attachment is incoherent: {task_id}")
+        if child.get("initial_head") != reference or child.get("final_head") != item.get("checkpoint"):
+            raise ValueError(f"child Git evidence is incoherent: {task_id}")
+        if Path(str(child.get("workspace_dir", ""))).resolve() != getattr(workspace, "workspace_dir").resolve():
+            raise ValueError(f"child worktree evidence is incoherent: {task_id}")
+        config = _load_json(self._runs_dir / "workflows" / str(item["workflow_id"]) / "config.json")
+        if (Path(str(config.get("task", ""))).resolve() != task_path.resolve() or
+                Path(str(config.get("workspace_dir", ""))).resolve() != getattr(workspace, "workspace_dir").resolve() or
+                config.get("workspace_branch") != getattr(workspace, "workspace_branch")):
+            raise ValueError(f"child configuration attachment is incoherent: {task_id}")
+
+    @staticmethod
+    def _validate_acceptance_criteria(child: dict[str, object], task_path: Path, task_id: str) -> None:
+        steps = child.get("steps")
+        review = next((row.get("report") for row in reversed(steps) if isinstance(row, dict) and row.get("stage") == "review" and isinstance(row.get("report"), dict)), None) if isinstance(steps, list) else None
+        criteria = review.get("acceptance_criteria") if isinstance(review, dict) else None
+        expected = {criterion.id for criterion in load_task(task_path).identified_acceptance_criteria}
+        if not isinstance(criteria, list) or {row.get("criterion_id") for row in criteria if isinstance(row, dict)} != expected:
+            raise ValueError(f"review acceptance criteria are incoherent: {task_id}")
+        if any(not isinstance(row, dict) or row.get("status") != "passed" for row in criteria):
+            raise ValueError(f"review acceptance criterion is not passed: {task_id}")
+
+    @staticmethod
+    def _validate_global_test_evidence(test_report: TestReport, saved: dict[str, object], expected_fingerprint: str) -> None:
+        backend = saved.get("test_backend", "local")
+        if (test_report.project_fingerprint != expected_fingerprint or test_report.backend != backend or
+                test_report.tests_run is None or test_report.tests_run <= 0):
+            raise ValueError("global test evidence is incoherent")
+        if test_report.status is TestStatus.PASSED and test_report.exit_code != 0:
+            raise ValueError("global test evidence is incoherent")
+        if test_report.status is not TestStatus.PASSED and test_report.exit_code == 0:
+            raise ValueError("global test evidence is incoherent")
+        if backend == "docker" and test_report.cleanup != "removed":
+            raise ValueError("global Docker test cleanup is incoherent")
+
+    def _run_tests(self, workspace: Path, saved: dict[str, object], allow_local: bool, allow_docker: bool) -> TestReport:
+        backend = saved.get("test_backend", "local")
+        if backend == "local":
+            if not allow_local:
+                raise ValueError("local global tests require --allow-local-test-execution")
+            return self._tests.run_preset(workspace, str(saved.get("test_preset", "")), allow_local_execution=True,
+                                          timeout_seconds=float(saved.get("test_timeout_seconds", 300.0)))
+        if backend == "docker":
+            if not allow_docker:
+                raise ValueError("Docker global tests require --allow-docker-test-execution")
+            from .docker_runner import DockerOptions
+            return self._tests.run_preset(workspace, str(saved.get("test_preset", "")), allow_local_execution=False,
+                                          timeout_seconds=float(saved.get("test_timeout_seconds", 300.0)), backend="docker",
+                                          docker_options=DockerOptions(str(saved.get("docker_image") or "")), allow_docker_execution=True)
+        raise ValueError("persisted test backend is invalid")
+
+    @staticmethod
+    def _persist(directory: Path, run_id: str, status: str, reason: str,
+                 report: dict[str, object]) -> ProjectValidationResult:
+        report.update({"status": status, "reason": reason})
+        path = directory / "global-validation.json"
+        temporary = path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8")
+        os.replace(temporary, path)
+        return ProjectValidationResult(run_id, status, reason, path, report)
+
+
+def _git_status(path: Path) -> str:
+    import subprocess
+    return subprocess.run(["git", "-C", str(path), "status", "--porcelain"], text=True, encoding="utf-8",
+                          capture_output=True, check=True).stdout

@@ -22,6 +22,7 @@ from .planning import PlanStore
 from .task_generator import TaskGenerator
 from .project_orchestrator import ProjectOrchestrator,ProjectRunConfig
 from .project_state import ProjectStateStore
+from .project_validation import ProjectValidator
 
 SMOKE_PROMPT = "Reply with exactly DEVLOOP_OK and no other text."
 SMOKE_JSON_SCHEMA = {
@@ -130,6 +131,7 @@ def build_parser() -> argparse.ArgumentParser:
     prsub=project_runs.add_subparsers(dest="project_runs_command",required=True); prsub.add_parser("list"); prshow=prsub.add_parser("show"); prshow.add_argument("run_id")
     prstatus=prsub.add_parser("status",help="inspect a persisted Project Run without launching agents"); prstatus.add_argument("run_id")
     prresume=prsub.add_parser("resume",help="resume a verified Project Run between tasks"); prresume.add_argument("run_id"); prresume.add_argument("--allow-local-test-execution",action="store_true"); prresume.add_argument("--allow-docker-test-execution",action="store_true"); prresume.add_argument("--max-agent-calls",type=int); prresume.add_argument("--max-input-tokens",type=int); prresume.add_argument("--max-output-tokens",type=int); prresume.add_argument("--verbose",action="store_true")
+    prvalidate=prsub.add_parser("validate",help="run deterministic global validation for a completed Project Run"); prvalidate.add_argument("run_id"); prvalidate.add_argument("--allow-local-test-execution",action="store_true"); prvalidate.add_argument("--allow-docker-test-execution",action="store_true")
     return parser
 
 
@@ -145,10 +147,8 @@ def main(argv: list[str] | None = None) -> int:
         root=Path(__file__).resolve().parents[1]/"project-runs"
         if args.project_runs_command=="list":
             for d in sorted(root.glob("project-*"),reverse=True) if root.is_dir() else ():
-                report=load_json(d/"report.json")
-                if report is None:
-                    try: report=ProjectStateStore(d).load()
-                    except ValueError: report={}
+                try: report=ProjectStateStore(d).load()
+                except ValueError: report=load_json(d/"report.json") or {}
                 print(f"{d.name} | {report.get('plan_id','-')} | {report.get('status','-')} | tâches={len(report.get('completed',[]))}")
             return 0
         if args.project_runs_command=="status":
@@ -164,6 +164,12 @@ def main(argv: list[str] | None = None) -> int:
             try: result=runner.resume(args.run_id,allow_local_test_execution=args.allow_local_test_execution,allow_docker_test_execution=args.allow_docker_test_execution,max_agent_calls=args.max_agent_calls,max_input_tokens=args.max_input_tokens,max_output_tokens=args.max_output_tokens)
             except ValueError as exc: print(f"Reprise projet impossible : {exc}"); return 2
             print(f"Project run : {result.run_id}\nStatut : {result.status}\nTâches réussies : {', '.join(result.completed_tasks) or 'aucune'}\nArtefacts : {result.directory}"); return 0 if result.status=="succeeded" else 1
+        if args.project_runs_command=="validate":
+            validator=ProjectValidator(project_runs_dir=root)
+            try: result=validator.validate(args.run_id,allow_local_test_execution=args.allow_local_test_execution,allow_docker_test_execution=args.allow_docker_test_execution)
+            except ValueError as exc: print(f"Validation projet impossible : {exc}"); return 2
+            print(f"Project run : {result.run_id}\nValidation globale : {result.status}\nMotif : {result.reason}\nRapport : {result.report_path}")
+            return 0 if result.status=="succeeded" else 1
         report=load_json(root/args.run_id/"report.json")
         if report is None: print("Project run introuvable."); return 2
         print(json.dumps(report,ensure_ascii=False,indent=2)); return 0

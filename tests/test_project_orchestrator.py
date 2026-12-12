@@ -15,6 +15,7 @@ from devloop.orchestrator import Orchestrator, ProjectLock
 from devloop.planning import PlanStore, load_specification, plan_from_json, plan_json, validate_plan, validation_json
 from devloop.project_orchestrator import ProjectOrchestrator, ProjectRunConfig, SharedWorkspaceManager, _remaining
 from devloop.project_state import ProjectStateStore
+from devloop.project_validation import ProjectValidator
 from devloop.task_generator import TaskGenerator
 from devloop.test_runner import TestReport, TestRunPaths, TestStatus, project_fingerprint
 from devloop.workspace import WorkspaceManager
@@ -947,6 +948,128 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
         self.assertEqual(result.status, "succeeded")
         self.assertEqual(observed[0]["active_task"], "TASK-001")
         self.assertEqual(observed[0]["status"], "running")
+
+    def test_global_project_validation_accepts_completed_project(self) -> None:
+        store, plan_id = self.prepare(["TASK-001", "TASK-002"])
+        developer = Developer(self.root); runner = self.project_runner(store, developer)
+        completed = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=4))
+        validator = ProjectValidator(plans_dir=store.root, project_runs_dir=self.root / "project-runs", locks_dir=self.locks,
+                                     test_runner=Tests(self.root))
+        result = validator.validate(completed.run_id, allow_local_test_execution=True)
+        self.assertEqual(result.status, "succeeded")
+        self.assertEqual(result.report["structural_validation"], "passed")
+        self.assertEqual(result.report["semantic_validation"], "not_performed")
+
+    def test_global_project_validation_rejects_missing_task_or_child_evidence(self) -> None:
+        store, plan_id = self.prepare(["TASK-001", "TASK-002"])
+        completed = self.project_runner(store, Developer(self.root)).run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=4))
+        state = ProjectStateStore(completed.directory).load(); state["completed"] = ["TASK-001"]
+        ProjectStateStore(completed.directory).save(state)
+        result = ProjectValidator(plans_dir=store.root, project_runs_dir=self.root / "project-runs", locks_dir=self.locks,
+                                  test_runner=Tests(self.root)).validate(completed.run_id, allow_local_test_execution=True)
+        self.assertEqual(result.status, "impossible")
+        self.assertIn("exactly match", result.reason)
+
+    def test_global_project_validation_rejects_incorrect_final_checkpoint(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        completed = self.project_runner(store, Developer(self.root)).run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        state = ProjectStateStore(completed.directory).load(); state["expected_head"] = "bad"
+        ProjectStateStore(completed.directory).save(state)
+        result = ProjectValidator(plans_dir=store.root, project_runs_dir=self.root / "project-runs", locks_dir=self.locks,
+                                  test_runner=Tests(self.root)).validate(completed.run_id, allow_local_test_execution=True)
+        self.assertEqual(result.status, "impossible")
+        self.assertIn("HEAD", result.reason)
+
+    def test_global_project_validation_records_failed_global_tests(self) -> None:
+        class FailingTests(Tests):
+            def run_preset(inner, project_dir, preset, **kwargs):
+                report = super().run_preset(project_dir, preset, **kwargs)
+                return TestReport(TestStatus.FAILED, report.command, 1, report.duration_seconds, report.tests_run,
+                    report.stdout_log, report.stderr_log, "simulated global failure", report.run_id,
+                    report.project_fingerprint, report.paths)
+        store, plan_id = self.prepare(["TASK-001"])
+        completed = self.project_runner(store, Developer(self.root)).run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        result = ProjectValidator(plans_dir=store.root, project_runs_dir=self.root / "project-runs", locks_dir=self.locks,
+                                  test_runner=FailingTests(self.root)).validate(completed.run_id, allow_local_test_execution=True)
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.report["global_tests"]["status"], "failed")
+
+    def test_global_project_validation_rejects_changed_protected_artifact(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        completed = self.project_runner(store, Developer(self.root)).run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        self.plan_paths.plan.write_text("altered", encoding="utf-8")
+        result = ProjectValidator(plans_dir=store.root, project_runs_dir=self.root / "project-runs", locks_dir=self.locks,
+                                  test_runner=Tests(self.root)).validate(completed.run_id, allow_local_test_execution=True)
+        self.assertEqual(result.status, "impossible")
+        self.assertIn("fingerprint", result.reason)
+
+    def test_global_project_validation_requires_explicit_test_authorization(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        completed = self.project_runner(store, Developer(self.root)).run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        tests = Tests(self.root)
+        result = ProjectValidator(plans_dir=store.root, project_runs_dir=self.root / "project-runs", locks_dir=self.locks,
+                                  test_runner=tests).validate(completed.run_id)
+        self.assertEqual(result.status, "impossible")
+        self.assertEqual(tests.calls, 0)
+        self.assertIn("allow-local", result.reason)
+
+    def test_global_validation_rejects_task_omitted_from_validated_plan(self) -> None:
+        store, plan_id = self.prepare(["TASK-001", "TASK-002"])
+        completed = self.project_runner(store, Developer(self.root)).run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=4))
+        state = ProjectStateStore(completed.directory).load(); state["task_order"] = ["TASK-001"]; state["completed"] = ["TASK-001"]
+        ProjectStateStore(completed.directory).save(state)
+        result = ProjectValidator(plans_dir=store.root, project_runs_dir=self.root / "project-runs", locks_dir=self.locks,
+                                  test_runner=Tests(self.root)).validate(completed.run_id, allow_local_test_execution=True)
+        self.assertEqual(result.status, "impossible")
+        self.assertIn("exactly match", result.reason)
+
+    def test_global_validation_rejects_incoherent_child_attachment(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        completed = self.project_runner(store, Developer(self.root)).run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        state = ProjectStateStore(completed.directory).load()
+        path = self.root / "project-runs" / "workflows" / state["tasks"]["TASK-001"]["workflow_id"] / "report.json"
+        child = json.loads(path.read_text(encoding="utf-8")); child["workspace_dir"] = str(self.root / "wrong")
+        path.write_text(json.dumps(child), encoding="utf-8")
+        result = ProjectValidator(plans_dir=store.root, project_runs_dir=self.root / "project-runs", locks_dir=self.locks,
+                                  test_runner=Tests(self.root)).validate(completed.run_id, allow_local_test_execution=True)
+        self.assertEqual(result.status, "impossible")
+        self.assertIn("worktree", result.reason)
+
+    def test_global_validation_rejects_unpassed_reviewer_criterion(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        completed = self.project_runner(store, Developer(self.root)).run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        state = ProjectStateStore(completed.directory).load()
+        path = self.root / "project-runs" / "workflows" / state["tasks"]["TASK-001"]["workflow_id"] / "report.json"
+        child = json.loads(path.read_text(encoding="utf-8"))
+        review = next(row["report"] for row in reversed(child["steps"]) if row["stage"] == "review")
+        review["acceptance_criteria"][0]["status"] = "failed"
+        path.write_text(json.dumps(child), encoding="utf-8")
+        result = ProjectValidator(plans_dir=store.root, project_runs_dir=self.root / "project-runs", locks_dir=self.locks,
+                                  test_runner=Tests(self.root)).validate(completed.run_id, allow_local_test_execution=True)
+        self.assertEqual(result.status, "impossible")
+        self.assertIn("criterion", result.reason)
+
+    def test_global_validation_rejects_incoherent_test_or_fingerprint_proof(self) -> None:
+        for kind in ("test", "fingerprint"):
+            with self.subTest(kind=kind):
+                store, plan_id = self.prepare(["TASK-001"])
+                completed = self.project_runner(store, Developer(self.root)).run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+                if kind == "fingerprint":
+                    state = ProjectStateStore(completed.directory).load()
+                    path = self.root / "project-runs" / "workflows" / state["tasks"]["TASK-001"]["workflow_id"] / "report.json"
+                    child = json.loads(path.read_text(encoding="utf-8")); child["checkpoint"]["approved_fingerprint"] = "forged"
+                    path.write_text(json.dumps(child), encoding="utf-8")
+                    tests = Tests(self.root)
+                else:
+                    class BadEvidenceTests(Tests):
+                        def run_preset(inner, project_dir, preset, **kwargs):
+                            report = super().run_preset(project_dir, preset, **kwargs)
+                            return TestReport(report.status, report.command, report.exit_code, report.duration_seconds, 0,
+                                report.stdout_log, report.stderr_log, report.error_message, report.run_id, "forged", report.paths)
+                    tests = BadEvidenceTests(self.root)
+                result = ProjectValidator(plans_dir=store.root, project_runs_dir=self.root / "project-runs", locks_dir=self.locks,
+                    test_runner=tests).validate(completed.run_id, allow_local_test_execution=True)
+                self.assertEqual(result.status, "impossible")
 
 
 if __name__ == "__main__":
