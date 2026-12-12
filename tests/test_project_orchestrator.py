@@ -139,6 +139,13 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
         values = config_kwargs or {}
         return runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", allow_local_test_execution=True, **values)), developer
 
+    def project_runner(self, store, developer, reviewer=None, orchestrator_type=Orchestrator):
+        reviewer, tests = reviewer or Reviewer(self.root), Tests(self.root)
+        def factory(manager, runs):
+            return orchestrator_type(developer, reviewer, tests, runs_dir=runs, workspace_manager=manager)
+        return ProjectOrchestrator(factory, plans_dir=store.root, project_runs_dir=self.root / "project-runs",
+            workspace_manager=WorkspaceManager(workspaces_dir=self.root / "workspaces"), locks_dir=self.locks)
+
     def test_project_budget_is_shared_across_tasks(self) -> None:
         result, developer = self.execute(["TASK-001", "TASK-002", "TASK-003"], config_kwargs={"max_agent_calls": 4})
         report = json.loads((result.directory / "report.json").read_text(encoding="utf-8"))
@@ -474,6 +481,135 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
         self.assertTrue(task["checkpoint"])
         self.assertEqual(state["expected_head"], task["checkpoint"])
         self.assertEqual(state["completed"], [])
+
+    def test_project_resume_between_tasks_keeps_first_checkpoint(self) -> None:
+        store, plan_id = self.prepare(["TASK-001", "TASK-002", "TASK-003"])
+        developer = Developer(self.root)
+        runner = self.project_runner(store, developer)
+        first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        checkpoint = ProjectStateStore(first.directory).load()["tasks"]["TASK-001"]["checkpoint"]
+        resumed = runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=6)
+        self.assertEqual((first.status, resumed.status), ("budget_exhausted", "succeeded"))
+        self.assertEqual(developer.calls, ["TASK-001", "TASK-002", "TASK-003"])
+        state = ProjectStateStore(first.directory).load()
+        self.assertEqual(state["tasks"]["TASK-001"]["checkpoint"], checkpoint)
+        self.assertEqual(state["completed"], ["TASK-001", "TASK-002", "TASK-003"])
+
+    def test_project_resume_refuses_externally_changed_worktree(self) -> None:
+        store, plan_id = self.prepare(["TASK-001", "TASK-002"]); developer = Developer(self.root); runner = self.project_runner(store, developer)
+        first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        (first.workspace.workspace_dir / "outside.py").write_text("outside\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "worktree"):
+            runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=4)
+        self.assertEqual(developer.calls, ["TASK-001"])
+
+    def test_project_resume_refuses_changed_plan_or_task_document(self) -> None:
+        for kind in ("plan", "task"):
+            with self.subTest(kind=kind):
+                store, plan_id = self.prepare(["TASK-001", "TASK-002"]); developer = Developer(self.root); runner = self.project_runner(store, developer)
+                first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+                target = self.plan_paths.plan if kind == "plan" else self.plan_paths.directory / "tasks" / "TASK-002.md"
+                target.write_text("altered\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "artifact"):
+                    runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=4)
+
+    def test_project_resume_refuses_incoherent_context(self) -> None:
+        store, plan_id = self.prepare(["TASK-001", "TASK-002"]); developer = Developer(self.root); runner = self.project_runner(store, developer)
+        first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        (first.directory / "context.json").write_text("{}\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "context"):
+            runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=4)
+
+    def test_project_resume_preserves_budget_and_allows_only_increase(self) -> None:
+        store, plan_id = self.prepare(["TASK-001", "TASK-002"]); developer = Developer(self.root); runner = self.project_runner(store, developer)
+        first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        with self.assertRaisesRegex(ValueError, "increase"):
+            runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=1)
+        resumed = runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=4)
+        state = ProjectStateStore(first.directory).load()
+        self.assertEqual(resumed.status, "succeeded")
+        self.assertEqual(state["budget"]["agent_calls"], 4)
+        self.assertEqual(len(state["agent_call_references"]), 4)
+
+    def test_project_resume_refuses_active_child_reconciliation(self) -> None:
+        store, plan_id = self.prepare(["TASK-001", "TASK-002"]); developer = Developer(self.root); runner = self.project_runner(store, developer)
+        first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        state = ProjectStateStore(first.directory).load(); state["active_task"] = "TASK-002"; state["active_workflow_id"] = "workflow-active"; state["safe_step"] = "child_reserved"; ProjectStateStore(first.directory).save(state)
+        with self.assertRaisesRegex(ValueError, "active child"):
+            runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=4)
+
+    def test_project_resume_preserves_consumed_project_time(self) -> None:
+        seen = []
+        class Recording(Orchestrator):
+            def run(inner, config):
+                seen.append(config.run_timeout_seconds)
+                return super(Recording, inner).run(config)
+        store, plan_id = self.prepare(["TASK-001", "TASK-002"]); developer = Developer(self.root); runner = self.project_runner(store, developer, orchestrator_type=Recording)
+        first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2, project_timeout_seconds=100))
+        state = ProjectStateStore(first.directory).load(); state["duration_seconds"] = 40.0; ProjectStateStore(first.directory).save(state)
+        seen.clear()
+        resumed = runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=4)
+        self.assertEqual(resumed.status, "succeeded")
+        self.assertTrue(seen and seen[0] <= 60.0)
+
+    def test_project_can_resume_twice_after_two_checkpoints_without_double_counting(self) -> None:
+        store, plan_id = self.prepare(["TASK-001", "TASK-002", "TASK-003", "TASK-004"])
+        developer = Developer(self.root); runner = self.project_runner(store, developer)
+        first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=4))
+        second = runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=6)
+        final = runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=8)
+        state = ProjectStateStore(first.directory).load()
+        commits = [state["tasks"][task_id]["checkpoint"] for task_id in state["completed"]]
+        self.assertEqual((first.status, second.status, final.status), ("budget_exhausted", "budget_exhausted", "succeeded"))
+        self.assertEqual(state["budget"]["agent_calls"], 8)
+        self.assertEqual(len(state["agent_call_references"]), 8)
+        self.assertEqual(developer.calls, ["TASK-001", "TASK-002", "TASK-003", "TASK-004"])
+        for child, parent in zip(commits, [self.initial, *commits[:-1]]):
+            actual = subprocess.run(["git", "-C", str(final.workspace.workspace_dir), "rev-parse", f"{child}^"], text=True, capture_output=True, check=True).stdout.strip()
+            self.assertEqual(actual, parent)
+
+    def test_resumed_last_task_artifact_violation_cannot_succeed(self) -> None:
+        class AlterArtifactAfterChild(Orchestrator):
+            def run(inner, config):
+                result = super(AlterArtifactAfterChild, inner).run(config)
+                if config.task_path.name == "TASK-003.md":
+                    config.task_path.write_text("altered after child\n", encoding="utf-8")
+                return result
+        store, plan_id = self.prepare(["TASK-001", "TASK-002", "TASK-003"])
+        developer = Developer(self.root); runner = self.project_runner(store, developer, orchestrator_type=AlterArtifactAfterChild)
+        first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        resumed = runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=6)
+        self.assertEqual((first.status, resumed.status), ("budget_exhausted", "failed"))
+        state = ProjectStateStore(first.directory).load()
+        self.assertNotIn("TASK-003", state["completed"])
+
+    def test_project_status_is_read_only_when_task_documents_are_missing(self) -> None:
+        store, plan_id = self.prepare(["TASK-001", "TASK-002"])
+        developer = Developer(self.root); runner = self.project_runner(store, developer)
+        first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        missing = self.plan_paths.directory / "tasks" / "TASK-002.md"; missing.unlink()
+        before = (first.directory / "project-state.json").read_bytes()
+        with patch.object(TaskGenerator, "generate", side_effect=AssertionError("status must not generate tasks")):
+            status = runner.status(first.run_id)
+        self.assertFalse(status["resume_eligible"])
+        self.assertFalse(missing.exists())
+        self.assertEqual((first.directory / "project-state.json").read_bytes(), before)
+
+    def test_resume_reloads_state_after_global_lock_acquisition(self) -> None:
+        store, plan_id = self.prepare(["TASK-001", "TASK-002"])
+        developer = Developer(self.root); runner = self.project_runner(store, developer)
+        first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        original_enter = ProjectLock.__enter__
+        def inject_state(lock):
+            lease = original_enter(lock)
+            state = ProjectStateStore(first.directory).load()
+            state["active_task"] = "TASK-002"; state["active_workflow_id"] = "workflow-after-lock"; state["safe_step"] = "child_reserved"
+            ProjectStateStore(first.directory).save(state)
+            return lease
+        with patch.object(ProjectLock, "__enter__", inject_state):
+            with self.assertRaisesRegex(ValueError, "active child"):
+                runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=4)
+        self.assertEqual(developer.calls, ["TASK-001"])
 
 
 if __name__ == "__main__":

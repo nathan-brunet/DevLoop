@@ -127,6 +127,8 @@ def build_parser() -> argparse.ArgumentParser:
     project_run.add_argument("--plan",required=True); project_run.add_argument("--project",type=Path,required=True); project_run.add_argument("--test-preset",default=TestRunner.PYTHON_UNITTEST,choices=[TestRunner.PYTHON_UNITTEST]); project_run.add_argument("--test-backend",choices=["local","docker"],default="local"); project_run.add_argument("--docker-image"); project_run.add_argument("--allow-local-test-execution",action="store_true"); project_run.add_argument("--allow-docker-test-execution",action="store_true"); project_run.add_argument("--max-corrections",type=int,default=3); project_run.add_argument("--timeout",type=float,default=600.); project_run.add_argument("--test-timeout",type=float,default=300.); project_run.add_argument("--project-timeout",type=float,default=3600.); project_run.add_argument("--max-agent-calls",type=int); project_run.add_argument("--max-input-tokens",type=int); project_run.add_argument("--max-output-tokens",type=int)
     project_runs=subcommands.add_parser("project-runs",help="inspect persisted project runs")
     prsub=project_runs.add_subparsers(dest="project_runs_command",required=True); prsub.add_parser("list"); prshow=prsub.add_parser("show"); prshow.add_argument("run_id")
+    prstatus=prsub.add_parser("status",help="inspect a persisted Project Run without launching agents"); prstatus.add_argument("run_id")
+    prresume=prsub.add_parser("resume",help="resume a verified Project Run between tasks"); prresume.add_argument("run_id"); prresume.add_argument("--allow-local-test-execution",action="store_true"); prresume.add_argument("--allow-docker-test-execution",action="store_true"); prresume.add_argument("--max-agent-calls",type=int); prresume.add_argument("--max-input-tokens",type=int); prresume.add_argument("--max-output-tokens",type=int)
     return parser
 
 
@@ -143,6 +145,18 @@ def main(argv: list[str] | None = None) -> int:
             for d in sorted(root.glob("project-*"),reverse=True) if root.is_dir() else ():
                 report=load_json(d/"report.json") or {}; print(f"{d.name} | {report.get('plan_id','-')} | {report.get('status','-')} | tâches={len(report.get('completed',[]))}")
             return 0
+        if args.project_runs_command=="status":
+            inspector=ProjectOrchestrator(lambda manager,runs: None, project_runs_dir=root)
+            try: info=inspector.status(args.run_id)
+            except ValueError as exc: print(f"Project run introuvable : {exc}"); return 2
+            print(f"Project run : {info['run_id']}\nStatut : {info['status']}\nTâches terminées : {', '.join(info.get('completed',[])) or 'aucune'}\nTâche active : {info.get('active_task') or '-'}\nCheckpoint : {info.get('last_checkpoint') or '-'}\nWorkflow enfant : {info.get('active_workflow_id') or '-'}\nBudget : {info.get('budget') or '-'}\nÉtape sûre : {info.get('safe_step') or '-'}\nReprise : {'oui' if info.get('resume_eligible') else 'non'}{(' — '+str(info.get('resume_reason'))) if info.get('resume_reason') else ''}")
+            return 0
+        if args.project_runs_command=="resume":
+            def factory(manager,runs): return Orchestrator(DeveloperAgent(CodexClient()),ReviewerAgent(CodexClient()),TestRunner(),workspace_manager=manager,runs_dir=runs)
+            runner=ProjectOrchestrator(factory,project_runs_dir=root)
+            try: result=runner.resume(args.run_id,allow_local_test_execution=args.allow_local_test_execution,allow_docker_test_execution=args.allow_docker_test_execution,max_agent_calls=args.max_agent_calls,max_input_tokens=args.max_input_tokens,max_output_tokens=args.max_output_tokens)
+            except ValueError as exc: print(f"Reprise projet impossible : {exc}"); return 2
+            print(f"Project run : {result.run_id}\nStatut : {result.status}\nTâches réussies : {', '.join(result.completed_tasks) or 'aucune'}\nArtefacts : {result.directory}"); return 0 if result.status=="succeeded" else 1
         report=load_json(root/args.run_id/"report.json")
         if report is None: print("Project run introuvable."); return 2
         print(json.dumps(report,ensure_ascii=False,indent=2)); return 0

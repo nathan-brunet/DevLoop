@@ -79,6 +79,196 @@ class ProjectOrchestrator:
         with ProjectLock(self._locks_dir, config.project_dir) as lock:
             return self._run_locked(config, lock)
 
+    def resume(self, run_id: str, *, allow_local_test_execution: bool = False,
+               allow_docker_test_execution: bool = False, max_agent_calls: int | None = None,
+               max_input_tokens: int | None = None, max_output_tokens: int | None = None) -> ProjectRunResult:
+        """Resume only at a fully persisted boundary between project tasks."""
+        directory = (self._runs_dir / run_id).resolve()
+        if directory.parent != self._runs_dir.resolve() or not run_id.startswith("project-"):
+            raise ValueError("invalid project run identifier")
+        saved = _load_json(directory / "config.json")
+        project = Path(str(saved.get("project_dir", ""))).expanduser().resolve()
+        with ProjectLock(self._locks_dir, project) as lock:
+            # The lock closes the race between inspection and action: both the
+            # state and effective configuration are read again under the lease.
+            state = ProjectStateStore(directory).load()
+            saved = _load_json(directory / "config.json")
+            return self._resume_locked(directory, state, saved, lock, allow_local_test_execution,
+                                       allow_docker_test_execution, max_agent_calls, max_input_tokens, max_output_tokens)
+
+    def status(self, run_id: str) -> dict[str, object]:
+        """Read a project run without launching agents, tests, or Git mutations."""
+        directory = (self._runs_dir / run_id).resolve()
+        if directory.parent != self._runs_dir.resolve() or not run_id.startswith("project-"):
+            raise ValueError("invalid project run identifier")
+        try:
+            state = ProjectStateStore(directory).load()
+        except ValueError:
+            report = _load_json(directory / "report.json")
+            return {"run_id": run_id, "status": report.get("status", "unknown"), "completed": report.get("completed", []),
+                    "resume_eligible": False, "resume_reason": "durable project state is unavailable"}
+        tasks = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
+        completed = state.get("completed") if isinstance(state.get("completed"), list) else []
+        checkpoints = [tasks[item].get("checkpoint") for item in completed if isinstance(tasks.get(item), dict)]
+        eligible = (state.get("status") in {"budget_exhausted", "timed_out", "interrupted"} and
+                    state.get("safe_step") == "task_finalized" and state.get("active_task") is None and
+                    state.get("active_workflow_id") is None)
+        reason = None if eligible else "run is terminal, active, or not at a safe task boundary"
+        if eligible:
+            try:
+                saved = _load_json(directory / "config.json")
+                project = validate_git_target_project(Path(str(saved.get("project_dir", ""))), require_clean=True)
+                task_order, task_paths = _resume_task_paths(state)
+                if _sha256(self._plans.open(str(saved["plan_id"])).plan) != state.get("plan_fingerprint"):
+                    raise ValueError("project artifact fingerprint changed: plan")
+                fingerprints = state.get("task_fingerprints")
+                if not isinstance(fingerprints, dict) or any(_sha256(path) != fingerprints.get(str(path)) for path in task_paths.values()):
+                    raise ValueError("project artifact fingerprint changed: task document")
+                artifacts = state.get("protected_artifacts")
+                if not isinstance(artifacts, dict) or _changed_files(artifacts):
+                    raise ValueError("project artifact fingerprint changed")
+                workspace = _workspace_from_state(state, project)
+                verified_completed = _completed_tasks(state, task_order)
+                _verify_resume_workspace(state, workspace, verified_completed)
+                context = _load_json(directory / "context.json")
+                if _sha256(directory / "context.json") != state.get("context_sha256") or not _context_matches(context, verified_completed):
+                    raise ValueError("persistent context is incoherent")
+                self._restore_budget(state)
+            except (KeyError, ValueError, OSError) as exc:
+                eligible, reason = False, str(exc)
+        return {"run_id": run_id, "status": state.get("status", "unknown"), "completed": completed,
+                "active_task": state.get("active_task"), "active_workflow_id": state.get("active_workflow_id"),
+                "last_checkpoint": checkpoints[-1] if checkpoints else None, "budget": state.get("budget"),
+                "safe_step": state.get("safe_step"), "resume_eligible": eligible, "resume_reason": reason}
+
+    def _resume_locked(self, directory: Path, state: dict[str, object], saved: dict[str, object], lock: ProjectLock,
+                       allow_local: bool, allow_docker: bool, calls: int | None, inputs: int | None,
+                       outputs: int | None) -> ProjectRunResult:
+        if state.get("run_id") != directory.name:
+            raise ValueError("project state identifier does not match its directory")
+        if state.get("status") not in {"budget_exhausted", "timed_out", "interrupted"}:
+            raise ValueError("project run is not resumable")
+        if state.get("active_task") is not None or state.get("active_workflow_id") is not None:
+            raise ValueError("active child workflow requires reconciliation before project resume")
+        if state.get("safe_step") != "task_finalized":
+            raise ValueError("project run is not at a safe task boundary")
+        project = validate_git_target_project(Path(str(saved.get("project_dir", ""))), require_clean=True)
+        config = _resume_config(saved, allow_local, allow_docker, calls, inputs, outputs)
+        self._validate_authorization(config)
+        task_order, task_paths = _resume_task_paths(state)
+        if _sha256(self._plans.open(config.plan_id).plan) != state.get("plan_fingerprint"):
+            raise ValueError("project artifact fingerprint changed: plan")
+        expected_tasks = state.get("task_fingerprints")
+        if not isinstance(expected_tasks, dict) or any(_sha256(path) != expected_tasks.get(str(path)) for path in task_paths.values()):
+            raise ValueError("project artifact fingerprint changed: task document")
+        artifacts = state.get("protected_artifacts")
+        if not isinstance(artifacts, dict) or _changed_files(artifacts):
+            raise ValueError("project artifact fingerprint changed")
+        workspace = _workspace_from_state(state, project)
+        completed = _completed_tasks(state, task_order)
+        expected_head = _verify_resume_workspace(state, workspace, completed)
+        context = _load_json(directory / "context.json")
+        if _sha256(directory / "context.json") != state.get("context_sha256") or not _context_matches(context, completed):
+            raise ValueError("persistent context is incoherent")
+        budget = self._restore_budget(state, BudgetLimits(config.max_agent_calls, config.max_input_tokens, config.max_output_tokens))
+        started = time.monotonic() - _duration(state)
+        state["status"] = "running"; state["reason"] = None; state["terminal_status"] = None
+        history = state.get("resume_history")
+        state["resume_history"] = [*history, {"at": datetime.now(UTC).isoformat(), "from": state.get("safe_step"),
+                                               "limits": {"max_agent_calls": config.max_agent_calls,
+                                                          "max_input_tokens": config.max_input_tokens,
+                                                          "max_output_tokens": config.max_output_tokens}}] if isinstance(history, list) else []
+        ProjectStateStore(directory).save(state)
+        self._write(directory, "config.json", {**asdict(config), "project_dir": str(project)})
+        self._save(directory, state, "project_resumed", task=completed[-1] if completed else None)
+        try:
+            for task_id in task_order[len(completed):]:
+                task_path = task_paths[task_id]
+                self._verify_task_boundary(project, workspace, expected_head, state["initial_fingerprint"])
+                if reason := self._stop_reason(budget, started, config):
+                    return self._finish(directory, state, reason, reason, completed, workspace, budget, started)
+                reference_head = git_head(workspace.workspace_dir)
+                state["tasks"][task_id] = {"status": "running", "document": str(task_path), "reference_head": reference_head}
+                state["active_task"] = task_id; state["safe_step"] = "task_prepared"; ProjectStateStore(directory).save(state)
+                protected_tests = _test_snapshot(workspace.workspace_dir) if config.test_preset == "python-unittest" else {}
+                state["tasks"][task_id]["protected_tests"] = protected_tests
+                def child_created(workflow_id: str) -> None:
+                    state["active_workflow_id"] = workflow_id; state["safe_step"] = "child_reserved"; ProjectStateStore(directory).save(state)
+                result = self._run_task(config, project, task_path, workspace, budget, started, protected_tests,
+                                        artifacts, lock, render_context(context), child_created)
+                checkpoint = result.checkpoint.commit_hash if result.checkpoint else None
+                state["tasks"][task_id] = {"status": str(result.status), "document": str(task_path),
+                    "workflow_id": result.paths.run_dir.name, "reference_head": reference_head, "checkpoint": checkpoint,
+                    "protected_tests": protected_tests, "violations": []}
+                state["active_workflow_id"] = result.paths.run_dir.name; state["safe_step"] = "child_returned"; ProjectStateStore(directory).save(state)
+                self._record_usage(budget, result.paths.report)
+                state["budget"] = asdict(budget.snapshot())
+                state["agent_call_references"] = _merge_agent_references(state.get("agent_call_references"), _agent_references(result.paths.report, result.paths.run_dir.name))
+                ProjectStateStore(directory).save(state)
+                state["tasks"][task_id]["violations"] = _workflow_violations(result.paths.report)
+                if changed := _changed_files(artifacts):
+                    return self._artifact_failure(directory, state, task_id, changed, completed, workspace, budget, started)
+                if str(result.status) != "succeeded" or not checkpoint:
+                    status = str(result.status) if str(result.status) in {"budget_exhausted", "timed_out", "blocked", "interrupted"} else "failed"
+                    return self._finish(directory, state, status, result.reason, completed, workspace, budget, started)
+                self._verify_checkpoint(workspace, reference_head, checkpoint)
+                expected_head = checkpoint; state["expected_head"] = checkpoint; state["safe_step"] = "checkpoint_verified"; ProjectStateStore(directory).save(state)
+                add_completed(context, task_id, checkpoint, _load_json(result.paths.report)); save_context(directory, context)
+                state["context_sha256"] = _sha256(directory / "context.json"); completed.append(task_id); state["completed"] = completed
+                state["active_task"] = None; state["active_workflow_id"] = None; state["safe_step"] = "task_finalized"; ProjectStateStore(directory).save(state)
+        except KeyboardInterrupt:
+            return self._finish(directory, state, "interrupted", "interrupted by user", completed, workspace, budget, started)
+        except TimeoutError as exc:
+            return self._finish(directory, state, "timed_out", str(exc), completed, workspace, budget, started)
+        except (OSError, ValueError, RuntimeError) as exc:
+            return self._finish(directory, state, "failed", str(exc), completed, workspace, budget, started)
+        return self._finish(directory, state, "succeeded", "all tasks succeeded", completed, workspace, budget, started)
+
+    def _restore_budget(self, state: dict[str, object], limits: BudgetLimits | None = None) -> BudgetManager:
+        references = state.get("agent_call_references")
+        if not isinstance(references, list):
+            raise ValueError("project usage references are unavailable")
+        completed = state.get("completed")
+        tasks = state.get("tasks")
+        if not isinstance(completed, list) or not isinstance(tasks, dict):
+            raise ValueError("project usage references are incoherent")
+        expected: dict[str, tuple[str, str, dict[str, object]]] = {}
+        for task_id in completed:
+            item = tasks.get(task_id)
+            if not isinstance(task_id, str) or not isinstance(item, dict) or not isinstance(item.get("workflow_id"), str):
+                raise ValueError("completed workflow usage evidence is unavailable")
+            workflow_id = item["workflow_id"]
+            report = _load_json(self._runs_dir / "workflows" / workflow_id / "report.json")
+            steps = report.get("steps")
+            if not isinstance(steps, list):
+                raise ValueError("completed workflow usage evidence is incoherent")
+            for step in steps:
+                if not isinstance(step, dict) or step.get("stage") not in {"implementation", "correction", "review"}:
+                    continue
+                if not isinstance(step.get("logs"), str) or not isinstance(step.get("usage"), dict):
+                    raise ValueError("completed workflow usage evidence is incoherent")
+                key = f"{workflow_id}:{step['logs']}"
+                if key in expected:
+                    raise ValueError("completed workflow usage evidence is duplicated")
+                expected[key] = (workflow_id, str(step["stage"]), step["usage"])
+        budget = BudgetManager(limits or BudgetLimits())
+        seen: set[str] = set()
+        for reference in references:
+            if not isinstance(reference, dict) or not isinstance(reference.get("key"), str) or not isinstance(reference.get("agent_run"), str) or not isinstance(reference.get("workflow_id"), str) or not isinstance(reference.get("stage"), str) or not isinstance(reference.get("usage"), dict):
+                raise ValueError("project usage references are incoherent")
+            if reference["key"] in seen:
+                raise ValueError("project usage references are duplicated")
+            expected_row = expected.get(reference["key"])
+            if expected_row != (reference["workflow_id"], reference["stage"], reference["usage"]):
+                raise ValueError("project usage references do not match child reports")
+            budget.record(reference["key"], reference["stage"], reference["usage"])
+            seen.add(reference["key"])
+        if seen != set(expected):
+            raise ValueError("project usage references are incomplete")
+        if state.get("budget") != asdict(budget.snapshot()):
+            raise ValueError("project budget evidence is incoherent")
+        return budget
+
     def _run_locked(self, config: ProjectRunConfig, lock: ProjectLock) -> ProjectRunResult:
         self._validate_authorization(config)
         project = validate_git_target_project(config.project_dir, require_clean=True)
@@ -321,8 +511,121 @@ def _remaining(limit: int | None, used: int | None) -> int | None:
     return None if limit is None else max(0, limit - (used or 0))
 
 
+def _resume_config(saved: dict[str, object], allow_local: bool, allow_docker: bool, calls: int | None,
+                   inputs: int | None, outputs: int | None) -> ProjectRunConfig:
+    def increase(name: str, requested: int | None) -> int | None:
+        previous = saved.get(name)
+        if previous is not None and (isinstance(previous, bool) or not isinstance(previous, int)):
+            raise ValueError("persisted budget limit is invalid")
+        if requested is None:
+            return previous
+        if previous is None or requested <= previous:
+            raise ValueError("resume budget limits may only increase explicitly")
+        return requested
+    try:
+        return ProjectRunConfig(str(saved["plan_id"]), Path(str(saved["project_dir"])), str(saved["test_preset"]),
+            allow_local_test_execution=allow_local, test_backend=str(saved.get("test_backend", "local")),
+            docker_image=saved.get("docker_image") if isinstance(saved.get("docker_image"), str) else None,
+            allow_docker_test_execution=allow_docker, max_corrections=int(saved.get("max_corrections", 3)),
+            agent_timeout_seconds=float(saved.get("agent_timeout_seconds", 600.0)),
+            test_timeout_seconds=float(saved.get("test_timeout_seconds", 300.0)),
+            project_timeout_seconds=float(saved.get("project_timeout_seconds", 3600.0)),
+            max_agent_calls=increase("max_agent_calls", calls), max_input_tokens=increase("max_input_tokens", inputs),
+            max_output_tokens=increase("max_output_tokens", outputs))
+    except (KeyError, TypeError, ValueError) as exc:
+        if isinstance(exc, ValueError) and "increase" in str(exc):
+            raise
+        raise ValueError("persisted project configuration is invalid") from exc
+
+
+def _workspace_from_state(state: dict[str, object], project: Path) -> WorkspaceInfo:
+    value = state.get("workspace")
+    if not isinstance(value, dict):
+        raise ValueError("persisted project worktree is unavailable")
+    try:
+        workspace = WorkspaceInfo(str(value.get("id") or state.get("run_id")), project, Path(str(value["directory"])),
+                                  str(value["branch"]), str(value["base_commit"]))
+    except (KeyError, TypeError) as exc:
+        raise ValueError("persisted project worktree is invalid") from exc
+    if not workspace.workspace_dir.is_dir() or not (workspace.workspace_dir / ".git").exists():
+        raise ValueError("persisted project worktree is unavailable")
+    return workspace
+
+
+def _resume_task_paths(state: dict[str, object]) -> tuple[tuple[str, ...], dict[str, Path]]:
+    order = state.get("task_order")
+    fingerprints = state.get("task_fingerprints")
+    if not isinstance(order, list) or not order or not all(isinstance(item, str) for item in order) or len(set(order)) != len(order):
+        raise ValueError("persisted project task order is invalid")
+    if not isinstance(fingerprints, dict):
+        raise ValueError("persisted project task fingerprints are invalid")
+    paths: dict[str, Path] = {}
+    for task_id in order:
+        candidates = [Path(raw) for raw in fingerprints if isinstance(raw, str) and Path(raw).name == f"{task_id}.md"]
+        if len(candidates) != 1:
+            raise ValueError("persisted project task paths are invalid")
+        paths[task_id] = candidates[0]
+    return tuple(order), paths
+
+
+def _completed_tasks(state: dict[str, object], task_order: tuple[str, ...]) -> list[str]:
+    completed = state.get("completed")
+    if not isinstance(completed, list) or not all(isinstance(item, str) for item in completed):
+        raise ValueError("completed project tasks are invalid")
+    expected = list(task_order[:len(completed)])
+    if completed != expected:
+        raise ValueError("completed project tasks are not a valid prefix")
+    return list(completed)
+
+
+def _verify_resume_workspace(state: dict[str, object], workspace: WorkspaceInfo, completed: list[str]) -> str:
+    original = workspace.original_project_dir
+    if not isinstance(state.get("initial_fingerprint"), str) or project_fingerprint(original) != state["initial_fingerprint"]:
+        raise ValueError("original project changed outside the project run")
+    expected = state.get("initial_head")
+    if not isinstance(expected, str):
+        raise ValueError("persisted project HEAD is invalid")
+    tasks = state.get("tasks")
+    if not isinstance(tasks, dict):
+        raise ValueError("persisted project tasks are invalid")
+    for task_id in completed:
+        item = tasks.get(task_id)
+        if not isinstance(item, dict) or not isinstance(item.get("checkpoint"), str) or item.get("reference_head") != expected:
+            raise ValueError("project checkpoint chain is incoherent")
+        checkpoint = item["checkpoint"]
+        # Historic commits are no longer HEAD once later tasks succeeded; only
+        # existence and ancestry are meaningful for those checkpoints.
+        _git_text(workspace.workspace_dir, "cat-file", "-e", f"{checkpoint}^{{commit}}")
+        if _git_text(workspace.workspace_dir, "rev-parse", f"{checkpoint}^") != expected:
+            raise ValueError("project checkpoint chain is incoherent")
+        expected = item["checkpoint"]
+    if state.get("expected_head") != expected:
+        raise ValueError("persisted project HEAD does not match checkpoints")
+    ProjectOrchestrator._verify_task_boundary(original, workspace, expected, state["initial_fingerprint"])
+    return expected
+
+
+def _context_matches(context: dict[str, object], completed: list[str]) -> bool:
+    tasks = context.get("completed_tasks")
+    return isinstance(tasks, list) and [item.get("id") for item in tasks if isinstance(item, dict)] == completed and len(tasks) == len(completed)
+
+
+def _sha256(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise ValueError("persisted project evidence is unavailable") from exc
+
+
+def _duration(state: dict[str, object]) -> float:
+    value = state.get("duration_seconds", 0.0)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        raise ValueError("persisted project duration is invalid")
+    return float(value)
+
+
 def _workspace_json(workspace: WorkspaceInfo) -> dict[str, str]:
-    return {"directory": str(workspace.workspace_dir), "branch": workspace.workspace_branch, "base_commit": workspace.base_commit}
+    return {"id": workspace.workspace_id, "directory": str(workspace.workspace_dir), "branch": workspace.workspace_branch, "base_commit": workspace.base_commit}
 
 
 def _load_json(path: Path) -> dict[str, object]:

@@ -1,5 +1,7 @@
 # DevLoop conventions
 
+- La reprise d'un Project Run est autorisée uniquement entre deux tâches entièrement finalisées. Elle reprend le même worktree et les mêmes checkpoints après validation des empreintes, du contexte, de la chaîne Git et des usages cumulés ; une tâche enfant active ou un checkpoint non finalisé doit être refusé jusqu'à sa réconciliation explicite. Toute reprise exige une nouvelle autorisation du backend de tests et ne peut qu'augmenter explicitement les limites de budget.
+
 - Keep the project dependency-free: use only Python's standard library unless the scope changes explicitly.
 - Use typed public APIs and immutable dataclasses for data exchanged between modules.
 - Invoke Codex through `CodexClient`; never assemble a shell command or interpolate a prompt into one.

@@ -32,7 +32,11 @@ Les documents sont sous `plans/PLAN_ID/tasks/`, accompagnés d’un manifeste av
 python -m devloop project-run --plan PLAN_ID --project ../MyProject --test-backend docker --docker-image python:3.12-slim --allow-docker-test-execution
 python -m devloop project-runs list
 python -m devloop project-runs show PROJECT_RUN_ID
+python -m devloop project-runs status PROJECT_RUN_ID
+python -m devloop project-runs resume PROJECT_RUN_ID --allow-local-test-execution --max-agent-calls 12
 ```
+
+`project-runs status` est consultatif : il n'exécute ni agent, ni test, ni mutation Git. `project-runs resume` exige une nouvelle autorisation explicite du backend de tests et ne reprend qu'à une frontière durable entre tâches. Il vérifie le dépôt, le worktree, la branche, les empreintes du plan et des tâches, le contexte, les checkpoints et les preuves de budget. Seules des augmentations explicites de limites sont admises. Une tâche enfant active ou un checkpoint créé mais non finalisé reste refusé jusqu'à une réconciliation dédiée ; DevLoop ne nettoie, ne reset ni ne recrée jamais le worktree.
 
 Les rapports sont sous `project-runs/`. L’exécution refuse un plan altéré, obsolète, invalide ou bloqué, ainsi qu’une autorisation de tests absente. Elle ne parallélise pas les tâches et ne reprend pas automatiquement un projet interrompu.
 
