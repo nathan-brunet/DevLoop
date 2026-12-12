@@ -20,6 +20,7 @@ from .targets import validate_git_target_project
 from .test_runner import project_fingerprint
 from .workspace import WorkspaceInfo, WorkspaceManager
 from .project_context import add_completed, initial as initial_context, render as render_context, save as save_context
+from .project_state import ProjectStateStore
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,8 +86,16 @@ class ProjectOrchestrator:
         self._verify_plan_target(config.plan_id, project)
         protected_artifacts = self._project_artifacts(config.plan_id, project, generated)
         directory, state = self._create_run(config, project, generated, protected_artifacts)
+        project_state = ProjectStateStore(directory)
+        state["plan_fingerprint"] = hashlib.sha256(self._plans.open(config.plan_id).plan.read_bytes()).hexdigest()
+        state["task_fingerprints"] = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in generated.task_paths}
+        state["expected_head"] = state["initial_head"]
+        state["active_task"] = None; state["active_workflow_id"] = None; state["safe_step"] = "initialized"; state["resume_history"] = []
+        project_state.save(state)
         context = initial_context(config.plan_id, project, str(state["run_id"]), _load_json(self._plans.open(config.plan_id).plan))
         save_context(directory, context)
+        state["context_sha256"] = hashlib.sha256((directory / "context.json").read_bytes()).hexdigest()
+        project_state.save(state)
         budget = BudgetManager(BudgetLimits(config.max_agent_calls, config.max_input_tokens, config.max_output_tokens))
         started = time.monotonic()
         completed: list[str] = []
@@ -96,6 +105,7 @@ class ProjectOrchestrator:
             workspace = self._workspace_manager.create(project, workspace_id=str(state["run_id"]))
             expected_workspace_head = workspace.base_commit
             state["workspace"] = _workspace_json(workspace)
+            state["safe_step"] = "workspace_created"; project_state.save(state)
             self._save(directory, state, "workspace_created")
             for task_id, task_path in zip(generated.task_order, generated.task_paths):
                 self._verify_task_boundary(project, workspace, expected_workspace_head, state["initial_fingerprint"])
@@ -105,22 +115,34 @@ class ProjectOrchestrator:
                     return self._finish(directory, state, reason, reason, completed, workspace, budget, started)
                 reference_head = git_head(workspace.workspace_dir)
                 state["tasks"][task_id] = {"status": "running", "document": str(task_path), "reference_head": reference_head}
+                state["active_task"] = task_id; state["safe_step"] = "task_prepared"; project_state.save(state)
                 self._save(directory, state, "task_started", task=task_id)
                 protected_tests = _test_snapshot(workspace.workspace_dir) if config.test_preset == "python-unittest" else {}
                 state["tasks"][task_id]["protected_tests"] = protected_tests
                 self._save(directory, state, "task_protection_snapshot", task=task_id,
                            protected_tests=sorted(protected_tests))
+                def child_created(workflow_id: str) -> None:
+                    state["active_workflow_id"] = workflow_id
+                    state["safe_step"] = "child_reserved"
+                    project_state.save(state)
                 result = self._run_task(config, project, task_path, workspace, budget, started,
-                                        protected_tests, protected_artifacts, lock, render_context(context))
+                                        protected_tests, protected_artifacts, lock, render_context(context), child_created)
                 checkpoint = result.checkpoint.commit_hash if result.checkpoint else None
                 state["tasks"][task_id] = {"status": str(result.status), "document": str(task_path),
                     "workflow_id": result.paths.run_dir.name, "reference_head": reference_head, "checkpoint": checkpoint,
                     "protected_tests": protected_tests, "violations": []}
+                state["active_workflow_id"] = result.paths.run_dir.name; state["safe_step"] = "child_returned"; project_state.save(state)
                 self._save(directory, state, "workflow_identified", task=task_id, workflow_id=result.paths.run_dir.name)
-                state["tasks"][task_id]["violations"] = _workflow_violations(result.paths.report)
                 self._record_usage(budget, result.paths.report)
                 state["budget"] = asdict(budget.snapshot())
+                state["agent_call_references"] = _merge_agent_references(
+                    state.get("agent_call_references"),
+                    _agent_references(result.paths.report, result.paths.run_dir.name))
+                # Usage and its durable identities are evidence from an already
+                # returned child; preserve it before later integrity checks.
+                project_state.save(state)
                 self._save(directory, state, "task_usage_recorded", task=task_id, budget=state["budget"])
+                state["tasks"][task_id]["violations"] = _workflow_violations(result.paths.report)
                 if changed := _changed_files(protected_artifacts):
                     return self._artifact_failure(directory, state, task_id, changed, completed, workspace, budget, started)
                 if str(result.status) != "succeeded" or not checkpoint:
@@ -128,10 +150,13 @@ class ProjectOrchestrator:
                     return self._finish(directory, state, status, result.reason, completed, workspace, budget, started)
                 self._verify_checkpoint(workspace, reference_head, checkpoint)
                 expected_workspace_head = checkpoint
-                completed.append(task_id)
+                state["expected_head"] = checkpoint; state["safe_step"] = "checkpoint_verified"; project_state.save(state)
                 add_completed(context, task_id, checkpoint, _load_json(result.paths.report))
                 save_context(directory, context)
+                state["context_sha256"] = hashlib.sha256((directory / "context.json").read_bytes()).hexdigest(); project_state.save(state)
+                completed.append(task_id)
                 state["completed"] = completed
+                state["active_task"] = None; state["active_workflow_id"] = None; state["safe_step"] = "task_finalized"; project_state.save(state)
                 self._save(directory, state, "task_finished", task=task_id, checkpoint=checkpoint)
         except KeyboardInterrupt:
             return self._finish(directory, state, "interrupted", "interrupted by user", completed, workspace, budget, started)
@@ -164,7 +189,7 @@ class ProjectOrchestrator:
 
     def _run_task(self, config: ProjectRunConfig, project: Path, task: Path, workspace: WorkspaceInfo,
                   budget: BudgetManager, started: float, protected_tests: dict[str, str],
-                  protected_artifacts: dict[str, str], lock: ProjectLock, shared_context: str) -> OrchestratorResult:
+                  protected_artifacts: dict[str, str], lock: ProjectLock, shared_context: str, on_workflow_created) -> OrchestratorResult:
         remaining_time = config.project_timeout_seconds - (time.monotonic() - started)
         if remaining_time <= 0:
             raise TimeoutError("project deadline reached before child workflow")
@@ -188,6 +213,7 @@ class ProjectOrchestrator:
             shared_context=shared_context,
             parent_lock=lock,
             lock_is_inherited=True,
+            on_workflow_created=on_workflow_created,
             max_agent_calls=_remaining(config.max_agent_calls, used.agent_calls),
             max_input_tokens=_remaining(config.max_input_tokens, used.input_tokens),
             max_output_tokens=_remaining(config.max_output_tokens, used.output_tokens)))
@@ -219,7 +245,7 @@ class ProjectOrchestrator:
         state: dict[str, object] = {"run_id": run_id, "plan_id": config.plan_id, "status": "running",
             "initial_head": git_head(project), "initial_fingerprint": project_fingerprint(project),
             "task_order": list(generated.task_order), "tasks": {}, "completed": [], "reason": None, "workspace": None,
-            "protected_artifacts": protected_artifacts, "violations": []}
+            "protected_artifacts": protected_artifacts, "violations": [], "agent_call_references": []}
         self._write(directory, "config.json", {**asdict(config), "project_dir": str(project)})
         self._write(directory, "state.json", state)
         (directory / "events.jsonl").write_text("", encoding="utf-8")
@@ -274,6 +300,7 @@ class ProjectOrchestrator:
                 started: float) -> ProjectRunResult:
         state.update({"status": status, "reason": reason, "completed": completed, "budget": asdict(budget.snapshot()),
                       "duration_seconds": time.monotonic() - started})
+        state["terminal_status"] = status; ProjectStateStore(directory).save(state)
         self._save(directory, state, "finished", reason=reason)
         self._write(directory, "report.json", state)
         return ProjectRunResult(str(state["run_id"]), status, reason, directory, tuple(completed), workspace)
@@ -344,6 +371,27 @@ def _workflow_violations(report_path: Path) -> list[str]:
     report = _load_json(report_path)
     value = report.get("protected_files_modified", [])
     return list(value) if isinstance(value, list) and all(isinstance(item, str) for item in value) else []
+
+
+def _agent_references(report_path: Path, workflow_id: str) -> list[dict[str, object]]:
+    report = _load_json(report_path); steps = report.get("steps", [])
+    if not isinstance(steps, list): return []
+    return [{"key": f"{workflow_id}:{step['logs']}", "agent_run": step["logs"],
+             "stage": step.get("stage"), "usage": step.get("usage"), "workflow_id": workflow_id}
+            for step in steps if isinstance(step, dict) and step.get("stage") in {"implementation", "correction", "review"}
+            and isinstance(step.get("logs"), str)]
+
+
+def _merge_agent_references(existing: object, additions: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Keep append-only, stable call evidence across child workflows."""
+    merged = [item for item in existing if isinstance(item, dict)] if isinstance(existing, list) else []
+    keys = {item.get("key") for item in merged if isinstance(item.get("key"), str)}
+    for item in additions:
+        key = item["key"]
+        if key not in keys:
+            merged.append(item)
+            keys.add(key)
+    return merged
 
 
 def _git_text(project: Path, *arguments: str) -> str:

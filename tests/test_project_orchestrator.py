@@ -13,6 +13,7 @@ from devloop.models import CodexRunResult, CodexUsage, RunPaths, RunStatus
 from devloop.orchestrator import Orchestrator, ProjectLock
 from devloop.planning import PlanStore, load_specification, plan_from_json, plan_json, validate_plan, validation_json
 from devloop.project_orchestrator import ProjectOrchestrator, ProjectRunConfig, SharedWorkspaceManager, _remaining
+from devloop.project_state import ProjectStateStore
 from devloop.task_generator import TaskGenerator
 from devloop.test_runner import TestReport, TestRunPaths, TestStatus, project_fingerprint
 from devloop.workspace import WorkspaceManager
@@ -418,6 +419,61 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
         self.assertEqual(task["files"],["feature_1.py"])
         self.assertEqual((task["tests"],task["review"]),("passed","approved"))
         self.assertEqual(context["open_recommendations"],[])
+
+    def test_project_state_identifies_child_before_developer_intervention(self) -> None:
+        class StateAwareDeveloper(Developer):
+            def implement(inner, task, project_dir, **kwargs):
+                state_paths = list((inner.root / "project-runs").glob("*/project-state.json"))
+                self.assertEqual(len(state_paths), 1)
+                state = ProjectStateStore(state_paths[0].parent).load()
+                self.assertEqual(state["active_task"], task.identifier)
+                self.assertTrue(state["active_workflow_id"])
+                self.assertEqual(state["safe_step"], "child_reserved")
+                return super(StateAwareDeveloper, inner).implement(task, project_dir, **kwargs)
+
+        result, _ = self.execute(["TASK-001"], developer_obj=StateAwareDeveloper(self.root))
+        self.assertEqual(result.status, "succeeded")
+
+    def test_project_state_accumulates_call_references_checkpoints_and_fingerprints(self) -> None:
+        result, _ = self.execute(["TASK-001", "TASK-002", "TASK-003"])
+        state = ProjectStateStore(result.directory).load()
+        references = state["agent_call_references"]
+        self.assertEqual(result.status, "succeeded")
+        self.assertEqual(len(references), 6)
+        self.assertEqual(len({reference["key"] for reference in references}), 6)
+        self.assertEqual(len({reference["workflow_id"] for reference in references}), 3)
+        self.assertEqual(len(state["completed"]), 3)
+        self.assertTrue(all(state["tasks"][task_id]["checkpoint"] for task_id in state["completed"]))
+        self.assertTrue(state["plan_fingerprint"])
+        self.assertEqual(len(state["task_fingerprints"]), 3)
+        self.assertTrue(state["context_sha256"])
+
+    def test_project_state_keeps_active_child_after_developer_interruption(self) -> None:
+        class InterruptedDeveloper(Developer):
+            def implement(inner, task, project_dir, **kwargs):
+                inner.calls.append(task.identifier)
+                raise KeyboardInterrupt
+
+        result, developer = self.execute(["TASK-001", "TASK-002"], developer_obj=InterruptedDeveloper(self.root))
+        state = ProjectStateStore(result.directory).load()
+        self.assertEqual((result.status, developer.calls), ("interrupted", ["TASK-001"]))
+        self.assertEqual(state["active_task"], "TASK-001")
+        self.assertTrue(state["active_workflow_id"])
+        self.assertEqual(state["safe_step"], "child_returned")
+        self.assertEqual(state["completed"], [])
+
+    def test_project_state_keeps_checkpoint_reconciliation_evidence_before_context_finalization(self) -> None:
+        with patch("devloop.project_orchestrator.add_completed", side_effect=KeyboardInterrupt):
+            result, _ = self.execute(["TASK-001", "TASK-002"])
+        state = ProjectStateStore(result.directory).load()
+        task = state["tasks"]["TASK-001"]
+        self.assertEqual(result.status, "interrupted")
+        self.assertEqual(state["safe_step"], "checkpoint_verified")
+        self.assertEqual(state["active_task"], "TASK-001")
+        self.assertTrue(state["active_workflow_id"])
+        self.assertTrue(task["checkpoint"])
+        self.assertEqual(state["expected_head"], task["checkpoint"])
+        self.assertEqual(state["completed"], [])
 
 
 if __name__ == "__main__":

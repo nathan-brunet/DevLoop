@@ -83,6 +83,7 @@ class OrchestratorConfig:
     protected_test_files: tuple[tuple[str, str], ...] = ()
     protected_artifacts: tuple[tuple[str, str], ...] = ()
     shared_context: str | None = None
+    on_workflow_created: Callable[[str], None] | None = None
     parent_lock: "ProjectLock | None" = None
     lock_is_inherited: bool = False
 
@@ -219,6 +220,10 @@ class Orchestrator:
         store = RunStateStore(self._runs_dir, task_text, _config_json(config, original_project, None))
         store.update_config({**_config_json(config, original_project, None), "workflow_id": store.paths.run_dir.name,
                              "created_at": datetime.now(UTC).isoformat()})
+        # A project parent persists this identifier before the child is allowed
+        # to touch its shared worktree.  Failure is deliberately fatal here.
+        if config.on_workflow_created is not None:
+            config.on_workflow_created(store.paths.run_dir.name)
         workspace: WorkspaceInfo | None = None
         project = original_project
         task_path = task_source
