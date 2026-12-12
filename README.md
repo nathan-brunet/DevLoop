@@ -40,6 +40,8 @@ python -m devloop project-runs resume PROJECT_RUN_ID --allow-local-test-executio
 
 Lorsqu'un workflow enfant s'est arrêté après une étape V0.2 sûre (par exemple après Developer avant Reviewer), `project-runs resume` peut le reprendre sous le verrou global du projet. Le même workflow enfant, le même worktree et son contexte historique sont conservés. Une interruption pendant Developer, ou un checkpoint enfant créé mais non finalisé par le parent, reste explicitement refusé. La commande `status` distingue l'éligibilité du Project Run de celle de son enfant actif.
 
+Si un checkpoint enfant a été créé mais que le parent a été interrompu avant sa finalisation, `project-runs resume` le réconcilie sans relancer d’agent ni créer un second commit. DevLoop exige les preuves persistées de test, revue approuvée, empreinte, branche, parent Git et HEAD ; le contexte et les usages sont alors finalisés de manière idempotente. `status` distingue cette réconciliation de la reprise d’un enfant.
+
 Les rapports sont sous `project-runs/`. L’exécution refuse un plan altéré, obsolète, invalide ou bloqué, ainsi qu’une autorisation de tests absente. Elle ne parallélise pas les tâches et ne reprend pas automatiquement un projet interrompu.
 
 Le budget et l’échéance sont globaux : avant chaque tâche, DevLoop transmet au workflow V0.2 les appels et tokens restants ainsi que le temps restant. Chaque tâche utilise le même worktree et doit produire un checkpoint; son commit de référence est enregistré séparément du commit initial.

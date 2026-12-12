@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import subprocess
 import tempfile
 import unittest
@@ -735,6 +736,166 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
         self.assertIn("TASK-001", reviewer.contexts[-1])
         state = ProjectStateStore(first.directory).load()
         self.assertNotIn("TASK-002", state["completed"])
+
+    def test_reconciles_child_checkpoint_lost_before_parent_receives_result(self) -> None:
+        class LostResult(Orchestrator):
+            def __init__(inner, *args, **kwargs): super().__init__(*args, **kwargs); inner.lost = False
+            def run(inner, config):
+                result = super(LostResult, inner).run(config)
+                if config.task_path.name == "TASK-001.md" and not inner.lost:
+                    inner.lost = True; raise KeyboardInterrupt
+                return result
+        store, plan_id = self.prepare(["TASK-001", "TASK-002"])
+        developer = Developer(self.root); runner = self.project_runner(store, developer, orchestrator_type=LostResult)
+        first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=4))
+        resumed = runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=6)
+        state = ProjectStateStore(first.directory).load()
+        self.assertEqual((first.status, resumed.status), ("interrupted", "succeeded"))
+        self.assertEqual(developer.calls, ["TASK-001", "TASK-002"])
+        self.assertEqual(state["completed"], ["TASK-001", "TASK-002"])
+
+    def test_reconciles_checkpoint_verified_before_context_save(self) -> None:
+        store, plan_id = self.prepare(["TASK-001", "TASK-002"])
+        developer = Developer(self.root); runner = self.project_runner(store, developer)
+        with patch("devloop.project_orchestrator.add_completed", side_effect=KeyboardInterrupt):
+            first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=4))
+        resumed = runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=6)
+        self.assertEqual((first.status, resumed.status), ("interrupted", "succeeded"))
+        self.assertEqual(developer.calls, ["TASK-001", "TASK-002"])
+
+    def test_reconciliation_does_not_duplicate_context_saved_before_parent_finalization(self) -> None:
+        store, plan_id = self.prepare(["TASK-001", "TASK-002"])
+        developer = Developer(self.root); runner = self.project_runner(store, developer)
+        original = __import__("devloop.project_orchestrator", fromlist=["save_context"]).save_context
+        def interrupt_after_save(directory, context):
+            original(directory, context)
+            if context.get("completed_tasks"): raise KeyboardInterrupt
+        with patch("devloop.project_orchestrator.save_context", side_effect=interrupt_after_save):
+            first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=4))
+        resumed = runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=6)
+        context = json.loads((first.directory / "context.json").read_text(encoding="utf-8"))
+        self.assertEqual(resumed.status, "succeeded")
+        self.assertEqual([item["id"] for item in context["completed_tasks"]], ["TASK-001", "TASK-002"])
+        self.assertEqual(developer.calls, ["TASK-001", "TASK-002"])
+
+    def test_reconciliation_refuses_incoherent_child_checkpoint(self) -> None:
+        class LostResult(Orchestrator):
+            def run(inner, config):
+                result = super(LostResult, inner).run(config)
+                if config.task_path.name == "TASK-001.md": raise KeyboardInterrupt
+                return result
+        store, plan_id = self.prepare(["TASK-001"])
+        developer = Developer(self.root); runner = self.project_runner(store, developer, orchestrator_type=LostResult)
+        first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        subprocess.run(["git", "-C", str(first.workspace.workspace_dir), "commit", "--allow-empty", "-m", "outside"], check=True, capture_output=True)
+        with self.assertRaisesRegex(ValueError, "checkpoint"):
+            runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=4)
+        self.assertEqual(developer.calls, ["TASK-001"])
+
+    def test_checkpoint_reconciliation_is_idempotent_across_second_interruption(self) -> None:
+        class LostFirstResult(Orchestrator):
+            def __init__(inner, *args, **kwargs): super().__init__(*args, **kwargs); inner.lost = False
+            def run(inner, config):
+                result = super(LostFirstResult, inner).run(config)
+                if config.task_path.name == "TASK-001.md" and not inner.lost:
+                    inner.lost = True; raise KeyboardInterrupt
+                return result
+        class InterruptSecondReviewer(Reviewer):
+            def __init__(inner, root): super().__init__(root); inner.once = False
+            def review(inner, task, project_dir, **kwargs):
+                if task.identifier == "TASK-002" and not inner.once:
+                    inner.once = True; inner.calls.append(task.identifier); raise KeyboardInterrupt
+                return super(InterruptSecondReviewer, inner).review(task, project_dir, **kwargs)
+        store, plan_id = self.prepare(["TASK-001", "TASK-002"])
+        developer, reviewer = Developer(self.root), InterruptSecondReviewer(self.root)
+        runner = self.project_runner(store, developer, reviewer, orchestrator_type=LostFirstResult)
+        first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=6))
+        second = runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=8)
+        final = runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=10)
+        state = ProjectStateStore(first.directory).load()
+        self.assertEqual((first.status, second.status, final.status), ("interrupted", "interrupted", "succeeded"))
+        self.assertEqual(developer.calls, ["TASK-001", "TASK-002"])
+        self.assertEqual(len(state["agent_call_references"]), 4)
+        self.assertEqual(state["budget"]["agent_calls"], 4)
+
+    def test_checkpoint_reconciliation_refuses_altered_context(self) -> None:
+        class LostResult(Orchestrator):
+            def run(inner, config):
+                result = super(LostResult, inner).run(config)
+                raise KeyboardInterrupt
+        store, plan_id = self.prepare(["TASK-001"])
+        developer = Developer(self.root); runner = self.project_runner(store, developer, orchestrator_type=LostResult)
+        first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        context_path = first.directory / "context.json"
+        context = json.loads(context_path.read_text(encoding="utf-8"))
+        context["summary"] = "externally altered historical context"
+        context_path.write_text(json.dumps(context), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "context"):
+            runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=4)
+        self.assertEqual(developer.calls, ["TASK-001"])
+
+    def test_checkpoint_reconciliation_checks_actual_worktree_fingerprint(self) -> None:
+        class LostResult(Orchestrator):
+            def run(inner, config):
+                result = super(LostResult, inner).run(config)
+                raise KeyboardInterrupt
+        store, plan_id = self.prepare(["TASK-001"])
+        developer = Developer(self.root); runner = self.project_runner(store, developer, orchestrator_type=LostResult)
+        first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        state = ProjectStateStore(first.directory).load()
+        report_path = self.root / "project-runs" / "workflows" / state["active_workflow_id"] / "report.json"
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        report["final_fingerprint"] = report["checkpoint"]["approved_fingerprint"] = "forged-fingerprint"
+        report_path.write_text(json.dumps(report), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "fingerprint"):
+            runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=4)
+        self.assertEqual(developer.calls, ["TASK-001"])
+
+    def test_reconciles_child_returned_checkpoint_without_agents_or_commit(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        developer = Developer(self.root); runner = self.project_runner(store, developer)
+        with patch.object(ProjectOrchestrator, "_record_usage", side_effect=KeyboardInterrupt):
+            first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        state = ProjectStateStore(first.directory).load()
+        self.assertEqual(state["safe_step"], "child_returned")
+        self.assertEqual(hashlib.sha256((first.directory / "context.json").read_bytes()).hexdigest(), state["context_sha256"])
+        checkpoint = state["tasks"]["TASK-001"]["checkpoint"]
+        resumed = runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=4)
+        self.assertEqual((first.status, resumed.status), ("interrupted", "succeeded"))
+        self.assertEqual(developer.calls, ["TASK-001"])
+        head = subprocess.run(["git", "-C", str(first.workspace.workspace_dir), "rev-parse", "HEAD"],
+                              text=True, encoding="utf-8", capture_output=True, check=True).stdout.strip()
+        self.assertEqual(head, checkpoint)
+
+    def test_status_and_resume_share_reconciliation_validation_without_writes(self) -> None:
+        class LostResult(Orchestrator):
+            def run(inner, config):
+                result = super(LostResult, inner).run(config)
+                raise KeyboardInterrupt
+        for kind in ("context", "budget", "artifact", "checkpoint"):
+            with self.subTest(kind=kind):
+                store, plan_id = self.prepare(["TASK-001"])
+                developer = Developer(self.root); runner = self.project_runner(store, developer, orchestrator_type=LostResult)
+                first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+                state = ProjectStateStore(first.directory).load()
+                if kind == "context":
+                    (first.directory / "context.json").write_text('{"completed_tasks":[]}', encoding="utf-8")
+                elif kind == "budget":
+                    state["budget"]["agent_calls"] = 99; ProjectStateStore(first.directory).save(state)
+                elif kind == "artifact":
+                    self.plan_paths.plan.write_text("altered", encoding="utf-8")
+                else:
+                    report_path = self.root / "project-runs" / "workflows" / state["active_workflow_id"] / "report.json"
+                    report = json.loads(report_path.read_text(encoding="utf-8")); report["checkpoint"]["parent_commit"] = "bad"
+                    report_path.write_text(json.dumps(report), encoding="utf-8")
+                before = {path.name: path.read_bytes() for path in first.directory.iterdir() if path.is_file()}
+                status = runner.status(first.run_id)
+                after = {path.name: path.read_bytes() for path in first.directory.iterdir() if path.is_file()}
+                self.assertFalse(status["checkpoint_reconciliation_eligible"])
+                self.assertEqual(before, after)
+                with self.assertRaises(ValueError):
+                    runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=4)
+                self.assertEqual(developer.calls, ["TASK-001"])
 
 
 if __name__ == "__main__":

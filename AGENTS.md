@@ -2,6 +2,7 @@
 
 - La reprise d'un Project Run est autorisée uniquement entre deux tâches entièrement finalisées. Elle reprend le même worktree et les mêmes checkpoints après validation des empreintes, du contexte, de la chaîne Git et des usages cumulés ; une tâche enfant active ou un checkpoint non finalisé doit être refusé jusqu'à sa réconciliation explicite. Toute reprise exige une nouvelle autorisation du backend de tests et ne peut qu'augmenter explicitement les limites de budget.
 - Le Project Orchestrator peut reprendre lui-même un workflow enfant à une étape V0.2 sûre sous son verrou global déjà acquis. Cette voie interne conserve l'interdiction de reprise publique directe d'un enfant, réconcilie les usages déjà persistés sans double comptage et refuse les interruptions Developer ambiguës ainsi que les checkpoints enfants non finalisés.
+- Un checkpoint enfant créé mais non finalisé par le parent peut être réconcilié uniquement si les preuves persistées établissent sans ambiguïté son test indépendant, sa revue approuvée, son empreinte, son parent Git, sa branche et son HEAD. Cette finalisation est idempotente, ne relance aucun agent et ne crée aucun nouveau checkpoint ; toute preuve incomplète ou incohérente doit être refusée.
 
 - Keep the project dependency-free: use only Python's standard library unless the scope changes explicitly.
 - Use typed public APIs and immutable dataclasses for data exchanged between modules.
