@@ -1,6 +1,7 @@
 """DevLoop: a small, safe foundation for Codex CLI orchestration."""
 
-from .agents import DeveloperAgent, DeveloperReport, DeveloperRun, ReviewerAgent, ReviewerReport, ReviewerRun
+from .agents import DeveloperAgent, DeveloperReport, DeveloperRun, ReviewerAgent, ReviewerReport, ReviewerRun, PlannerAgent, PlannerRun
+from .planning import DevelopmentPlan, PlanTask, PlanRequirement, PlanStatus, PlanValidation, ProjectSpecification, load_specification, validate_plan
 from .codex_client import CodexClient
 from .checkpoints import CheckpointManager, CheckpointReport, CheckpointStatus
 from .budget import BudgetLimits, BudgetManager, BudgetSnapshot
@@ -27,6 +28,7 @@ __all__ = [
     "ReviewerAgent",
     "ReviewerReport",
     "ReviewerRun",
+    "PlannerAgent", "PlannerRun", "DevelopmentPlan", "PlanTask", "PlanRequirement", "PlanStatus", "PlanValidation", "ProjectSpecification", "load_specification", "validate_plan",
     "DevelopmentTask",
     "AcceptanceCriterion",
     "RunStatus",

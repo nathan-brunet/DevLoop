@@ -1,5 +1,20 @@
 # DevLoop
 
+## Planification de projet (V0.3)
+
+`plan` produit un plan structuré, persistant et non exécutable depuis un cahier des charges Markdown. Le Planner est en lecture seule : il ne lance ni code, ni tests, ni Docker, et ne modifie ni le dépôt ni la spécification.
+
+```powershell
+python -m devloop plan --project ../MyProject --spec ../MyProject/PROJECT.md --planner-model <modele> --timeout 300
+python -m devloop plans list
+python -m devloop plans show PLAN_ID
+python -m devloop plans validate PLAN_ID
+```
+
+Les plans sont conservés dans `plans/PLAN_ID/`, hors de la cible, avec la spécification originale, empreintes, configuration, plan, validation et rapport. Les commandes `plans` sont consultatives et ne lancent aucun agent. La validation est structurelle (identifiants, dépendances, cycles, couverture et ordre topologique) ; elle ne garantit pas la qualité architecturale. La sandbox `read-only` réduit les écritures mais ne remplace pas une isolation absolue.
+
+Le Planner prend les décisions courantes, simples et réversibles, en privilégiant les conventions existantes et les documente comme décisions ou hypothèses. Il réserve un blocage aux contradictions, informations indispensables indéductibles, choix majeurs, autorisations absentes ou risques sérieux. Chaque tâche doit être validable indépendamment par le moteur V0.2 et intégrer ses propres tests ; avec `python-unittest`, elle doit prévoir `python -B -m unittest discover -s tests -v`.
+
 ## Developer Agent
 
 Le premier agent implémente une tâche dans un dépôt Git cible distinct, explicitement fourni et propre. Il utilise `workspace-write`, l’approbation Codex `never`, conserve ses logs dans `runs/` de DevLoop (jamais dans le dépôt cible) et demande à Codex un rapport JSON strict. Le statut `implemented` est déclaratif : il ne remplace pas une revue indépendante.
