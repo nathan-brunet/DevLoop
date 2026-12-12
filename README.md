@@ -214,6 +214,20 @@ Un ancien échec précisément identifié comme `saved correction problems are u
 
 La version locale de Codex expose `model_reasoning_effort` via `--config`. DevLoop accepte donc `--developer-effort` et `--reviewer-effort` sans imposer de niveau prédéfini ; fournissez uniquement une valeur supportée par votre Codex local.
 
+### Profils de projets locaux
+
+Copiez `devloop.example.toml` vers `devloop.toml` : ce dernier est ignoré par Git. Les chemins de dépôt sont relatifs au TOML et les tâches relatives au dépôt du profil.
+
+```powershell
+python -m devloop projects list
+python -m devloop projects show playground
+python -m devloop projects validate playground
+python -m devloop run --profile playground --allow-local-test-execution
+python -m devloop run --profile playground --task OTHER_TASK.md --max-agent-calls 5 --allow-local-test-execution
+```
+
+Les arguments CLI explicites priment sur le profil, puis sur les valeurs par défaut. Un profil ne peut jamais autoriser l’exécution locale des tests : `--allow-local-test-execution` reste obligatoire. `--profile` et `--project` sont incompatibles afin d’éviter une cible ambiguë.
+
 ## Smoke tests manuels
 
 Les smoke tests effectuent volontairement une vraie invocation Codex et ne font pas partie des tests unitaires :

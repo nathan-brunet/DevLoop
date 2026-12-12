@@ -68,6 +68,8 @@ class OrchestratorConfig:
     max_agent_calls: int | None = None
     max_input_tokens: int | None = None
     max_output_tokens: int | None = None
+    profile_name: str | None = None
+    profile_source: str | None = None
 
     def __post_init__(self) -> None:
         if self.max_corrections < 0 or self.agent_timeout_seconds <= 0 or self.test_timeout_seconds <= 0 or self.run_timeout_seconds <= 0:
@@ -745,7 +747,8 @@ def _config_json(config: OrchestratorConfig, original_project: Path, workspace: 
             "developer_model": config.developer_model, "reviewer_model": config.reviewer_model, "mode": config.mode,
             "developer_effort": config.developer_effort, "reviewer_effort": config.reviewer_effort,
             "checkpoint": config.checkpoint, "max_agent_calls": config.max_agent_calls,
-            "max_input_tokens": config.max_input_tokens, "max_output_tokens": config.max_output_tokens}
+            "max_input_tokens": config.max_input_tokens, "max_output_tokens": config.max_output_tokens,
+            "profile_name": config.profile_name, "profile_source": config.profile_source}
 
 
 def _config_from_persistence(value: dict[str, object], allow_local_test_execution: bool) -> OrchestratorConfig:

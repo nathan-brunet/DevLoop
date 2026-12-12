@@ -15,6 +15,7 @@ from .resume import ResumeManager
 from .tasks import load_task
 from .test_runner import TestRunner
 from .workflow_reports import list_workflows, load_json
+from .project_config import default_path, load_profiles, profile
 
 SMOKE_PROMPT = "Reply with exactly DEVLOOP_OK and no other text."
 SMOKE_JSON_SCHEMA = {
@@ -63,17 +64,20 @@ def build_parser() -> argparse.ArgumentParser:
     review.add_argument("--allow-local-test-execution", action="store_true", help="explicitly run trusted local test code")
     review.add_argument("--model", help="optional Codex model override")
     run = subcommands.add_parser("run", help="develop, test, review and correct a task autonomously")
-    run.add_argument("--project", type=Path, required=True, help="clean Git project to modify")
-    run.add_argument("--task", type=Path, required=True, help="original Markdown task file")
-    run.add_argument("--mode", choices=["develop", "repair"], default="develop")
-    run.add_argument("--workspace", choices=["direct", "worktree"], default="direct")
-    run.add_argument("--checkpoint", action="store_true", help="commit an approved worktree checkpoint")
-    run.add_argument("--test-preset", choices=[TestRunner.PYTHON_UNITTEST], required=True)
+    run.add_argument("--profile")
+    run.add_argument("--config", type=Path)
+    run.add_argument("--project", type=Path, help="clean Git project to modify")
+    run.add_argument("--task", type=Path, help="original Markdown task file")
+    run.add_argument("--mode", choices=["develop", "repair"], default=None)
+    run.add_argument("--workspace", choices=["direct", "worktree"], default=None)
+    run.add_argument("--checkpoint", action="store_true", default=None, help="commit an approved worktree checkpoint")
+    run.add_argument("--no-checkpoint", action="store_false", dest="checkpoint", help="disable a profile checkpoint")
+    run.add_argument("--test-preset", choices=[TestRunner.PYTHON_UNITTEST])
     run.add_argument("--allow-local-test-execution", action="store_true")
-    run.add_argument("--max-corrections", type=int, default=3)
-    run.add_argument("--timeout", type=float, default=600.0, help="agent timeout in seconds")
-    run.add_argument("--test-timeout", type=float, default=300.0)
-    run.add_argument("--run-timeout", type=float, default=1800.0)
+    run.add_argument("--max-corrections", type=int)
+    run.add_argument("--timeout", type=float, help="agent timeout in seconds")
+    run.add_argument("--test-timeout", type=float)
+    run.add_argument("--run-timeout", type=float)
     run.add_argument("--developer-model")
     run.add_argument("--reviewer-model")
     run.add_argument("--developer-effort")
@@ -98,6 +102,10 @@ def build_parser() -> argparse.ArgumentParser:
     report = subcommands.add_parser("report", help="display a persisted workflow report")
     report.add_argument("workflow_id")
     report.add_argument("--json", action="store_true")
+    projects=subcommands.add_parser("projects", help="inspect local project profiles")
+    projects.add_argument("--config", type=Path)
+    ps=projects.add_subparsers(dest="projects_command", required=True)
+    ps.add_parser("list"); show=ps.add_parser("show"); show.add_argument("name"); validate=ps.add_parser("validate"); validate.add_argument("name")
     return parser
 
 
@@ -205,14 +213,16 @@ def main(argv: list[str] | None = None) -> int:
             print(result.error_message)
         return 0 if execution.technical_succeeded else 1
     if args.command == "run":
-        config = OrchestratorConfig(args.project, args.task, args.test_preset, args.allow_local_test_execution,
-                                    max_corrections=args.max_corrections, agent_timeout_seconds=args.timeout,
-                                    test_timeout_seconds=args.test_timeout, run_timeout_seconds=args.run_timeout,
-                                    developer_model=args.developer_model, reviewer_model=args.reviewer_model,
-                                    developer_effort=args.developer_effort, reviewer_effort=args.reviewer_effort,
-                                    mode=args.mode, workspace_mode=args.workspace, checkpoint=args.checkpoint,
-                                    max_agent_calls=args.max_agent_calls, max_input_tokens=args.max_input_tokens,
-                                    max_output_tokens=args.max_output_tokens)
+        try: values=_run_values(args)
+        except ValueError as exc: print(f"Configuration run invalide : {exc}"); return 2
+        config = OrchestratorConfig(values["project"], values["task"], values["test_preset"], args.allow_local_test_execution,
+                                    max_corrections=values["max_corrections"], agent_timeout_seconds=values["timeout"],
+                                    test_timeout_seconds=values["test_timeout"], run_timeout_seconds=values["run_timeout"],
+                                    developer_model=values.get("developer_model"), reviewer_model=values.get("reviewer_model"),
+                                    developer_effort=values.get("developer_effort"), reviewer_effort=values.get("reviewer_effort"),
+                                    mode=values["mode"], workspace_mode=values["workspace"], checkpoint=values["checkpoint"],
+                                    max_agent_calls=values.get("max_agent_calls"), max_input_tokens=values.get("max_input_tokens"), max_output_tokens=values.get("max_output_tokens"),
+                                    profile_name=args.profile, profile_source=str(args.config or default_path()) if args.profile else None)
         sink = _verbose_event if args.verbose else None
         orchestrator = Orchestrator(DeveloperAgent(CodexClient(event_sink=sink)), ReviewerAgent(CodexClient(event_sink=sink)), TestRunner(),
                                     progress=_progress(args.verbose))
@@ -284,6 +294,17 @@ def main(argv: list[str] | None = None) -> int:
         checkpoint=payload.get('checkpoint')
         if isinstance(checkpoint,dict): print(f"Checkpoint : {checkpoint.get('status')} {checkpoint.get('commit_hash') or ''}")
         return 0
+    if args.command == "projects":
+        try:
+            profiles=load_profiles(args.config or default_path())
+            if args.projects_command=="list":
+                for name,item in profiles.items(): print(f"{name} | {item.project} | {item.task}")
+            else:
+                item=profiles.get(args.name)
+                if item is None: raise ValueError(f"unknown project profile: {args.name}")
+                print(json.dumps({"name":item.name,"project":str(item.project),"task":str(item.task),**item.values},ensure_ascii=False,indent=2))
+            return 0
+        except ValueError as exc: print(f"Configuration projet invalide : {exc}"); return 1
     return 2
 
 
@@ -295,6 +316,20 @@ def _load_developer_report(path: Path) -> dict[str, object]:
     if not isinstance(value, dict):
         raise ValueError("developer report must be a JSON object")
     return value
+
+def _run_values(args: object) -> dict[str, object]:
+    if args.profile and args.project: raise ValueError("--profile and --project cannot be combined")
+    base={"mode":"develop","workspace":"direct","checkpoint":False,"test_preset":"python-unittest","max_corrections":3,"timeout":600.0,"test_timeout":300.0,"run_timeout":1800.0}
+    if args.profile:
+        item=profile(args.profile,args.config or default_path()); base.update(item.values); base["project"]=item.project; base["task"]=item.task
+    else:
+        if not args.project or not args.task: raise ValueError("--project and --task are required without --profile")
+        base.update({"project":args.project,"task":args.task})
+    for key in ("task","mode","workspace","checkpoint","test_preset","max_corrections","timeout","test_timeout","run_timeout","developer_model","reviewer_model","developer_effort","reviewer_effort","max_agent_calls","max_input_tokens","max_output_tokens"):
+        value=getattr(args,key,None)
+        if value is not None:
+            base[key]=(base["project"] / value if key=="task" and args.profile and not value.is_absolute() else value)
+    return base
 
 def _progress(verbose: bool):
     started = __import__('time').monotonic()

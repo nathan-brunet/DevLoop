@@ -12,6 +12,7 @@ workspaces/
 
 # Local/editor temporary files
 .env
+devloop.toml
 *.log
 *.tmp
 .DS_Store
