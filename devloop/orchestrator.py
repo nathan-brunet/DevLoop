@@ -82,6 +82,7 @@ class OrchestratorConfig:
     profile_source: str | None = None
     protected_test_files: tuple[tuple[str, str], ...] = ()
     protected_artifacts: tuple[tuple[str, str], ...] = ()
+    shared_context: str | None = None
     parent_lock: "ProjectLock | None" = None
     lock_is_inherited: bool = False
 
@@ -297,6 +298,7 @@ class Orchestrator:
                     developer_run = self._developer.implement(task, project,
                         **_agent_options(config.developer_model, self._remaining_timeout(deadline, config.agent_timeout_seconds), config.developer_effort),
                         protected_paths=tuple(sorted(protected_tests)),
+                        shared_context=config.shared_context,
                         test_policy=AgentTestPolicy(config.test_backend))
                     iterations = 1
                     # The call has returned: preserve its evidence before any
@@ -341,6 +343,7 @@ class Orchestrator:
                     final_reviewer = self._reviewer.review(task, project,
                         developer_report=_developer_json(developer_run) if developer_run else None, test_report=final_test, base_ref=config.base_ref,
                         **_agent_options(config.reviewer_model, self._remaining_timeout(deadline, config.agent_timeout_seconds), config.reviewer_effort),
+                        shared_context=config.shared_context,
                         test_policy=AgentTestPolicy(config.test_backend))
                     history.append(_review_event(final_reviewer, task))
                     budget.record(str(final_reviewer.codex_result.paths.run_dir), "reviewer", final_reviewer.codex_result.usage)
@@ -394,6 +397,7 @@ class Orchestrator:
                     developer_run = self._developer._correct_controlled(task, tuple(problems), project,
                         expected_head=initial_head, expected_fingerprint=expected_fingerprint,
                         protected_paths=tuple(sorted(protected_tests or {})),
+                        shared_context=config.shared_context,
                         **_agent_options(config.developer_model, self._remaining_timeout(deadline, config.agent_timeout_seconds), config.developer_effort),
                         test_policy=AgentTestPolicy(config.test_backend))
                     iterations += 1

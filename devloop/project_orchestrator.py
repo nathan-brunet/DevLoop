@@ -19,6 +19,7 @@ from .task_generator import GeneratedTaskSet, TaskGenerator
 from .targets import validate_git_target_project
 from .test_runner import project_fingerprint
 from .workspace import WorkspaceInfo, WorkspaceManager
+from .project_context import add_completed, initial as initial_context, render as render_context, save as save_context
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +85,8 @@ class ProjectOrchestrator:
         self._verify_plan_target(config.plan_id, project)
         protected_artifacts = self._project_artifacts(config.plan_id, project, generated)
         directory, state = self._create_run(config, project, generated, protected_artifacts)
+        context = initial_context(config.plan_id, project, str(state["run_id"]), _load_json(self._plans.open(config.plan_id).plan))
+        save_context(directory, context)
         budget = BudgetManager(BudgetLimits(config.max_agent_calls, config.max_input_tokens, config.max_output_tokens))
         started = time.monotonic()
         completed: list[str] = []
@@ -108,7 +111,7 @@ class ProjectOrchestrator:
                 self._save(directory, state, "task_protection_snapshot", task=task_id,
                            protected_tests=sorted(protected_tests))
                 result = self._run_task(config, project, task_path, workspace, budget, started,
-                                        protected_tests, protected_artifacts, lock)
+                                        protected_tests, protected_artifacts, lock, render_context(context))
                 checkpoint = result.checkpoint.commit_hash if result.checkpoint else None
                 state["tasks"][task_id] = {"status": str(result.status), "document": str(task_path),
                     "workflow_id": result.paths.run_dir.name, "reference_head": reference_head, "checkpoint": checkpoint,
@@ -126,6 +129,8 @@ class ProjectOrchestrator:
                 self._verify_checkpoint(workspace, reference_head, checkpoint)
                 expected_workspace_head = checkpoint
                 completed.append(task_id)
+                add_completed(context, task_id, checkpoint, _load_json(result.paths.report))
+                save_context(directory, context)
                 state["completed"] = completed
                 self._save(directory, state, "task_finished", task=task_id, checkpoint=checkpoint)
         except KeyboardInterrupt:
@@ -159,7 +164,7 @@ class ProjectOrchestrator:
 
     def _run_task(self, config: ProjectRunConfig, project: Path, task: Path, workspace: WorkspaceInfo,
                   budget: BudgetManager, started: float, protected_tests: dict[str, str],
-                  protected_artifacts: dict[str, str], lock: ProjectLock) -> OrchestratorResult:
+                  protected_artifacts: dict[str, str], lock: ProjectLock, shared_context: str) -> OrchestratorResult:
         remaining_time = config.project_timeout_seconds - (time.monotonic() - started)
         if remaining_time <= 0:
             raise TimeoutError("project deadline reached before child workflow")
@@ -180,6 +185,7 @@ class ProjectOrchestrator:
             workspace_mode="worktree", checkpoint=True,
             protected_test_files=tuple(sorted(protected_tests.items())),
             protected_artifacts=tuple(sorted(worktree_artifacts.items())),
+            shared_context=shared_context,
             parent_lock=lock,
             lock_is_inherited=True,
             max_agent_calls=_remaining(config.max_agent_calls, used.agent_calls),

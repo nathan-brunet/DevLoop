@@ -43,9 +43,11 @@ class Developer:
     def __init__(self, root: Path, failure: str | None = None, mutate=None, correction_mutate=None) -> None:
         self.root, self.failure, self.mutate, self.correction_mutate = root, failure, mutate, correction_mutate
         self.calls, self.visible_tests = [], []
+        self.contexts = []
 
     def implement(self, task, project_dir, **kwargs):
         self.calls.append(task.identifier)
+        self.contexts.append(kwargs.get("shared_context"))
         if task.identifier == self.failure:
             return DeveloperRun(codex(self.root, task.identifier, RunStatus.CODEX_ERROR), None)
         index = int(task.identifier.rsplit("-", 1)[-1])
@@ -55,7 +57,7 @@ class Developer:
         Path(project_dir, "tests", f"test_feature_{index}.py").write_text(f"# task {index}\n", encoding="utf-8")
         if self.mutate:
             self.mutate(task.identifier, Path(project_dir))
-        return DeveloperRun(codex(self.root, task.identifier), DeveloperReport("implemented", "done", (), (), (), ()))
+        return DeveloperRun(codex(self.root, task.identifier), DeveloperReport("implemented", f"done {task.identifier}", (f"feature_{index}.py",), (), (), ()))
 
     def _correct_controlled(self, task, problems, project_dir, **kwargs):
         if self.correction_mutate:
@@ -79,9 +81,11 @@ class Tests:
 class Reviewer:
     def __init__(self, root: Path, correction_for: str | None = None) -> None:
         self.root, self.correction_for, self.calls = root, correction_for, []
+        self.contexts = []
 
     def review(self, task, project_dir, **kwargs):
         self.calls.append(task.identifier)
+        self.contexts.append(kwargs.get("shared_context"))
         if task.identifier == self.correction_for and self.calls.count(task.identifier) == 1:
             issue = ReviewIssue("FIX-1", "error", "implementation", True, "feature.py", "simulated correction", "simulated", "apply correction")
             return ReviewerRun(codex(self.root, f"review-{task.identifier}-retry"), ReviewerReport("changes_required", "fix", (), (issue,), (), (), ()))
@@ -388,6 +392,32 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
                         return result
                 result, developer = self.execute(["TASK-001", "TASK-002"], orchestrator_type=Boundary)
                 self.assertEqual(result.status,"failed"); self.assertEqual(developer.calls,["TASK-001"])
+
+    def test_shared_context_reaches_second_developer_and_reviewer(self) -> None:
+        store, plan_id = self.prepare(["TASK-001", "TASK-002"])
+        developer, reviewer, tests = Developer(self.root), Reviewer(self.root), Tests(self.root)
+        def factory(manager, runs): return Orchestrator(developer, reviewer, tests, runs_dir=runs, workspace_manager=manager)
+        result = ProjectOrchestrator(factory, plans_dir=store.root, project_runs_dir=self.root/"project-runs", workspace_manager=WorkspaceManager(workspaces_dir=self.root/"workspaces"), locks_dir=self.locks).run(ProjectRunConfig(plan_id,self.project,"python-unittest",allow_local_test_execution=True))
+        self.assertIn("TASK-001", developer.contexts[1]); self.assertIn("TASK-001", reviewer.contexts[1]); self.assertEqual(result.status,"succeeded")
+
+    def test_shared_context_accumulates_only_successful_tasks(self) -> None:
+        result, _ = self.execute(["TASK-001", "TASK-002", "TASK-003"], "TASK-003")
+        context=json.loads((result.directory/"context.json").read_text(encoding="utf-8"))
+        self.assertEqual([item["id"] for item in context["completed_tasks"]],["TASK-001","TASK-002"])
+
+    def test_shared_context_has_three_checkpoints_after_three_tasks(self) -> None:
+        result, _ = self.execute(["TASK-001", "TASK-002", "TASK-003"])
+        context=json.loads((result.directory/"context.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(context["completed_tasks"]),3); self.assertTrue(all(item["checkpoint"] for item in context["completed_tasks"]))
+
+    def test_shared_context_extracts_real_workflow_report_fields(self) -> None:
+        result, _ = self.execute(["TASK-001"])
+        context=json.loads((result.directory/"context.json").read_text(encoding="utf-8"))
+        task=context["completed_tasks"][0]
+        self.assertEqual(task["summary"],"done TASK-001")
+        self.assertEqual(task["files"],["feature_1.py"])
+        self.assertEqual((task["tests"],task["review"]),("passed","approved"))
+        self.assertEqual(context["open_recommendations"],[])
 
 
 if __name__ == "__main__":
