@@ -737,6 +737,10 @@ class Orchestrator:
     def _announce(self, message: str) -> None:
         self._progress(message)
 
+    def set_progress(self, progress: Callable[[str], None]) -> None:
+        """Attach a parent-owned, sanitized progress relay before execution."""
+        self._progress = progress
+
     def _preflight_tests(self, config: OrchestratorConfig) -> str | None:
         """Reject absent authorization/Docker prerequisites before side effects."""
         if config.test_backend == "local":

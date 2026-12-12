@@ -21,6 +21,7 @@ from .project_planner import ProjectPlanner
 from .planning import PlanStore
 from .task_generator import TaskGenerator
 from .project_orchestrator import ProjectOrchestrator,ProjectRunConfig
+from .project_state import ProjectStateStore
 
 SMOKE_PROMPT = "Reply with exactly DEVLOOP_OK and no other text."
 SMOKE_JSON_SCHEMA = {
@@ -124,26 +125,31 @@ def build_parser() -> argparse.ArgumentParser:
     plans=subcommands.add_parser("plans",help="inspect persisted plans without launching an agent")
     psub=plans.add_subparsers(dest="plans_command",required=True); psub.add_parser("list"); pshow=psub.add_parser("show"); pshow.add_argument("plan_id"); pvalidate=psub.add_parser("validate"); pvalidate.add_argument("plan_id"); pgenerate=psub.add_parser("generate-tasks"); pgenerate.add_argument("plan_id"); ptasks=psub.add_parser("tasks"); ptasks.add_argument("plan_id")
     project_run=subcommands.add_parser("project-run",help="execute validated plan tasks sequentially in one worktree")
-    project_run.add_argument("--plan",required=True); project_run.add_argument("--project",type=Path,required=True); project_run.add_argument("--test-preset",default=TestRunner.PYTHON_UNITTEST,choices=[TestRunner.PYTHON_UNITTEST]); project_run.add_argument("--test-backend",choices=["local","docker"],default="local"); project_run.add_argument("--docker-image"); project_run.add_argument("--allow-local-test-execution",action="store_true"); project_run.add_argument("--allow-docker-test-execution",action="store_true"); project_run.add_argument("--max-corrections",type=int,default=3); project_run.add_argument("--timeout",type=float,default=600.); project_run.add_argument("--test-timeout",type=float,default=300.); project_run.add_argument("--project-timeout",type=float,default=3600.); project_run.add_argument("--max-agent-calls",type=int); project_run.add_argument("--max-input-tokens",type=int); project_run.add_argument("--max-output-tokens",type=int)
+    project_run.add_argument("--plan",required=True); project_run.add_argument("--project",type=Path,required=True); project_run.add_argument("--test-preset",default=TestRunner.PYTHON_UNITTEST,choices=[TestRunner.PYTHON_UNITTEST]); project_run.add_argument("--test-backend",choices=["local","docker"],default="local"); project_run.add_argument("--docker-image"); project_run.add_argument("--allow-local-test-execution",action="store_true"); project_run.add_argument("--allow-docker-test-execution",action="store_true"); project_run.add_argument("--max-corrections",type=int,default=3); project_run.add_argument("--timeout",type=float,default=600.); project_run.add_argument("--test-timeout",type=float,default=300.); project_run.add_argument("--project-timeout",type=float,default=3600.); project_run.add_argument("--max-agent-calls",type=int); project_run.add_argument("--max-input-tokens",type=int); project_run.add_argument("--max-output-tokens",type=int); project_run.add_argument("--verbose",action="store_true")
     project_runs=subcommands.add_parser("project-runs",help="inspect persisted project runs")
     prsub=project_runs.add_subparsers(dest="project_runs_command",required=True); prsub.add_parser("list"); prshow=prsub.add_parser("show"); prshow.add_argument("run_id")
     prstatus=prsub.add_parser("status",help="inspect a persisted Project Run without launching agents"); prstatus.add_argument("run_id")
-    prresume=prsub.add_parser("resume",help="resume a verified Project Run between tasks"); prresume.add_argument("run_id"); prresume.add_argument("--allow-local-test-execution",action="store_true"); prresume.add_argument("--allow-docker-test-execution",action="store_true"); prresume.add_argument("--max-agent-calls",type=int); prresume.add_argument("--max-input-tokens",type=int); prresume.add_argument("--max-output-tokens",type=int)
+    prresume=prsub.add_parser("resume",help="resume a verified Project Run between tasks"); prresume.add_argument("run_id"); prresume.add_argument("--allow-local-test-execution",action="store_true"); prresume.add_argument("--allow-docker-test-execution",action="store_true"); prresume.add_argument("--max-agent-calls",type=int); prresume.add_argument("--max-input-tokens",type=int); prresume.add_argument("--max-output-tokens",type=int); prresume.add_argument("--verbose",action="store_true")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command=="project-run":
-        def factory(manager,runs): return Orchestrator(DeveloperAgent(CodexClient()),ReviewerAgent(CodexClient()),TestRunner(),workspace_manager=manager,runs_dir=runs)
-        try: result=ProjectOrchestrator(factory).run(ProjectRunConfig(args.plan,args.project,args.test_preset,args.allow_local_test_execution,args.test_backend,args.docker_image,args.allow_docker_test_execution,args.max_corrections,args.timeout,args.test_timeout,args.project_timeout,args.max_agent_calls,args.max_input_tokens,args.max_output_tokens))
+        sink = _verbose_event if args.verbose else None
+        def factory(manager,runs): return Orchestrator(DeveloperAgent(CodexClient(event_sink=sink)),ReviewerAgent(CodexClient(event_sink=sink)),TestRunner(),workspace_manager=manager,runs_dir=runs)
+        try: result=ProjectOrchestrator(factory,progress=_progress(args.verbose)).run(ProjectRunConfig(args.plan,args.project,args.test_preset,args.allow_local_test_execution,args.test_backend,args.docker_image,args.allow_docker_test_execution,args.max_corrections,args.timeout,args.test_timeout,args.project_timeout,args.max_agent_calls,args.max_input_tokens,args.max_output_tokens))
         except ValueError as exc: print(f"Exécution projet impossible : {exc}"); return 2
         print(f"Project run : {result.run_id}\nStatut : {result.status}\nTâches réussies : {', '.join(result.completed_tasks) or 'aucune'}\nArtefacts : {result.directory}"); return 0 if result.status=="succeeded" else 1
     if args.command=="project-runs":
         root=Path(__file__).resolve().parents[1]/"project-runs"
         if args.project_runs_command=="list":
             for d in sorted(root.glob("project-*"),reverse=True) if root.is_dir() else ():
-                report=load_json(d/"report.json") or {}; print(f"{d.name} | {report.get('plan_id','-')} | {report.get('status','-')} | tâches={len(report.get('completed',[]))}")
+                report=load_json(d/"report.json")
+                if report is None:
+                    try: report=ProjectStateStore(d).load()
+                    except ValueError: report={}
+                print(f"{d.name} | {report.get('plan_id','-')} | {report.get('status','-')} | tâches={len(report.get('completed',[]))}")
             return 0
         if args.project_runs_command=="status":
             inspector=ProjectOrchestrator(lambda manager,runs: None, project_runs_dir=root)
@@ -152,8 +158,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Project run : {info['run_id']}\nStatut : {info['status']}\nTâches terminées : {', '.join(info.get('completed',[])) or 'aucune'}\nTâche active : {info.get('active_task') or '-'}\nCheckpoint : {info.get('last_checkpoint') or '-'}\nWorkflow enfant : {info.get('active_workflow_id') or '-'}\nBudget : {info.get('budget') or '-'}\nÉtape sûre : {info.get('safe_step') or '-'}\nReprise : {'oui' if info.get('resume_eligible') else 'non'}{(' — '+str(info.get('resume_reason'))) if info.get('resume_reason') else ''}\nReprise enfant : {'oui' if info.get('child_resume_eligible') else 'non'}{(' — '+str(info.get('child_resume_reason'))) if info.get('child_resume_reason') else ''}\nRéconciliation checkpoint : {'oui' if info.get('checkpoint_reconciliation_eligible') else 'non'}{(' — '+str(info.get('checkpoint_reconciliation_reason'))) if info.get('checkpoint_reconciliation_reason') else ''}")
             return 0
         if args.project_runs_command=="resume":
-            def factory(manager,runs): return Orchestrator(DeveloperAgent(CodexClient()),ReviewerAgent(CodexClient()),TestRunner(),workspace_manager=manager,runs_dir=runs)
-            runner=ProjectOrchestrator(factory,project_runs_dir=root)
+            sink = _verbose_event if args.verbose else None
+            def factory(manager,runs): return Orchestrator(DeveloperAgent(CodexClient(event_sink=sink)),ReviewerAgent(CodexClient(event_sink=sink)),TestRunner(),workspace_manager=manager,runs_dir=runs)
+            runner=ProjectOrchestrator(factory,project_runs_dir=root,progress=_progress(args.verbose))
             try: result=runner.resume(args.run_id,allow_local_test_execution=args.allow_local_test_execution,allow_docker_test_execution=args.allow_docker_test_execution,max_agent_calls=args.max_agent_calls,max_input_tokens=args.max_input_tokens,max_output_tokens=args.max_output_tokens)
             except ValueError as exc: print(f"Reprise projet impossible : {exc}"); return 2
             print(f"Project run : {result.run_id}\nStatut : {result.status}\nTâches réussies : {', '.join(result.completed_tasks) or 'aucune'}\nArtefacts : {result.directory}"); return 0 if result.status=="succeeded" else 1
@@ -417,7 +424,7 @@ def _run_values(args: object) -> dict[str, object]:
 def _progress(verbose: bool):
     started = __import__('time').monotonic()
     def emit(message: str) -> None:
-        print(f"[DevLoop +{__import__('time').monotonic()-started:.1f}s] {message}")
+        print(f"[DevLoop +{__import__('time').monotonic()-started:.1f}s] {message}",flush=True)
     return emit
 
 def _verbose_event(event: CodexEvent) -> None:
@@ -425,7 +432,7 @@ def _verbose_event(event: CodexEvent) -> None:
     item = event.payload.get("item")
     kind = item.get("type") if isinstance(item, dict) else None
     label = f" ({kind})" if isinstance(kind, str) else ""
-    print(f"[Codex] {event.event_type}{label}")
+    print(f"[Codex] {event.event_type}{label}",flush=True)
 
 
 if __name__ == "__main__":

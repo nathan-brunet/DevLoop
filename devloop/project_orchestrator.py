@@ -70,14 +70,17 @@ class ProjectOrchestrator:
 
     def __init__(self, factory: Callable[[SharedWorkspaceManager, Path], Orchestrator], *,
                  plans_dir: Path | str | None = None, project_runs_dir: Path | str | None = None,
-                 workspace_manager: WorkspaceManager | None = None, locks_dir: Path | str | None = None) -> None:
+                 workspace_manager: WorkspaceManager | None = None, locks_dir: Path | str | None = None,
+                 progress: Callable[[str], None] | None = None) -> None:
         self._factory = factory
         self._plans = PlanStore(plans_dir)
         self._runs_dir = Path(project_runs_dir) if project_runs_dir else Path(__file__).resolve().parents[1] / "project-runs"
         self._workspace_manager = workspace_manager or WorkspaceManager()
         self._locks_dir = Path(locks_dir) if locks_dir is not None else Path(__file__).resolve().parents[1] / "locks"
+        self._progress = progress or (lambda message: None)
 
     def run(self, config: ProjectRunConfig) -> ProjectRunResult:
+        self._announce("projet : démarrage")
         with ProjectLock(self._locks_dir, config.project_dir) as lock:
             return self._run_locked(config, lock)
 
@@ -85,6 +88,7 @@ class ProjectOrchestrator:
                allow_docker_test_execution: bool = False, max_agent_calls: int | None = None,
                max_input_tokens: int | None = None, max_output_tokens: int | None = None) -> ProjectRunResult:
         """Resume only at a fully persisted boundary between project tasks."""
+        self._announce(f"projet : reprise demandée ({run_id})")
         directory = (self._runs_dir / run_id).resolve()
         if directory.parent != self._runs_dir.resolve() or not run_id.startswith("project-"):
             raise ValueError("invalid project run identifier")
@@ -241,6 +245,8 @@ class ProjectOrchestrator:
                 if remaining_time <= 0:
                     raise TimeoutError("project deadline reached before child workflow resume")
                 worker = self._factory(SharedWorkspaceManager(workspace), self._runs_dir / "workflows")
+                self._announce(f"tâche {active_task} ({len(completed) + 1}/{len(task_order)}) : reprise enfant")
+                worker.set_progress(lambda message: self._announce(f"tâche {active_task} : {message}"))
                 used = budget.snapshot()
                 child_usage = _workflow_usage(self._runs_dir / "workflows" / active_workflow / "report.json")
                 result = worker._resume_project_child(active_workflow, parent_lock=lock, shared_context=render_context(context),
@@ -272,6 +278,7 @@ class ProjectOrchestrator:
                 state["active_task"] = None; state["active_workflow_id"] = None; state["safe_step"] = "task_finalized"; ProjectStateStore(directory).save(state)
             for task_id in task_order[len(completed):]:
                 task_path = task_paths[task_id]
+                self._announce(f"tâche {task_id} ({len(completed) + 1}/{len(task_order)}) : démarrage")
                 self._verify_task_boundary(project, workspace, expected_head, state["initial_fingerprint"])
                 if reason := self._stop_reason(budget, started, config):
                     return self._finish(directory, state, reason, reason, completed, workspace, budget, started)
@@ -294,6 +301,7 @@ class ProjectOrchestrator:
                 state["budget"] = asdict(budget.snapshot())
                 state["agent_call_references"] = _merge_agent_references(state.get("agent_call_references"), _agent_references(result.paths.report, result.paths.run_dir.name))
                 ProjectStateStore(directory).save(state)
+                self._announce(f"tâche {task_id} : {result.status}, durée {result.duration_seconds:.1f}s, appels cumulés {state['budget']['agent_calls']}")
                 state["tasks"][task_id]["violations"] = _workflow_violations(result.paths.report)
                 if changed := _changed_files(artifacts):
                     return self._artifact_failure(directory, state, task_id, changed, completed, workspace, budget, started)
@@ -301,6 +309,7 @@ class ProjectOrchestrator:
                     status = str(result.status) if str(result.status) in {"budget_exhausted", "timed_out", "blocked", "interrupted"} else "failed"
                     return self._finish(directory, state, status, result.reason, completed, workspace, budget, started)
                 self._verify_checkpoint(workspace, reference_head, checkpoint)
+                self._announce(f"tâche {task_id} : checkpoint {checkpoint}")
                 expected_head = checkpoint; state["expected_head"] = checkpoint; state["safe_step"] = "checkpoint_verified"; ProjectStateStore(directory).save(state)
                 add_completed(context, task_id, checkpoint, _load_json(result.paths.report)); save_context(directory, context)
                 state["context_sha256"] = _sha256(directory / "context.json"); completed.append(task_id); state["completed"] = completed
@@ -568,6 +577,7 @@ class ProjectOrchestrator:
             state["safe_step"] = "workspace_created"; project_state.save(state)
             self._save(directory, state, "workspace_created")
             for task_id, task_path in zip(generated.task_order, generated.task_paths):
+                self._announce(f"tâche {task_id} ({len(completed) + 1}/{len(generated.task_order)}) : démarrage")
                 self._verify_task_boundary(project, workspace, expected_workspace_head, state["initial_fingerprint"])
                 if changed := _changed_files(protected_artifacts):
                     return self._artifact_failure(directory, state, task_id, changed, completed, workspace, budget, started)
@@ -603,6 +613,7 @@ class ProjectOrchestrator:
                 # returned child; preserve it before later integrity checks.
                 project_state.save(state)
                 self._save(directory, state, "task_usage_recorded", task=task_id, budget=state["budget"])
+                self._announce(f"tâche {task_id} : {result.status}, durée {result.duration_seconds:.1f}s, appels cumulés {state['budget']['agent_calls']}")
                 state["tasks"][task_id]["violations"] = _workflow_violations(result.paths.report)
                 if changed := _changed_files(protected_artifacts):
                     return self._artifact_failure(directory, state, task_id, changed, completed, workspace, budget, started)
@@ -610,6 +621,7 @@ class ProjectOrchestrator:
                     status = str(result.status) if str(result.status) in {"budget_exhausted", "timed_out", "blocked", "interrupted"} else "failed"
                     return self._finish(directory, state, status, result.reason, completed, workspace, budget, started)
                 self._verify_checkpoint(workspace, reference_head, checkpoint)
+                self._announce(f"tâche {task_id} : checkpoint {checkpoint}")
                 expected_workspace_head = checkpoint
                 state["expected_head"] = checkpoint; state["safe_step"] = "checkpoint_verified"; project_state.save(state)
                 add_completed(context, task_id, checkpoint, _load_json(result.paths.report))
@@ -663,6 +675,7 @@ class ProjectOrchestrator:
                 continue
             worktree_artifacts[str((workspace.workspace_dir / relative).resolve())] = digest
         worker = self._factory(SharedWorkspaceManager(workspace), self._runs_dir / "workflows")
+        worker.set_progress(lambda message: self._announce(f"tâche {task.stem} : {message}"))
         return worker.run(OrchestratorConfig(project, task, config.test_preset, config.allow_local_test_execution,
             test_backend=config.test_backend, docker_image=config.docker_image,
             allow_docker_test_execution=config.allow_docker_test_execution, max_corrections=config.max_corrections,
@@ -764,12 +777,16 @@ class ProjectOrchestrator:
         state["terminal_status"] = status; ProjectStateStore(directory).save(state)
         self._save(directory, state, "finished", reason=reason)
         self._write(directory, "report.json", state)
+        self._announce(f"projet : {status}, durée {state['duration_seconds']:.1f}s, appels cumulés {state['budget']['agent_calls']} ({reason})")
         return ProjectRunResult(str(state["run_id"]), status, reason, directory, tuple(completed), workspace)
 
     def _save(self, directory: Path, state: dict[str, object], event: str, **values: object) -> None:
         self._write(directory, "state.json", state)
         with (directory / "events.jsonl").open("a", encoding="utf-8") as handle:
             handle.write(json.dumps({"event": event, **values}, ensure_ascii=False) + "\n")
+
+    def _announce(self, message: str) -> None:
+        self._progress(message)
 
     @staticmethod
     def _write(directory: Path, name: str, value: dict[str, object]) -> None:

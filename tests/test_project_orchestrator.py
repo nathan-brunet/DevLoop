@@ -897,6 +897,57 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
                     runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=4)
                 self.assertEqual(developer.calls, ["TASK-001"])
 
+    def test_project_progress_relays_ordered_child_stages_and_checkpoint(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        messages: list[str] = []
+        developer = Developer(self.root)
+        def factory(manager, runs):
+            return Orchestrator(developer, Reviewer(self.root), Tests(self.root), runs_dir=runs, workspace_manager=manager)
+        runner = ProjectOrchestrator(factory, plans_dir=store.root, project_runs_dir=self.root / "project-runs",
+            workspace_manager=WorkspaceManager(workspaces_dir=self.root / "workspaces"), locks_dir=self.locks,
+            progress=messages.append)
+        result = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        self.assertEqual(result.status, "succeeded")
+        ordered = ["tâche TASK-001 (1/1) : démarrage", "implementation started", "tests started",
+                   "review started", "checkpoint", "projet : succeeded"]
+        positions = [next(index for index, message in enumerate(messages) if expected in message) for expected in ordered]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_project_progress_reports_resumed_child_and_budget_stop(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        messages: list[str] = []
+        developer = Developer(self.root)
+        def factory(manager, runs):
+            return Orchestrator(developer, Reviewer(self.root), Tests(self.root), runs_dir=runs, workspace_manager=manager)
+        runner = ProjectOrchestrator(factory, plans_dir=store.root, project_runs_dir=self.root / "project-runs",
+            workspace_manager=WorkspaceManager(workspaces_dir=self.root / "workspaces"), locks_dir=self.locks,
+            progress=messages.append)
+        first = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=1))
+        resumed = runner.resume(first.run_id, allow_local_test_execution=True, max_agent_calls=2)
+        self.assertEqual((first.status, resumed.status), ("budget_exhausted", "succeeded"))
+        self.assertTrue(any("budget_exhausted" in message for message in messages))
+        self.assertTrue(any("reprise enfant" in message for message in messages))
+
+    def test_project_status_is_readable_while_developer_is_running(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        observed: list[dict[str, object]] = []
+        runner: ProjectOrchestrator | None = None
+        class InspectingDeveloper(Developer):
+            def implement(inner, task, project_dir, **kwargs):
+                state_path = next((inner.root / "project-runs").glob("project-*/project-state.json"))
+                state = ProjectStateStore(state_path.parent).load()
+                observed.append(runner.status(str(state["run_id"])))
+                return super().implement(task, project_dir, **kwargs)
+        developer = InspectingDeveloper(self.root)
+        def factory(manager, runs):
+            return Orchestrator(developer, Reviewer(self.root), Tests(self.root), runs_dir=runs, workspace_manager=manager)
+        runner = ProjectOrchestrator(factory, plans_dir=store.root, project_runs_dir=self.root / "project-runs",
+            workspace_manager=WorkspaceManager(workspaces_dir=self.root / "workspaces"), locks_dir=self.locks)
+        result = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        self.assertEqual(result.status, "succeeded")
+        self.assertEqual(observed[0]["active_task"], "TASK-001")
+        self.assertEqual(observed[0]["status"], "running")
+
 
 if __name__ == "__main__":
     unittest.main()
