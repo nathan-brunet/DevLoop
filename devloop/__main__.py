@@ -20,7 +20,7 @@ from .agents.planner import PlannerAgent
 from .project_planner import ProjectPlanner
 from .planning import PlanStore
 from .task_generator import TaskGenerator
-from .project_orchestrator import ProjectOrchestrator,ProjectRunConfig
+from .project_orchestrator import ProjectFinalValidationDependencies, ProjectOrchestrator,ProjectRunConfig
 from .project_state import ProjectStateStore
 from .project_validation import ProjectValidator
 from .project_global_review import ProjectGlobalReviewer
@@ -143,7 +143,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command=="project-run":
         sink = _verbose_event if args.verbose else None
         def factory(manager,runs): return Orchestrator(DeveloperAgent(CodexClient(event_sink=sink)),ReviewerAgent(CodexClient(event_sink=sink)),TestRunner(),workspace_manager=manager,runs_dir=runs)
-        try: result=ProjectOrchestrator(factory,progress=_progress(args.verbose)).run(ProjectRunConfig(args.plan,args.project,args.test_preset,args.allow_local_test_execution,args.test_backend,args.docker_image,args.allow_docker_test_execution,args.max_corrections,args.timeout,args.test_timeout,args.project_timeout,args.max_agent_calls,args.max_input_tokens,args.max_output_tokens))
+        validator=ProjectValidator()
+        final_validation=ProjectFinalValidationDependencies(validator,ProjectGlobalReviewer(GlobalReviewerAgent(CodexClient(event_sink=sink)),validator))
+        try: result=ProjectOrchestrator(factory,progress=_progress(args.verbose),final_validation=final_validation).run(ProjectRunConfig(args.plan,args.project,args.test_preset,args.allow_local_test_execution,args.test_backend,args.docker_image,args.allow_docker_test_execution,args.max_corrections,args.timeout,args.test_timeout,args.project_timeout,args.max_agent_calls,args.max_input_tokens,args.max_output_tokens))
         except ValueError as exc: print(f"Exécution projet impossible : {exc}"); return 2
         print(f"Project run : {result.run_id}\nStatut : {result.status}\nTâches réussies : {', '.join(result.completed_tasks) or 'aucune'}\nArtefacts : {result.directory}"); return 0 if result.status=="succeeded" else 1
     if args.command=="project-runs":
@@ -163,7 +165,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.project_runs_command=="resume":
             sink = _verbose_event if args.verbose else None
             def factory(manager,runs): return Orchestrator(DeveloperAgent(CodexClient(event_sink=sink)),ReviewerAgent(CodexClient(event_sink=sink)),TestRunner(),workspace_manager=manager,runs_dir=runs)
-            runner=ProjectOrchestrator(factory,project_runs_dir=root,progress=_progress(args.verbose))
+            validator=ProjectValidator(project_runs_dir=root)
+            final_validation=ProjectFinalValidationDependencies(validator,ProjectGlobalReviewer(GlobalReviewerAgent(CodexClient(event_sink=sink),runs_dir=root/"global-review-runs"),validator,project_runs_dir=root))
+            runner=ProjectOrchestrator(factory,project_runs_dir=root,progress=_progress(args.verbose),final_validation=final_validation)
             try: result=runner.resume(args.run_id,allow_local_test_execution=args.allow_local_test_execution,allow_docker_test_execution=args.allow_docker_test_execution,max_agent_calls=args.max_agent_calls,max_input_tokens=args.max_input_tokens,max_output_tokens=args.max_output_tokens)
             except ValueError as exc: print(f"Reprise projet impossible : {exc}"); return 2
             print(f"Project run : {result.run_id}\nStatut : {result.status}\nTâches réussies : {', '.join(result.completed_tasks) or 'aucune'}\nArtefacts : {result.directory}"); return 0 if result.status=="succeeded" else 1

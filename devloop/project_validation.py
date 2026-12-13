@@ -44,40 +44,26 @@ class ProjectValidator:
             raise ValueError("invalid project run identifier")
         saved = _load_json(directory / "config.json")
         project = Path(str(saved.get("project_dir", ""))).expanduser().resolve()
-        with ProjectLock(self._locks_dir, project):
-            state = ProjectStateStore(directory).load()
-            saved = _load_json(directory / "config.json")
-            report: dict[str, object] = {"format_version": 1, "run_id": run_id,
-                                         "structural_validation": "not_run", "semantic_validation": "not_performed",
-                                         "checks": {}, "global_tests": None}
-            try:
-                workspace = self._structural_checks(directory, state, saved, report)
-                before = {"head": git_head(workspace.workspace_dir), "fingerprint": project_fingerprint(workspace.workspace_dir),
-                          "clean": not bool(_git_status(workspace.workspace_dir))}
-                test_report = self._run_tests(workspace.workspace_dir, saved, allow_local_test_execution,
-                                              allow_docker_test_execution)
-                report["global_tests"] = test_report.as_evidence()
-                after = {"head": git_head(workspace.workspace_dir), "fingerprint": project_fingerprint(workspace.workspace_dir),
-                         "clean": not bool(_git_status(workspace.workspace_dir))}
-                if before != after:
-                    raise ValueError("global tests modified validated project content")
-                self._validate_global_test_evidence(test_report, saved, before["fingerprint"])
-                if test_report.status is not TestStatus.PASSED:
-                    report["structural_validation"] = "passed"
-                    return self._persist(directory, run_id, "failed", f"global tests {test_report.status}", report)
-                report["structural_validation"] = "passed"
-                return self._persist(directory, run_id, "succeeded", "deterministic structural validation passed", report)
-            except ValueError as exc:
-                report["structural_validation"] = "impossible"
-                return self._persist(directory, run_id, "impossible", str(exc), report)
+        with ProjectLock(self._locks_dir, project) as lock:
+            return self.validate_locked(run_id, lock, allow_local_test_execution=allow_local_test_execution,
+                                        allow_docker_test_execution=allow_docker_test_execution)
 
     def validate_locked(self, run_id: str, lock: ProjectLock, *, allow_local_test_execution: bool = False,
                         allow_docker_test_execution: bool = False) -> ProjectValidationResult:
         """Run the same validation while a caller already owns the project lock."""
         directory = (self._runs_dir / run_id).resolve()
+        if directory.parent != self._runs_dir.resolve() or not run_id.startswith("project-"):
+            raise ValueError("invalid project run identifier")
         saved = _load_json(directory / "config.json")
-        project = Path(str(saved.get("project_dir", ""))).expanduser().resolve(); lock.require_for(project)
+        project = Path(str(saved.get("project_dir", ""))).expanduser().resolve()
+        lock.require_for(project)
         state = ProjectStateStore(directory).load()
+        return self._validate_under_lock(directory, run_id, state, saved, allow_local_test_execution,
+                                         allow_docker_test_execution)
+
+    def _validate_under_lock(self, directory: Path, run_id: str, state: dict[str, object], saved: dict[str, object],
+                             allow_local_test_execution: bool, allow_docker_test_execution: bool) -> ProjectValidationResult:
+        """Single implementation shared by standalone and parent-lease validation."""
         report: dict[str, object] = {"format_version": 1, "run_id": run_id, "structural_validation": "not_run",
             "semantic_validation": "not_performed", "checks": {}, "global_tests": None}
         try:

@@ -13,7 +13,9 @@ from devloop.agents.reviewer import ReviewCriterion, ReviewIssue, ReviewerReport
 from devloop.models import CodexRunResult, CodexUsage, RunPaths, RunStatus
 from devloop.orchestrator import Orchestrator, ProjectLock
 from devloop.planning import PlanStore, load_specification, plan_from_json, plan_json, validate_plan, validation_json
-from devloop.project_orchestrator import ProjectOrchestrator, ProjectRunConfig, SharedWorkspaceManager, _remaining
+from devloop.project_orchestrator import (ProjectFinalValidationDependencies,
+                                          ProjectOrchestrator, ProjectRunConfig,
+                                          SharedWorkspaceManager, _remaining)
 from devloop.project_state import ProjectStateStore
 from devloop.project_validation import ProjectValidator
 from devloop.project_global_review import ProjectGlobalReviewer
@@ -144,12 +146,14 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
         values = config_kwargs or {}
         return runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", allow_local_test_execution=True, **values)), developer
 
-    def project_runner(self, store, developer, reviewer=None, orchestrator_type=Orchestrator):
+    def project_runner(self, store, developer, reviewer=None, orchestrator_type=Orchestrator,
+                       final_validation=None):
         reviewer, tests = reviewer or Reviewer(self.root), Tests(self.root)
         def factory(manager, runs):
             return orchestrator_type(developer, reviewer, tests, runs_dir=runs, workspace_manager=manager)
         return ProjectOrchestrator(factory, plans_dir=store.root, project_runs_dir=self.root / "project-runs",
-            workspace_manager=WorkspaceManager(workspaces_dir=self.root / "workspaces"), locks_dir=self.locks)
+            workspace_manager=WorkspaceManager(workspaces_dir=self.root / "workspaces"), locks_dir=self.locks,
+            final_validation=final_validation)
 
     def test_project_budget_is_shared_across_tasks(self) -> None:
         result, developer = self.execute(["TASK-001", "TASK-002", "TASK-003"], config_kwargs={"max_agent_calls": 4})
@@ -1145,6 +1149,59 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
         save_context(completed.directory, context); state=ProjectStateStore(completed.directory).load(); state["context_sha256"] = __import__("hashlib").sha256((completed.directory / "context.json").read_bytes()).hexdigest(); ProjectStateStore(completed.directory).save(state)
         reviewer, _ = self._global_review_runner(store, self._approved_global(("REQ-001",), ()))
         self.assertEqual(reviewer.review(completed.run_id, allow_local_test_execution=True).status,"blocked")
+
+    def test_project_orchestrator_injects_final_validation_dependencies(self) -> None:
+        class SimulatedValidator:
+            def validate_locked(self, *args, **kwargs):
+                raise AssertionError("must not be called during 7.3.1")
+        class SimulatedReviewer:
+            def review_locked(self, *args, **kwargs):
+                raise AssertionError("must not be called during 7.3.1")
+        dependencies = ProjectFinalValidationDependencies(SimulatedValidator(), SimulatedReviewer())
+        store, _ = self.prepare(["TASK-001"])
+        runner = self.project_runner(store, Developer(self.root), final_validation=dependencies)
+        self.assertIs(runner.final_validation, dependencies)
+
+    def test_validate_locked_reuses_parent_lock_without_nested_acquisition(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        completed = self.project_runner(store, Developer(self.root)).run(
+            ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        validator = ProjectValidator(plans_dir=store.root, project_runs_dir=self.root / "project-runs",
+                                     locks_dir=self.locks, test_runner=Tests(self.root))
+        reviewer, agent = self._global_review_runner(store, self._approved_global(("REQ-001",)))
+        with ProjectLock(self.locks, self.project) as lock:
+            with patch.object(ProjectLock, "__enter__", side_effect=AssertionError("nested lock")):
+                result = validator.validate_locked(completed.run_id, lock, allow_local_test_execution=True)
+                review = reviewer.review_locked(completed.run_id, lock, allow_local_test_execution=True)
+        self.assertEqual(result.status, "succeeded")
+        self.assertEqual((review.status, agent.calls), ("approved", 1))
+
+    def test_validate_and_validate_locked_have_equivalent_results(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        completed = self.project_runner(store, Developer(self.root)).run(
+            ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        validator = ProjectValidator(plans_dir=store.root, project_runs_dir=self.root / "project-runs",
+                                     locks_dir=self.locks, test_runner=Tests(self.root))
+        standalone = validator.validate(completed.run_id, allow_local_test_execution=True)
+        with ProjectLock(self.locks, self.project) as lock:
+            inherited = validator.validate_locked(completed.run_id, lock, allow_local_test_execution=True)
+        self.assertEqual((standalone.status, standalone.reason), (inherited.status, inherited.reason))
+        self.assertEqual(standalone.report["checks"], inherited.report["checks"])
+
+    def test_injected_final_validation_never_instantiates_or_calls_codex_during_run(self) -> None:
+        calls: list[str] = []
+        class SimulatedValidator:
+            def validate_locked(self, *args, **kwargs):
+                calls.append("validate")
+        class SimulatedReviewer:
+            def review_locked(self, *args, **kwargs):
+                calls.append("review")
+        dependencies = ProjectFinalValidationDependencies(SimulatedValidator(), SimulatedReviewer())
+        store, plan_id = self.prepare(["TASK-001"])
+        result = self.project_runner(store, Developer(self.root), final_validation=dependencies).run(
+            ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        self.assertEqual(result.status, "succeeded")
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

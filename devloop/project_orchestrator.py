@@ -11,7 +11,7 @@ import subprocess
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Protocol
 
 from .budget import BudgetLimits, BudgetManager
 from .orchestrator import Orchestrator, OrchestratorConfig, OrchestratorResult, ProjectLock
@@ -23,6 +23,41 @@ from .workspace import WorkspaceInfo, WorkspaceManager
 from .project_context import add_completed, initial as initial_context, render as render_context, save as save_context
 from .project_state import ProjectStateStore
 from .resume import ResumeManager
+
+class ProjectFinalValidation(Protocol):
+    """Contract reserved for the final project-validation milestone.
+
+    It deliberately exposes only operations that accept the Project Run's
+    already-held lease.  A future lifecycle integration therefore cannot
+    accidentally acquire a second incompatible lock from a child workflow.
+    """
+
+    def validate_locked(self, run_id: str, lock: ProjectLock, *,
+                        allow_local_test_execution: bool = False,
+                        allow_docker_test_execution: bool = False) -> object: ...
+
+
+class ProjectFinalReview(Protocol):
+    """Read-only semantic review counterpart using the same inherited lease."""
+
+    def review_locked(self, run_id: str, lock: ProjectLock, *,
+                      allow_local_test_execution: bool = False,
+                      allow_docker_test_execution: bool = False,
+                      model: str | None = None, reasoning_effort: str | None = None,
+                      timeout_seconds: float = 600.0) -> object: ...
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectFinalValidationDependencies:
+    """Explicit collaborators for a later final-validation lifecycle step.
+
+    The orchestrator stores this bundle but does not invoke it in 7.3.1.
+    Keeping it injected makes regular project runs independent from Codex
+    construction and keeps tests fully simulated.
+    """
+
+    validator: ProjectFinalValidation
+    reviewer: ProjectFinalReview
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,13 +106,22 @@ class ProjectOrchestrator:
     def __init__(self, factory: Callable[[SharedWorkspaceManager, Path], Orchestrator], *,
                  plans_dir: Path | str | None = None, project_runs_dir: Path | str | None = None,
                  workspace_manager: WorkspaceManager | None = None, locks_dir: Path | str | None = None,
-                 progress: Callable[[str], None] | None = None) -> None:
+                 progress: Callable[[str], None] | None = None,
+                 final_validation: ProjectFinalValidationDependencies | None = None) -> None:
         self._factory = factory
         self._plans = PlanStore(plans_dir)
         self._runs_dir = Path(project_runs_dir) if project_runs_dir else Path(__file__).resolve().parents[1] / "project-runs"
         self._workspace_manager = workspace_manager or WorkspaceManager()
         self._locks_dir = Path(locks_dir) if locks_dir is not None else Path(__file__).resolve().parents[1] / "locks"
         self._progress = progress or (lambda message: None)
+        # Stored for the next milestone only: current run/resume semantics are
+        # intentionally unchanged and never instantiate or call these objects.
+        self._final_validation = final_validation
+
+    @property
+    def final_validation(self) -> ProjectFinalValidationDependencies | None:
+        """Injected final-validation collaborators, if the caller supplied any."""
+        return self._final_validation
 
     def run(self, config: ProjectRunConfig) -> ProjectRunResult:
         self._announce("projet : démarrage")
