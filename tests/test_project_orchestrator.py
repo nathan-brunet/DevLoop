@@ -16,6 +16,9 @@ from devloop.planning import PlanStore, load_specification, plan_from_json, plan
 from devloop.project_orchestrator import ProjectOrchestrator, ProjectRunConfig, SharedWorkspaceManager, _remaining
 from devloop.project_state import ProjectStateStore
 from devloop.project_validation import ProjectValidator
+from devloop.project_global_review import ProjectGlobalReviewer
+from devloop.agents.global_reviewer import GlobalReviewerReport, GlobalReviewerRun, RequirementAssessment
+from devloop.project_context import save as save_context
 from devloop.task_generator import TaskGenerator
 from devloop.test_runner import TestReport, TestRunPaths, TestStatus, project_fingerprint
 from devloop.workspace import WorkspaceManager
@@ -1070,6 +1073,78 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
                 result = ProjectValidator(plans_dir=store.root, project_runs_dir=self.root / "project-runs", locks_dir=self.locks,
                     test_runner=tests).validate(completed.run_id, allow_local_test_execution=True)
                 self.assertEqual(result.status, "impossible")
+
+    def _global_review_runner(self, store, report, mutate=None):
+        outer = self
+        class FakeGlobalReviewer:
+            def __init__(inner): inner.calls = 0; inner.evidence = None
+            def review(inner, project, evidence, requirements, **kwargs):
+                inner.calls += 1; inner.evidence = evidence
+                if mutate: mutate(Path(project))
+                return GlobalReviewerRun(codex(outer.root, "global-review"), report)
+        agent = FakeGlobalReviewer()
+        validator = ProjectValidator(plans_dir=store.root, project_runs_dir=self.root / "project-runs", locks_dir=self.locks,
+                                     test_runner=Tests(self.root))
+        return ProjectGlobalReviewer(agent, validator, project_runs_dir=self.root / "project-runs", locks_dir=self.locks), agent
+
+    @staticmethod
+    def _approved_global(requirements, historical=()):
+        return GlobalReviewerReport("approved", "approved", tuple(RequirementAssessment(item, "passed", "evidence") for item in requirements),
+            (), (), (), tuple(historical), ())
+
+    def test_global_reviewer_approval_receives_original_specification(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        completed = self.project_runner(store, Developer(self.root)).run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        reviewer, agent = self._global_review_runner(store, self._approved_global(("REQ-001",)))
+        result = reviewer.review(completed.run_id, allow_local_test_execution=True)
+        self.assertEqual((result.status, agent.calls), ("approved", 1))
+        self.assertIn("# Project", agent.evidence["specification"])
+
+    def test_global_reviewer_skips_agent_when_deterministic_validation_fails(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        completed = self.project_runner(store, Developer(self.root)).run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        self.plan_paths.plan.write_text("altered", encoding="utf-8")
+        reviewer, agent = self._global_review_runner(store, self._approved_global(("REQ-001",)))
+        result = reviewer.review(completed.run_id, allow_local_test_execution=True)
+        self.assertEqual((result.status, agent.calls), ("blocked", 0))
+
+    def test_global_reviewer_refuses_real_worktree_mutation(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        completed = self.project_runner(store, Developer(self.root)).run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        reviewer, _ = self._global_review_runner(store, self._approved_global(("REQ-001",)), lambda path: (path / "during-review.py").write_text("x\n"))
+        self.assertEqual(reviewer.review(completed.run_id, allow_local_test_execution=True).status, "blocked")
+
+    def test_global_reviewer_refuses_protected_artifact_mutation(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        completed = self.project_runner(store, Developer(self.root)).run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        reviewer, _ = self._global_review_runner(store, self._approved_global(("REQ-001",)), lambda path: self.plan_paths.plan.write_text("changed", encoding="utf-8"))
+        self.assertEqual(reviewer.review(completed.run_id, allow_local_test_execution=True).status, "blocked")
+
+    def test_global_reviewer_refuses_unsatisfied_requirement_omitted_by_planner(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        completed = self.project_runner(store, Developer(self.root)).run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        report = self._approved_global(("REQ-001",))
+        report = GlobalReviewerReport(report.verdict, report.summary, report.requirements, report.blocking_problems, report.non_blocking_problems,
+            report.recommendations, report.historical_reassessment, report.limitations, ({"specification_reference":"SPEC-OMITTED","status":"failed","evidence":"absent"},))
+        reviewer, _ = self._global_review_runner(store, report)
+        self.assertEqual(reviewer.review(completed.run_id, allow_local_test_execution=True).status, "changes_required")
+
+    def test_global_reviewer_persists_valid_historical_reassessment(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        completed = self.project_runner(store, Developer(self.root)).run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        context = json.loads((completed.directory / "context.json").read_text(encoding="utf-8")); context["open_problems"]=[{"task":"TASK-001","problem":{"id":"ISSUE-1","blocking":False}}]
+        save_context(completed.directory, context); state=ProjectStateStore(completed.directory).load(); state["context_sha256"] = __import__("hashlib").sha256((completed.directory / "context.json").read_bytes()).hexdigest(); ProjectStateStore(completed.directory).save(state)
+        reviewer, _ = self._global_review_runner(store, self._approved_global(("REQ-001",), ({"task_id":"TASK-001","problem_id":"ISSUE-1","status":"still_open","evidence":"still observed"},)))
+        result=reviewer.review(completed.run_id, allow_local_test_execution=True)
+        self.assertEqual(result.status,"approved"); self.assertIn("\"problem_id\": \"ISSUE-1\"", (result.report_path).read_text(encoding="utf-8"))
+
+    def test_global_reviewer_rejects_incoherent_historical_reassessment(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        completed = self.project_runner(store, Developer(self.root)).run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        context = json.loads((completed.directory / "context.json").read_text(encoding="utf-8")); context["open_problems"]=[{"task":"TASK-001","problem":{"id":"ISSUE-1","blocking":False}}]
+        save_context(completed.directory, context); state=ProjectStateStore(completed.directory).load(); state["context_sha256"] = __import__("hashlib").sha256((completed.directory / "context.json").read_bytes()).hexdigest(); ProjectStateStore(completed.directory).save(state)
+        reviewer, _ = self._global_review_runner(store, self._approved_global(("REQ-001",), ()))
+        self.assertEqual(reviewer.review(completed.run_id, allow_local_test_execution=True).status,"blocked")
 
 
 if __name__ == "__main__":

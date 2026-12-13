@@ -25,6 +25,7 @@
 - Observable progress is sanitized and optional: preserve raw JSONL, do not expose prompts, reasoning, credentials, or untrusted control characters by default; read-only workflow commands never launch agents or tests.
 - Project progress relays only sanitized child workflow stages and durable project outcomes, with immediate flushing. `--verbose` may expose authorized Codex event metadata only; it must never expose prompts, raw payloads, reasoning, or sensitive text.
 - Global project validation is a separate deterministic command: it acquires the project lock, checks durable evidence and reruns only the explicitly authorized independent TestRunner. Its structural requirement coverage is not semantic validation; it never launches agents, alters checkpoints, or resolves `resolution_uncertain` findings automatically.
+- The Global Reviewer is a single read-only Codex call after deterministic validation under the same project lock. It must report every requirement exactly once and may never mark historical problems resolved without explicit evidence.
 - Budgets use only Codex-reported counters, are checked before new agent calls, and are not quota estimates. Cache and reasoning counters must never be double-counted.
 - Project profiles are local TOML data only: reject unknown keys and never accept secrets, executable commands, or implicit authorization for local test execution.
 - Docker tests require a separate explicit CLI authorization and a local image; never pull, build, mount host secrets, or silently fall back to local execution.

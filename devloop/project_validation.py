@@ -71,6 +71,29 @@ class ProjectValidator:
                 report["structural_validation"] = "impossible"
                 return self._persist(directory, run_id, "impossible", str(exc), report)
 
+    def validate_locked(self, run_id: str, lock: ProjectLock, *, allow_local_test_execution: bool = False,
+                        allow_docker_test_execution: bool = False) -> ProjectValidationResult:
+        """Run the same validation while a caller already owns the project lock."""
+        directory = (self._runs_dir / run_id).resolve()
+        saved = _load_json(directory / "config.json")
+        project = Path(str(saved.get("project_dir", ""))).expanduser().resolve(); lock.require_for(project)
+        state = ProjectStateStore(directory).load()
+        report: dict[str, object] = {"format_version": 1, "run_id": run_id, "structural_validation": "not_run",
+            "semantic_validation": "not_performed", "checks": {}, "global_tests": None}
+        try:
+            workspace=self._structural_checks(directory,state,saved,report)
+            before={"head":git_head(workspace.workspace_dir),"fingerprint":project_fingerprint(workspace.workspace_dir),"clean":not bool(_git_status(workspace.workspace_dir))}
+            test_report=self._run_tests(workspace.workspace_dir,saved,allow_local_test_execution,allow_docker_test_execution)
+            report["global_tests"]=test_report.as_evidence()
+            after={"head":git_head(workspace.workspace_dir),"fingerprint":project_fingerprint(workspace.workspace_dir),"clean":not bool(_git_status(workspace.workspace_dir))}
+            if before!=after: raise ValueError("global tests modified validated project content")
+            self._validate_global_test_evidence(test_report,saved,before["fingerprint"])
+            report["structural_validation"]="passed"
+            return self._persist(directory,run_id,"succeeded" if test_report.status is TestStatus.PASSED else "failed",
+                "deterministic structural validation passed" if test_report.status is TestStatus.PASSED else f"global tests {test_report.status}",report)
+        except ValueError as exc:
+            report["structural_validation"]="impossible"; return self._persist(directory,run_id,"impossible",str(exc),report)
+
     def _structural_checks(self, directory: Path, state: dict[str, object], saved: dict[str, object],
                            report: dict[str, object]):
         if state.get("run_id") != directory.name or state.get("status") != "succeeded":
@@ -78,7 +101,8 @@ class ProjectValidator:
         project = validate_git_target_project(Path(str(saved.get("project_dir", ""))), require_clean=True)
         task_order, task_paths = _resume_task_paths(state)
         completed = _completed_tasks(state, task_order)
-        plan_path = self._plans.open(str(saved.get("plan_id", ""))).plan
+        plan_paths = self._plans.open(str(saved.get("plan_id", "")))
+        plan_path = plan_paths.plan
         if _sha256(plan_path) != state.get("plan_fingerprint"):
             raise ValueError("project plan fingerprint changed")
         plan = _load_json(plan_path)
@@ -86,7 +110,8 @@ class ProjectValidator:
         if not isinstance(tasks, list):
             raise ValueError("plan tasks are unavailable")
         planned = {item.get("id"): item for item in tasks if isinstance(item, dict) and isinstance(item.get("id"), str)}
-        plan_order = [item.get("id") for item in tasks if isinstance(item, dict) and isinstance(item.get("id"), str)]
+        validation = _load_json(plan_paths.validation)
+        plan_order = validation.get("task_order") if isinstance(validation.get("task_order"), list) else []
         if len(plan_order) != len(tasks) or task_order != tuple(plan_order) or completed != plan_order:
             raise ValueError("completed tasks do not exactly match validated plan")
         fingerprints = state.get("task_fingerprints")
@@ -167,7 +192,7 @@ class ProjectValidator:
         review = next((row.get("report") for row in reversed(steps) if isinstance(row, dict) and row.get("stage") == "review" and isinstance(row.get("report"), dict)), None) if isinstance(steps, list) else None
         criteria = review.get("acceptance_criteria") if isinstance(review, dict) else None
         expected = {criterion.id for criterion in load_task(task_path).identified_acceptance_criteria}
-        if not isinstance(criteria, list) or {row.get("criterion_id") for row in criteria if isinstance(row, dict)} != expected:
+        if not isinstance(criteria, list) or len(criteria) != len(expected) or {row.get("criterion_id") for row in criteria if isinstance(row, dict)} != expected:
             raise ValueError(f"review acceptance criteria are incoherent: {task_id}")
         if any(not isinstance(row, dict) or row.get("status") != "passed" for row in criteria):
             raise ValueError(f"review acceptance criterion is not passed: {task_id}")
