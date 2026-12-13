@@ -38,7 +38,8 @@ class ProjectValidator:
         self._tests = test_runner or TestRunner(runs_dir=self._runs_dir / "validation-tests")
 
     def validate(self, run_id: str, *, allow_local_test_execution: bool = False,
-                 allow_docker_test_execution: bool = False) -> ProjectValidationResult:
+                 allow_docker_test_execution: bool = False,
+                 test_timeout_seconds: float | None = None) -> ProjectValidationResult:
         directory = (self._runs_dir / run_id).resolve()
         if directory.parent != self._runs_dir.resolve() or not run_id.startswith("project-"):
             raise ValueError("invalid project run identifier")
@@ -46,10 +47,12 @@ class ProjectValidator:
         project = Path(str(saved.get("project_dir", ""))).expanduser().resolve()
         with ProjectLock(self._locks_dir, project) as lock:
             return self.validate_locked(run_id, lock, allow_local_test_execution=allow_local_test_execution,
-                                        allow_docker_test_execution=allow_docker_test_execution)
+                                        allow_docker_test_execution=allow_docker_test_execution,
+                                        test_timeout_seconds=test_timeout_seconds)
 
     def validate_locked(self, run_id: str, lock: ProjectLock, *, allow_local_test_execution: bool = False,
-                        allow_docker_test_execution: bool = False) -> ProjectValidationResult:
+                        allow_docker_test_execution: bool = False,
+                        test_timeout_seconds: float | None = None) -> ProjectValidationResult:
         """Run the same validation while a caller already owns the project lock."""
         directory = (self._runs_dir / run_id).resolve()
         if directory.parent != self._runs_dir.resolve() or not run_id.startswith("project-"):
@@ -59,17 +62,19 @@ class ProjectValidator:
         lock.require_for(project)
         state = ProjectStateStore(directory).load()
         return self._validate_under_lock(directory, run_id, state, saved, allow_local_test_execution,
-                                         allow_docker_test_execution)
+                                         allow_docker_test_execution, test_timeout_seconds)
 
     def _validate_under_lock(self, directory: Path, run_id: str, state: dict[str, object], saved: dict[str, object],
-                             allow_local_test_execution: bool, allow_docker_test_execution: bool) -> ProjectValidationResult:
+                             allow_local_test_execution: bool, allow_docker_test_execution: bool,
+                             test_timeout_seconds: float | None) -> ProjectValidationResult:
         """Single implementation shared by standalone and parent-lease validation."""
         report: dict[str, object] = {"format_version": 1, "run_id": run_id, "structural_validation": "not_run",
             "semantic_validation": "not_performed", "checks": {}, "global_tests": None}
         try:
             workspace=self._structural_checks(directory,state,saved,report)
             before={"head":git_head(workspace.workspace_dir),"fingerprint":project_fingerprint(workspace.workspace_dir),"clean":not bool(_git_status(workspace.workspace_dir))}
-            test_report=self._run_tests(workspace.workspace_dir,saved,allow_local_test_execution,allow_docker_test_execution)
+            test_report=self._run_tests(workspace.workspace_dir,saved,allow_local_test_execution,allow_docker_test_execution,
+                                        test_timeout_seconds)
             report["global_tests"]=test_report.as_evidence()
             after={"head":git_head(workspace.workspace_dir),"fingerprint":project_fingerprint(workspace.workspace_dir),"clean":not bool(_git_status(workspace.workspace_dir))}
             if before!=after: raise ValueError("global tests modified validated project content")
@@ -198,19 +203,23 @@ class ProjectValidator:
         if backend == "docker" and test_report.cleanup != "removed":
             raise ValueError("global Docker test cleanup is incoherent")
 
-    def _run_tests(self, workspace: Path, saved: dict[str, object], allow_local: bool, allow_docker: bool) -> TestReport:
+    def _run_tests(self, workspace: Path, saved: dict[str, object], allow_local: bool, allow_docker: bool,
+                   timeout_override: float | None = None) -> TestReport:
         backend = saved.get("test_backend", "local")
+        timeout = timeout_override if timeout_override is not None else float(saved.get("test_timeout_seconds", 300.0))
+        if timeout <= 0:
+            raise ValueError("global test deadline reached")
         if backend == "local":
             if not allow_local:
                 raise ValueError("local global tests require --allow-local-test-execution")
             return self._tests.run_preset(workspace, str(saved.get("test_preset", "")), allow_local_execution=True,
-                                          timeout_seconds=float(saved.get("test_timeout_seconds", 300.0)))
+                                          timeout_seconds=timeout)
         if backend == "docker":
             if not allow_docker:
                 raise ValueError("Docker global tests require --allow-docker-test-execution")
             from .docker_runner import DockerOptions
             return self._tests.run_preset(workspace, str(saved.get("test_preset", "")), allow_local_execution=False,
-                                          timeout_seconds=float(saved.get("test_timeout_seconds", 300.0)), backend="docker",
+                                          timeout_seconds=timeout, backend="docker",
                                           docker_options=DockerOptions(str(saved.get("docker_image") or "")), allow_docker_execution=True)
         raise ValueError("persisted test backend is invalid")
 

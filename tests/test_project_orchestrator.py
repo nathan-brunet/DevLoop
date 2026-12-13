@@ -1204,25 +1204,32 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
         self.assertEqual(result.status, "succeeded")
         self.assertEqual(calls, [])
 
-    def _final_dependencies(self, validation_status="succeeded", review_status="approved"):
+    def _final_dependencies(self, validation_status="succeeded", review_status="approved", review_usage=None):
         calls: list[tuple[str, object]] = []
         outer = self
         class SimulatedValidator:
             def validate_locked(inner, run_id, lock, **kwargs):
                 lock.require_for(outer.project); calls.append(("validation", run_id))
-                return ProjectValidationResult(run_id, validation_status, "simulated validation",
-                    outer.root / "global-validation.json", {"status": validation_status})
+                path = outer.root / "project-runs" / run_id / "global-validation.json"
+                path.write_text(json.dumps({"status": validation_status}), encoding="utf-8")
+                return ProjectValidationResult(run_id, validation_status, "simulated validation", path,
+                    {"status": validation_status})
         class SimulatedReviewer:
             def review_locked(inner, run_id, lock, **kwargs):
                 lock.require_for(outer.project); calls.append(("review", kwargs.get("deterministic_validation")))
-                return GlobalReviewResult(run_id, review_status, "simulated review", outer.root / "global-review.json")
+                path = outer.root / "project-runs" / run_id / "global-review.json"
+                usage = {"input_tokens": 1, "cached_input_tokens": 0, "output_tokens": 1,
+                         "reasoning_tokens": None} if review_usage is None else review_usage
+                path.write_text(json.dumps({"agent": {"logs": str(outer.root / "global-review.log"), "usage": usage}}),
+                                encoding="utf-8")
+                return GlobalReviewResult(run_id, review_status, "simulated review", path)
         return ProjectFinalValidationDependencies(SimulatedValidator(), SimulatedReviewer()), calls
 
     def test_final_validation_approves_completed_project(self) -> None:
         dependencies, calls = self._final_dependencies()
         store, plan_id = self.prepare(["TASK-001", "TASK-002"])
         result = self.project_runner(store, Developer(self.root), final_validation=dependencies).run(
-            ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=4,
+            ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=5,
                              enable_final_validation=True))
         self.assertEqual(result.status, "succeeded")
         self.assertEqual([item[0] for item in calls], ["validation", "review"])
@@ -1232,7 +1239,7 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
         dependencies, calls = self._final_dependencies(validation_status="failed")
         store, plan_id = self.prepare(["TASK-001"])
         result = self.project_runner(store, Developer(self.root), final_validation=dependencies).run(
-            ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2,
+            ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=3,
                              enable_final_validation=True))
         self.assertEqual(result.status, "failed")
         self.assertEqual([item[0] for item in calls], ["validation"])
@@ -1241,7 +1248,7 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
         dependencies, calls = self._final_dependencies(review_status="changes_required")
         store, plan_id = self.prepare(["TASK-001"])
         result = self.project_runner(store, Developer(self.root), final_validation=dependencies).run(
-            ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2,
+            ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=3,
                              enable_final_validation=True))
         state = ProjectStateStore(result.directory).load()
         self.assertEqual(result.status, "failed")
@@ -1252,7 +1259,7 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
         dependencies, calls = self._final_dependencies(review_status="blocked")
         store, plan_id = self.prepare(["TASK-001"])
         result = self.project_runner(store, Developer(self.root), final_validation=dependencies).run(
-            ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2,
+            ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=3,
                              enable_final_validation=True))
         self.assertEqual(result.status, "failed")
         self.assertEqual([item[0] for item in calls], ["validation", "review"])
@@ -1272,7 +1279,7 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
         # must not run tests a second time.
         dependencies = ProjectFinalValidationDependencies(validator, reviewer)
         result = self.project_runner(store, Developer(self.root), final_validation=dependencies).run(
-            ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2,
+            ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=3,
                              enable_final_validation=True))
         self.assertEqual((result.status, global_tests.global_calls, agent.calls), ("succeeded", 1, 1))
 
@@ -1292,6 +1299,100 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
             ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
         self.assertEqual(result.status, "succeeded")
         self.assertEqual(calls, [])
+
+    def test_final_global_review_is_counted_with_child_calls(self) -> None:
+        dependencies, calls = self._final_dependencies()
+        store, plan_id = self.prepare(["TASK-001"])
+        result = self.project_runner(store, Developer(self.root), final_validation=dependencies).run(
+            ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=3,
+                             enable_final_validation=True))
+        state = ProjectStateStore(result.directory).load()
+        self.assertEqual((result.status, state["budget"]["agent_calls"]), ("succeeded", 3))
+        self.assertEqual([item[0] for item in calls], ["validation", "review"])
+        self.assertEqual(len(state["agent_call_references"]), 3)
+
+    def test_final_budget_exhaustion_prevents_global_reviewer(self) -> None:
+        dependencies, calls = self._final_dependencies()
+        store, plan_id = self.prepare(["TASK-001"])
+        result = self.project_runner(store, Developer(self.root), final_validation=dependencies).run(
+            ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2,
+                             enable_final_validation=True))
+        state = ProjectStateStore(result.directory).load()
+        self.assertEqual((result.status, [item[0] for item in calls]), ("budget_exhausted", ["validation"]))
+        self.assertEqual(state["final_validation"]["phase"], "budget_exhausted")
+
+    def test_invalid_global_report_remains_counted(self) -> None:
+        dependencies, calls = self._final_dependencies(review_status="blocked", review_usage={})
+        store, plan_id = self.prepare(["TASK-001"])
+        result = self.project_runner(store, Developer(self.root), final_validation=dependencies).run(
+            ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=3,
+                             enable_final_validation=True))
+        state = ProjectStateStore(result.directory).load()
+        self.assertEqual((result.status, state["budget"]["agent_calls"]), ("failed", 3))
+        self.assertEqual([item[0] for item in calls], ["validation", "review"])
+        self.assertEqual(state["budget"]["unknown_usage_calls"], 1)
+        self.assertEqual(state["final_validation"]["review"]["phase"], "intent")
+
+    def test_unknown_child_usage_blocks_token_limited_global_review(self) -> None:
+        class UnknownDeveloper(Developer):
+            def implement(inner, task, project_dir, **kwargs):
+                run = super().implement(task, project_dir, **kwargs)
+                unknown = CodexRunResult(run.codex_result.status, run.codex_result.final_response,
+                    run.codex_result.exit_code, run.codex_result.duration_seconds, run.codex_result.paths,
+                    run.codex_result.error_message, run.codex_result.structured_response, CodexUsage())
+                return DeveloperRun(unknown, run.report)
+        dependencies, calls = self._final_dependencies()
+        store, plan_id = self.prepare(["TASK-001"])
+        result = self.project_runner(store, UnknownDeveloper(self.root), final_validation=dependencies).run(
+            ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_input_tokens=10,
+                             enable_final_validation=True))
+        state = ProjectStateStore(result.directory).load()
+        # The unknown Developer usage blocks the next child intervention
+        # conservatively, so the final phase is never eligible to begin.
+        self.assertEqual((result.status, [item[0] for item in calls]), ("budget_exhausted", []))
+        self.assertEqual(state["budget"]["unknown_usage_calls"], 1)
+
+    def test_final_validation_evidence_and_intent_are_persisted(self) -> None:
+        dependencies, _ = self._final_dependencies()
+        store, plan_id = self.prepare(["TASK-001"])
+        result = self.project_runner(store, Developer(self.root), final_validation=dependencies).run(
+            ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=3,
+                             enable_final_validation=True))
+        state = ProjectStateStore(result.directory).load(); final = state["final_validation"]
+        self.assertEqual((final["enabled"], final["phase"], final["verdict"]), (True, "approved", "approved"))
+        self.assertIn("sha256", final["deterministic"])
+        self.assertEqual(final["review"]["phase"], "intent")
+        self.assertIn("agent_reference", final["review"])
+        events = [json.loads(line)["event"] for line in (result.directory / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertTrue({"global_validation_started", "global_validation_finished", "global_review_intent",
+                         "global_review_returned", "global_review_finished"}.issubset(events))
+
+    def test_final_phase_respects_remaining_project_deadline(self) -> None:
+        clock = [0.0]
+        dependencies, calls = self._final_dependencies()
+        original_validator = dependencies.validator
+        class ExpiringValidator:
+            def validate_locked(inner, *args, **kwargs):
+                result = original_validator.validate_locked(*args, **kwargs)
+                clock[0] = 10.0
+                return result
+        dependencies = ProjectFinalValidationDependencies(ExpiringValidator(), dependencies.reviewer)
+        store, plan_id = self.prepare(["TASK-001"])
+        with patch("devloop.project_orchestrator.time.monotonic", side_effect=lambda: clock[0]):
+            result = self.project_runner(store, Developer(self.root), final_validation=dependencies).run(
+                ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=3,
+                                 project_timeout_seconds=5.0, enable_final_validation=True))
+        self.assertEqual((result.status, [item[0] for item in calls]), ("timed_out", ["validation"]))
+
+    def test_resume_refuses_run_requiring_final_validation(self) -> None:
+        dependencies, _ = self._final_dependencies()
+        store, plan_id = self.prepare(["TASK-001"])
+        runner = self.project_runner(store, Developer(self.root), final_validation=dependencies)
+        stopped = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2,
+                                               enable_final_validation=True))
+        self.assertEqual(stopped.status, "budget_exhausted")
+        with self.assertRaisesRegex(ValueError, "final validation"):
+            runner.resume(stopped.run_id, allow_local_test_execution=True, max_agent_calls=3)
 
 
 if __name__ == "__main__":

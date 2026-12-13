@@ -38,7 +38,8 @@ class ProjectFinalValidation(Protocol):
 
     def validate_locked(self, run_id: str, lock: ProjectLock, *,
                         allow_local_test_execution: bool = False,
-                        allow_docker_test_execution: bool = False) -> "ProjectValidationResult": ...
+                        allow_docker_test_execution: bool = False,
+                        test_timeout_seconds: float | None = None) -> "ProjectValidationResult": ...
 
 
 class ProjectFinalReview(Protocol):
@@ -188,6 +189,8 @@ class ProjectOrchestrator:
         if eligible:
             try:
                 saved = _load_json(directory / "config.json")
+                if bool(saved.get("enable_final_validation")):
+                    raise ValueError("project runs requiring final validation cannot resume before final-validation resume support")
                 project = validate_git_target_project(Path(str(saved.get("project_dir", ""))), require_clean=True)
                 task_order, task_paths = _resume_task_paths(state)
                 if _sha256(self._plans.open(str(saved["plan_id"])).plan) != state.get("plan_fingerprint"):
@@ -220,6 +223,8 @@ class ProjectOrchestrator:
                        outputs: int | None) -> ProjectRunResult:
         if state.get("run_id") != directory.name:
             raise ValueError("project state identifier does not match its directory")
+        if bool(saved.get("enable_final_validation")):
+            raise ValueError("project runs requiring final validation cannot resume before final-validation resume support")
         if state.get("status") not in {"budget_exhausted", "timed_out", "interrupted"}:
             raise ValueError("project run is not resumable")
         active_task = state.get("active_task")
@@ -579,6 +584,18 @@ class ProjectOrchestrator:
                 if key in expected:
                     raise ValueError("completed workflow usage evidence is duplicated")
                 expected[key] = (workflow_id, str(step["stage"]), step["usage"])
+        final = state.get("final_validation")
+        review = final.get("review") if isinstance(final, dict) else None
+        if isinstance(review, dict) and isinstance(review.get("agent_reference"), dict):
+            path = review.get("path")
+            if not isinstance(path, str):
+                raise ValueError("global review usage evidence is incoherent")
+            global_reference = _global_review_reference(Path(path), str(state.get("run_id", "")))
+            key = global_reference["key"]
+            if key in expected:
+                raise ValueError("global review usage evidence is duplicated")
+            expected[str(key)] = (str(global_reference["workflow_id"]), str(global_reference["stage"]),
+                                  global_reference["usage"])
         budget = BudgetManager(limits or BudgetLimits())
         seen: set[str] = set()
         for reference in references:
@@ -704,24 +721,80 @@ class ProjectOrchestrator:
             return self._finish(directory, state, "succeeded", "all tasks succeeded", completed, workspace, budget, started)
         if self._final_validation is None:
             return self._finish(directory, state, "failed", "final validation dependencies are unavailable", completed, workspace, budget, started)
+        final = state.get("final_validation")
+        if not isinstance(final, dict) or final.get("enabled") is not True:
+            return self._finish(directory, state, "failed", "final validation state is unavailable", completed, workspace, budget, started)
+        store = ProjectStateStore(directory)
+        remaining_time = config.project_timeout_seconds - (time.monotonic() - started)
+        if remaining_time <= 0:
+            final.update({"phase": "timed_out", "reason": "project deadline reached before global validation"})
+            store.save(state); self._save(directory, state, "global_validation_stopped", reason=final["reason"])
+            return self._finish(directory, state, "timed_out", str(final["reason"]), completed, workspace, budget, started)
+        final.update({"phase": "deterministic_started", "started_at": datetime.now(UTC).isoformat()})
+        store.save(state); self._save(directory, state, "global_validation_started")
         self._announce("validation globale : démarrage")
+        validation_started = time.monotonic()
         validation = self._final_validation.validator.validate_locked(
             str(state["run_id"]), lock,
             allow_local_test_execution=config.allow_local_test_execution,
-            allow_docker_test_execution=config.allow_docker_test_execution)
+            allow_docker_test_execution=config.allow_docker_test_execution,
+            test_timeout_seconds=min(config.test_timeout_seconds, remaining_time))
+        validation_duration = time.monotonic() - validation_started
+        final["deterministic"] = _final_evidence(validation.report_path, validation.status, validation.reason,
+                                                   validation_duration)
         if validation.status != "succeeded":
+            final["phase"] = "deterministic_failed"; store.save(state)
+            self._save(directory, state, "global_validation_finished", status=validation.status)
             return self._finish(directory, state, "failed", f"global validation {validation.status}: {validation.reason}",
                                 completed, workspace, budget, started)
+        final["phase"] = "deterministic_succeeded"; store.save(state)
+        self._save(directory, state, "global_validation_finished", status=validation.status,
+                   duration_seconds=validation_duration)
         self._announce("validation globale : succeeded")
+        remaining_time = config.project_timeout_seconds - (time.monotonic() - started)
+        if remaining_time <= 0:
+            final.update({"phase": "timed_out", "reason": "project deadline reached before global review"})
+            store.save(state); self._save(directory, state, "global_review_stopped", reason=final["reason"])
+            return self._finish(directory, state, "timed_out", str(final["reason"]), completed, workspace, budget, started)
+        stop_reason = budget.allowed()
+        if stop_reason is not None:
+            final.update({"phase": "budget_exhausted", "reason": stop_reason})
+            state["budget"] = asdict(budget.snapshot()); store.save(state)
+            self._save(directory, state, "global_review_stopped", reason=stop_reason, budget=state["budget"])
+            return self._finish(directory, state, "budget_exhausted", f"global review budget exhausted: {stop_reason}",
+                                completed, workspace, budget, started)
+        final["review"] = {"phase": "intent", "at": datetime.now(UTC).isoformat(),
+                           "timeout_seconds": min(config.agent_timeout_seconds, remaining_time)}
+        final["phase"] = "review_intent_persisted"; store.save(state)
+        self._save(directory, state, "global_review_intent", timeout_seconds=final["review"]["timeout_seconds"])
         self._announce("revue globale : démarrage")
+        review_started = time.monotonic()
         review = self._final_validation.reviewer.review_locked(
             str(state["run_id"]), lock,
             allow_local_test_execution=config.allow_local_test_execution,
             allow_docker_test_execution=config.allow_docker_test_execution,
-            deterministic_validation=validation)
+            timeout_seconds=min(config.agent_timeout_seconds, remaining_time), deterministic_validation=validation)
+        review_duration = time.monotonic() - review_started
+        reference = _global_review_reference(review.report_path, str(state["run_id"]))
+        budget.record(str(reference["agent_run"]), str(reference["stage"]), reference["usage"])
+        state["agent_call_references"] = _merge_agent_references(state.get("agent_call_references"), [reference])
+        state["budget"] = asdict(budget.snapshot())
+        final["review"].update(_final_evidence(review.report_path, review.status, review.reason, review_duration))
+        final["review"]["agent_reference"] = reference
+        final["phase"] = "review_returned"; store.save(state)
+        self._save(directory, state, "global_review_returned", status=review.status,
+                   duration_seconds=review_duration, budget=state["budget"])
+        self._announce(f"revue globale : {review.status}, durée {review_duration:.1f}s, appels cumulés {state['budget']['agent_calls']}")
+        if reference.get("evidence_invalid") is True:
+            final["phase"] = "review_usage_invalid"; store.save(state)
+            return self._finish(directory, state, "failed", "global review usage evidence is incoherent",
+                                completed, workspace, budget, started)
         if review.status != "approved":
+            final["phase"] = "review_failed"; store.save(state)
             return self._finish(directory, state, "failed", f"global review {review.status}: {review.reason}",
                                 completed, workspace, budget, started)
+        final["phase"] = "approved"; final["verdict"] = review.status; store.save(state)
+        self._save(directory, state, "global_review_finished", verdict=review.status)
         self._announce("revue globale : approved")
         return self._finish(directory, state, "succeeded", "all tasks and final validation succeeded", completed,
                             workspace, budget, started)
@@ -806,7 +879,8 @@ class ProjectOrchestrator:
         state: dict[str, object] = {"run_id": run_id, "plan_id": config.plan_id, "status": "running",
             "initial_head": git_head(project), "initial_fingerprint": project_fingerprint(project),
             "task_order": list(generated.task_order), "tasks": {}, "completed": [], "reason": None, "workspace": None,
-            "protected_artifacts": protected_artifacts, "violations": [], "agent_call_references": []}
+            "protected_artifacts": protected_artifacts, "violations": [], "agent_call_references": [],
+            "final_validation": {"enabled": config.enable_final_validation, "phase": "not_started"}}
         self._write(directory, "config.json", {**asdict(config), "project_dir": str(project)})
         self._write(directory, "state.json", state)
         (directory / "events.jsonl").write_text("", encoding="utf-8")
@@ -1102,6 +1176,54 @@ def _workflow_violations(report_path: Path) -> list[str]:
     report = _load_json(report_path)
     value = report.get("protected_files_modified", [])
     return list(value) if isinstance(value, list) and all(isinstance(item, str) for item in value) else []
+
+
+def _final_evidence(path: Path, status: str, reason: str, duration_seconds: float) -> dict[str, object]:
+    """Persist only durable, independently inspectable final-phase evidence."""
+    value: dict[str, object] = {"path": str(path), "status": status, "reason": reason,
+                                "duration_seconds": duration_seconds}
+    if path.is_file():
+        value["sha256"] = _sha256(path)
+    else:
+        value["evidence_missing"] = True
+    return value
+
+
+def _unknown_usage() -> dict[str, object]:
+    return {"input_tokens": None, "cached_input_tokens": None, "output_tokens": None,
+            "cache_write_input_tokens": None, "reasoning_output_tokens": None}
+
+
+def _usage_is_valid(value: object) -> bool:
+    if not isinstance(value, dict):
+        return False
+    names = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens",
+             "reasoning_output_tokens")
+    values = {name: value.get(name) for name in names}
+    if any(item is not None and (isinstance(item, bool) or not isinstance(item, int) or item < 0)
+           for item in values.values()):
+        return False
+    return not (isinstance(values["input_tokens"], int) and isinstance(values["cached_input_tokens"], int) and
+                values["cached_input_tokens"] > values["input_tokens"])
+
+
+def _global_review_reference(report_path: Path, run_id: str) -> dict[str, object]:
+    """Extract the one launched reviewer call, conservatively if its proof failed."""
+    try:
+        report = _load_json(report_path)
+        agent = report.get("agent") if isinstance(report, dict) else None
+    except (OSError, ValueError):
+        agent = None
+    if not isinstance(agent, dict) or not isinstance(agent.get("logs"), str):
+        return {"key": f"{run_id}:global-review:{report_path}", "agent_run": f"{run_id}:global-review:{report_path}",
+                "stage": "global_review", "usage": _unknown_usage(), "workflow_id": run_id,
+                "evidence_missing": True}
+    usage = agent.get("usage")
+    invalid = usage is not None and not _usage_is_valid(usage)
+    return {"key": f"{run_id}:global-review:{agent['logs']}", "agent_run": agent["logs"],
+            "stage": "global_review", "usage": usage if _usage_is_valid(usage) else _unknown_usage(),
+            "workflow_id": run_id, "evidence_missing": not isinstance(usage, dict),
+            "evidence_invalid": invalid}
 
 
 def _agent_references(report_path: Path, workflow_id: str) -> list[dict[str, object]]:
