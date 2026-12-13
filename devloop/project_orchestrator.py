@@ -167,7 +167,10 @@ class ProjectOrchestrator:
         tasks = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
         completed = state.get("completed") if isinstance(state.get("completed"), list) else []
         checkpoints = [tasks[item].get("checkpoint") for item in completed if isinstance(tasks.get(item), dict)]
-        eligible = (state.get("status") in {"budget_exhausted", "timed_out", "interrupted"} and
+        final_data = state.get("final_validation")
+        final_running = (state.get("status") == "running" and isinstance(final_data, dict) and
+                         final_data.get("enabled") is True)
+        eligible = ((state.get("status") in {"budget_exhausted", "timed_out", "interrupted"} or final_running) and
                     state.get("safe_step") == "task_finalized" and state.get("active_task") is None and
                     state.get("active_workflow_id") is None)
         reason = None if eligible else "run is terminal, active, or not at a safe task boundary"
@@ -189,8 +192,6 @@ class ProjectOrchestrator:
         if eligible:
             try:
                 saved = _load_json(directory / "config.json")
-                if bool(saved.get("enable_final_validation")):
-                    raise ValueError("project runs requiring final validation cannot resume before final-validation resume support")
                 project = validate_git_target_project(Path(str(saved.get("project_dir", ""))), require_clean=True)
                 task_order, task_paths = _resume_task_paths(state)
                 if _sha256(self._plans.open(str(saved["plan_id"])).plan) != state.get("plan_fingerprint"):
@@ -208,24 +209,36 @@ class ProjectOrchestrator:
                 if _sha256(directory / "context.json") != state.get("context_sha256") or not _context_matches(context, verified_completed):
                     raise ValueError("persistent context is incoherent")
                 self._restore_budget(state)
+                final = state.get("final_validation")
+                review = final.get("review") if isinstance(final, dict) else None
+                if isinstance(final, dict) and final.get("enabled") is True and isinstance(review, dict) and review.get("phase") == "intent":
+                    raise ValueError("global review intent is ambiguous and cannot be resumed")
             except (KeyError, ValueError, OSError) as exc:
                 eligible, reason = False, str(exc)
+        final = state.get("final_validation")
+        final_status = ({"enabled": final.get("enabled"), "phase": final.get("phase"),
+                         "review_phase": final.get("review", {}).get("phase") if isinstance(final.get("review"), dict) else None}
+                        if isinstance(final, dict) else None)
         return {"run_id": run_id, "status": state.get("status", "unknown"), "completed": completed,
                 "active_task": state.get("active_task"), "active_workflow_id": state.get("active_workflow_id"),
                 "last_checkpoint": checkpoints[-1] if checkpoints else None, "budget": state.get("budget"),
                 "safe_step": state.get("safe_step"), "resume_eligible": eligible, "resume_reason": reason,
                 "child_resume_eligible": child_eligible, "child_resume_reason": child_reason,
                 "checkpoint_reconciliation_eligible": reconciliation_eligible,
-                "checkpoint_reconciliation_reason": reconciliation_reason}
+                "checkpoint_reconciliation_reason": reconciliation_reason,
+                "final_validation": final_status}
 
     def _resume_locked(self, directory: Path, state: dict[str, object], saved: dict[str, object], lock: ProjectLock,
                        allow_local: bool, allow_docker: bool, calls: int | None, inputs: int | None,
                        outputs: int | None) -> ProjectRunResult:
         if state.get("run_id") != directory.name:
             raise ValueError("project state identifier does not match its directory")
-        if bool(saved.get("enable_final_validation")):
-            raise ValueError("project runs requiring final validation cannot resume before final-validation resume support")
-        if state.get("status") not in {"budget_exhausted", "timed_out", "interrupted"}:
+        final = state.get("final_validation")
+        final_recovery = (bool(saved.get("enable_final_validation")) and isinstance(final, dict) and
+                          final.get("enabled") is True and state.get("active_task") is None and
+                          state.get("active_workflow_id") is None and state.get("safe_step") == "task_finalized")
+        if state.get("status") not in ({"budget_exhausted", "timed_out", "interrupted", "running"} if final_recovery
+                                        else {"budget_exhausted", "timed_out", "interrupted"}):
             raise ValueError("project run is not resumable")
         active_task = state.get("active_task")
         active_workflow = state.get("active_workflow_id")
@@ -375,9 +388,7 @@ class ProjectOrchestrator:
             return self._finish(directory, state, "timed_out", str(exc), completed, workspace, budget, started)
         except (OSError, ValueError, RuntimeError) as exc:
             return self._finish(directory, state, "failed", str(exc), completed, workspace, budget, started)
-        # Final-validation lifecycle integration is deliberately not part of
-        # project resume until its durable resume contract exists (7.3.3).
-        return self._finish(directory, state, "succeeded", "all tasks succeeded", completed, workspace, budget, started)
+        return self._finish_after_tasks(directory, state, config, lock, completed, workspace, budget, started)
 
     def _validate_active_child(self, task_id: str, workflow_id: str, state: dict[str, object],
                                task_order: tuple[str, ...], task_paths: dict[str, Path], completed: list[str],
@@ -725,37 +736,56 @@ class ProjectOrchestrator:
         if not isinstance(final, dict) or final.get("enabled") is not True:
             return self._finish(directory, state, "failed", "final validation state is unavailable", completed, workspace, budget, started)
         store = ProjectStateStore(directory)
+        if isinstance(final.get("review"), dict) and final["review"].get("phase") == "intent":
+            raise ValueError("global review intent is ambiguous and cannot be resumed")
         remaining_time = config.project_timeout_seconds - (time.monotonic() - started)
         if remaining_time <= 0:
             final.update({"phase": "timed_out", "reason": "project deadline reached before global validation"})
             store.save(state); self._save(directory, state, "global_validation_stopped", reason=final["reason"])
             return self._finish(directory, state, "timed_out", str(final["reason"]), completed, workspace, budget, started)
-        final.update({"phase": "deterministic_started", "started_at": datetime.now(UTC).isoformat()})
-        store.save(state); self._save(directory, state, "global_validation_started")
-        self._announce("validation globale : démarrage")
-        validation_started = time.monotonic()
-        validation = self._final_validation.validator.validate_locked(
-            str(state["run_id"]), lock,
-            allow_local_test_execution=config.allow_local_test_execution,
-            allow_docker_test_execution=config.allow_docker_test_execution,
-            test_timeout_seconds=min(config.test_timeout_seconds, remaining_time))
-        validation_duration = time.monotonic() - validation_started
-        final["deterministic"] = _final_evidence(validation.report_path, validation.status, validation.reason,
-                                                   validation_duration)
-        if validation.status != "succeeded":
-            final["phase"] = "deterministic_failed"; store.save(state)
-            self._save(directory, state, "global_validation_finished", status=validation.status)
-            return self._finish(directory, state, "failed", f"global validation {validation.status}: {validation.reason}",
-                                completed, workspace, budget, started)
-        final["phase"] = "deterministic_succeeded"; store.save(state)
-        self._save(directory, state, "global_validation_finished", status=validation.status,
-                   duration_seconds=validation_duration)
+        validation = self._stored_final_validation(directory, state, workspace, config)
+        if validation is None:
+            final.update({"phase": "deterministic_started", "started_at": datetime.now(UTC).isoformat()})
+            store.save(state); self._save(directory, state, "global_validation_started")
+            self._announce("validation globale : démarrage")
+            validation_started = time.monotonic()
+            validation = self._final_validation.validator.validate_locked(
+                str(state["run_id"]), lock,
+                allow_local_test_execution=config.allow_local_test_execution,
+                allow_docker_test_execution=config.allow_docker_test_execution,
+                test_timeout_seconds=min(config.test_timeout_seconds, remaining_time))
+            validation_duration = time.monotonic() - validation_started
+            final["deterministic"] = _final_evidence(validation.report_path, validation.status, validation.reason,
+                                                       validation_duration)
+            if validation.status != "succeeded":
+                final["phase"] = "deterministic_failed"; store.save(state)
+                self._save(directory, state, "global_validation_finished", status=validation.status)
+                return self._finish(directory, state, "failed", f"global validation {validation.status}: {validation.reason}",
+                                    completed, workspace, budget, started)
+            final["phase"] = "deterministic_succeeded"; store.save(state)
+            self._save(directory, state, "global_validation_finished", status=validation.status,
+                       duration_seconds=validation_duration)
+        else:
+            self._announce("validation globale : preuve réutilisée")
         self._announce("validation globale : succeeded")
         remaining_time = config.project_timeout_seconds - (time.monotonic() - started)
         if remaining_time <= 0:
             final.update({"phase": "timed_out", "reason": "project deadline reached before global review"})
             store.save(state); self._save(directory, state, "global_review_stopped", reason=final["reason"])
             return self._finish(directory, state, "timed_out", str(final["reason"]), completed, workspace, budget, started)
+        reconciled = self._stored_global_review(directory, state)
+        if reconciled is not None:
+            review = reconciled
+            if review.status != "approved":
+                return self._finish(directory, state, "failed", f"global review {review.status}: {review.reason}",
+                                    completed, workspace, budget, started)
+            if config.project_timeout_seconds - (time.monotonic() - started) <= 0:
+                return self._finish(directory, state, "timed_out", "project deadline reached after global review",
+                                    completed, workspace, budget, started)
+            final["phase"] = "approved"; final["verdict"] = review.status; store.save(state)
+            self._save(directory, state, "global_review_reconciled", verdict=review.status)
+            return self._finish(directory, state, "succeeded", "all tasks and final validation succeeded", completed,
+                                workspace, budget, started)
         stop_reason = budget.allowed()
         if stop_reason is not None:
             final.update({"phase": "budget_exhausted", "reason": stop_reason})
@@ -781,6 +811,7 @@ class ProjectOrchestrator:
         state["budget"] = asdict(budget.snapshot())
         final["review"].update(_final_evidence(review.report_path, review.status, review.reason, review_duration))
         final["review"]["agent_reference"] = reference
+        final["review"]["phase"] = "returned"
         final["phase"] = "review_returned"; store.save(state)
         self._save(directory, state, "global_review_returned", status=review.status,
                    duration_seconds=review_duration, budget=state["budget"])
@@ -795,9 +826,64 @@ class ProjectOrchestrator:
                                 completed, workspace, budget, started)
         final["phase"] = "approved"; final["verdict"] = review.status; store.save(state)
         self._save(directory, state, "global_review_finished", verdict=review.status)
+        if config.project_timeout_seconds - (time.monotonic() - started) <= 0:
+            return self._finish(directory, state, "timed_out", "project deadline reached after global review",
+                                completed, workspace, budget, started)
         self._announce("revue globale : approved")
         return self._finish(directory, state, "succeeded", "all tasks and final validation succeeded", completed,
                             workspace, budget, started)
+
+    def _stored_final_validation(self, directory: Path, state: dict[str, object], workspace: WorkspaceInfo | None,
+                                 config: ProjectRunConfig):
+        """Return verified deterministic evidence, or None when it does not exist."""
+        final = state.get("final_validation")
+        evidence = final.get("deterministic") if isinstance(final, dict) else None
+        if evidence is None:
+            return None
+        if not isinstance(evidence, dict) or evidence.get("status") != "succeeded" or workspace is None:
+            raise ValueError("persistent deterministic validation evidence is incoherent")
+        path = Path(str(evidence.get("path", ""))).resolve()
+        expected_path = (directory / "global-validation.json").resolve()
+        if path != expected_path or evidence.get("sha256") != _sha256(path):
+            raise ValueError("persistent deterministic validation evidence changed")
+        report = _load_json(path)
+        checks = report.get("checks")
+        tests = report.get("global_tests")
+        if (report.get("run_id") != state.get("run_id") or report.get("status") != "succeeded" or
+                not isinstance(checks, dict) or checks.get("checkpoint_head") != state.get("expected_head") or
+                not isinstance(tests, dict) or tests.get("status") != "passed" or
+                tests.get("backend") != config.test_backend or
+                tests.get("project_fingerprint") != project_fingerprint(workspace.workspace_dir)):
+            raise ValueError("persistent deterministic validation evidence is incoherent")
+        from .project_validation import ProjectValidationResult
+        return ProjectValidationResult(str(state["run_id"]), "succeeded", str(evidence.get("reason", "")), path, report)
+
+    def _stored_global_review(self, directory: Path, state: dict[str, object]):
+        """Reconcile a persisted reviewer return without relaunching Codex."""
+        final = state.get("final_validation")
+        review = final.get("review") if isinstance(final, dict) else None
+        if review is None:
+            return None
+        if not isinstance(review, dict):
+            raise ValueError("persistent global review evidence is incoherent")
+        if review.get("phase") == "intent":
+            raise ValueError("global review intent is ambiguous and cannot be resumed")
+        if review.get("phase") != "returned":
+            return None
+        path = Path(str(review.get("path", ""))).resolve()
+        expected_path = (directory / "global-review.json").resolve()
+        if path != expected_path or review.get("sha256") != _sha256(path):
+            raise ValueError("persistent global review evidence changed")
+        report = _load_json(path)
+        if report.get("run_id") != state.get("run_id") or report.get("status") != review.get("status"):
+            raise ValueError("persistent global review evidence is incoherent")
+        reference = review.get("agent_reference")
+        actual = _global_review_reference(path, str(state["run_id"]))
+        if not isinstance(reference, dict) or any(reference.get(key) != actual.get(key)
+                                                  for key in ("key", "agent_run", "stage", "usage", "workflow_id")):
+            raise ValueError("persistent global review usage evidence is incoherent")
+        from .project_global_review import GlobalReviewResult
+        return GlobalReviewResult(str(state["run_id"]), str(review["status"]), str(review.get("reason", "")), path)
 
     @staticmethod
     def _verify_task_boundary(project: Path, workspace: WorkspaceInfo, expected_head: str | None,
@@ -1005,6 +1091,9 @@ def _resume_config(saved: dict[str, object], allow_local: bool, allow_docker: bo
         if previous is None or requested <= previous:
             raise ValueError("resume budget limits may only increase explicitly")
         return requested
+    enabled = saved.get("enable_final_validation", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("persisted final-validation configuration is invalid")
     try:
         return ProjectRunConfig(str(saved["plan_id"]), Path(str(saved["project_dir"])), str(saved["test_preset"]),
             allow_local_test_execution=allow_local, test_backend=str(saved.get("test_backend", "local")),
@@ -1014,7 +1103,7 @@ def _resume_config(saved: dict[str, object], allow_local: bool, allow_docker: bo
             test_timeout_seconds=float(saved.get("test_timeout_seconds", 300.0)),
             project_timeout_seconds=float(saved.get("project_timeout_seconds", 3600.0)),
             max_agent_calls=increase("max_agent_calls", calls), max_input_tokens=increase("max_input_tokens", inputs),
-            max_output_tokens=increase("max_output_tokens", outputs))
+            max_output_tokens=increase("max_output_tokens", outputs), enable_final_validation=enabled)
     except (KeyError, TypeError, ValueError) as exc:
         if isinstance(exc, ValueError) and "increase" in str(exc):
             raise
