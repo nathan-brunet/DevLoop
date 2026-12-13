@@ -1242,6 +1242,48 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
         reviewer, _ = self._global_review_runner(store, self._approved_global(("REQ-001",), ()))
         self.assertEqual(reviewer.review(completed.run_id, allow_local_test_execution=True).status,"blocked")
 
+    def test_independent_review_rechecks_completed_project_after_global_changes_required(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        rejected = GlobalReviewerReport("changes_required", "semantic concern",
+            (RequirementAssessment("REQ-001", "passed", "evidence"),), ("semantic concern",), (), (), (), ())
+        first_reviewer, first_agent = self._global_review_runner(store, rejected)
+        validator = ProjectValidator(plans_dir=store.root, project_runs_dir=self.root / "project-runs",
+                                     locks_dir=self.locks, test_runner=Tests(self.root))
+        runner = self.project_runner(store, Developer(self.root), final_validation=ProjectFinalValidationDependencies(validator, first_reviewer))
+        rejected_run = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True,
+            max_agent_calls=3, enable_final_validation=True))
+        before_state = (rejected_run.directory / "project-state.json").read_bytes()
+        before_review = (rejected_run.directory / "global-review.json").read_bytes()
+        second_reviewer, second_agent = self._global_review_runner(store, self._approved_global(("REQ-001",)))
+
+        reviewed = second_reviewer.review(rejected_run.run_id, allow_local_test_execution=True)
+
+        self.assertEqual((rejected_run.status, first_agent.calls, reviewed.status, second_agent.calls),
+                         ("failed", 1, "approved", 1))
+        self.assertEqual((rejected_run.directory / "project-state.json").read_bytes(), before_state)
+        self.assertEqual((rejected_run.directory / "global-review.json").read_bytes(), before_review)
+        self.assertTrue((rejected_run.directory / "global-validation-independent.json").is_file())
+        self.assertTrue((rejected_run.directory / "global-review-independent.json").is_file())
+
+    def test_independent_review_refuses_incomplete_or_altered_project_before_agent(self) -> None:
+        for kind, expected in (("incomplete", "project run is not a completed success"),
+                               ("altered", "project plan fingerprint changed")):
+            with self.subTest(kind=kind):
+                store, plan_id = self.prepare(["TASK-001"])
+                if kind == "incomplete":
+                    result = self.project_runner(store, Developer(self.root)).run(
+                        ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=1))
+                else:
+                    result = self.project_runner(store, Developer(self.root)).run(
+                        ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+                    self.plan_paths.plan.write_text("altered", encoding="utf-8")
+                reviewer, agent = self._global_review_runner(store, self._approved_global(("REQ-001",)))
+
+                review = reviewer.review(result.run_id, allow_local_test_execution=True)
+
+                self.assertEqual((review.status, agent.calls), ("blocked", 0))
+                self.assertEqual(review.reason, expected)
+
     def test_project_orchestrator_injects_final_validation_dependencies(self) -> None:
         class SimulatedValidator:
             def validate_locked(self, *args, **kwargs):

@@ -42,9 +42,10 @@ class ProjectGlobalReviewer:
             _report_name="global-validation-independent.json" if _report_name.endswith("-independent.json") else "global-validation.json"))
         state=ProjectStateStore(directory).load()
         payload={"run_id":run_id,"deterministic_validation":validation.report,"_report_name":_report_name}
+        if validation.status!="succeeded":
+            return self._persist(directory,run_id,"blocked",validation.reason,payload)
         if not _validation_evidence_is_coherent(validation,directory,state,project,saved):
             return self._persist(directory,run_id,"blocked","deterministic validation evidence is incoherent",payload)
-        if validation.status!="succeeded": return self._persist(directory,run_id,"blocked","deterministic validation did not succeed",payload)
         context=_load_json(directory/"context.json"); plan=_load_json(self._validator._plans.open(str(saved["plan_id"])).plan)
         requirements=tuple(item["id"] for item in plan.get("requirements",[]) if isinstance(item,dict) and isinstance(item.get("id"),str))
         children=[]

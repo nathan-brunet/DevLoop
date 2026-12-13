@@ -92,7 +92,8 @@ class ProjectValidator:
                            report: dict[str, object]):
         finalization_candidate = (state.get("status") == "running" and state.get("safe_step") == "task_finalized" and
                                   state.get("active_task") is None and state.get("active_workflow_id") is None)
-        if state.get("run_id") != directory.name or (state.get("status") != "succeeded" and not finalization_candidate):
+        review_refusal_candidate = _independent_review_refusal_candidate(directory, state, saved)
+        if state.get("run_id") != directory.name or (state.get("status") != "succeeded" and not finalization_candidate and not review_refusal_candidate):
             raise ValueError("project run is not a completed success")
         project = validate_git_target_project(Path(str(saved.get("project_dir", ""))), require_clean=True)
         task_order, task_paths = _resume_task_paths(state)
@@ -243,3 +244,38 @@ def _git_status(path: Path) -> str:
     import subprocess
     return subprocess.run(["git", "-C", str(path), "status", "--porcelain"], text=True, encoding="utf-8",
                           capture_output=True, check=True).stdout
+
+
+def _independent_review_refusal_candidate(directory: Path, state: dict[str, object],
+                                           saved: dict[str, object]) -> bool:
+    """Allow a fresh independent review after a proven semantic refusal only."""
+    final = state.get("final_validation")
+    if (state.get("status") != "failed" or state.get("terminal_status") != "failed" or
+            state.get("active_task") is not None or state.get("active_workflow_id") is not None or
+            state.get("safe_step") != "task_finalized" or saved.get("enable_final_validation") is not True or
+            not isinstance(final, dict) or final.get("enabled") is not True or final.get("phase") != "review_failed"):
+        return False
+    deterministic = final.get("deterministic")
+    review = final.get("review")
+    if not isinstance(deterministic, dict) or not isinstance(review, dict):
+        return False
+    deterministic_path = (directory / "global-validation.json").resolve()
+    review_path = (directory / "global-review.json").resolve()
+    if (deterministic.get("status") != "succeeded" or review.get("phase") != "returned" or
+            review.get("status") != "changes_required" or
+            Path(str(deterministic.get("path", ""))).resolve() != deterministic_path or
+            Path(str(review.get("path", ""))).resolve() != review_path or
+            deterministic.get("sha256") != _sha256(deterministic_path) or
+            review.get("sha256") != _sha256(review_path)):
+        return False
+    try:
+        validation_report = _load_json(deterministic_path)
+        review_report = _load_json(review_path)
+    except (OSError, ValueError):
+        return False
+    checks = validation_report.get("checks") if isinstance(validation_report, dict) else None
+    return (isinstance(validation_report, dict) and validation_report.get("run_id") == state.get("run_id") and
+            validation_report.get("status") == "succeeded" and isinstance(checks, dict) and
+            checks.get("checkpoint_head") == state.get("expected_head") and
+            isinstance(review_report, dict) and review_report.get("run_id") == state.get("run_id") and
+            review_report.get("status") == "changes_required")
