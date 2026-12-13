@@ -86,11 +86,14 @@ class ReviewerAgent:
         if not base_ref.strip():
             raise ValueError("base_ref must not be empty")
         project = validate_review_target(project_dir)
-        if test_report is not None and test_report.project_fingerprint != project_fingerprint(project):
+        current_fingerprint = project_fingerprint(project)
+        if test_report is not None and test_report.project_fingerprint != current_fingerprint:
             raise ValueError("test report is stale: the target project changed after test execution")
-        diagnostic = (failure_diagnostic(test_report, expected_fingerprint=project_fingerprint(project))
+        provenance = _verified_test_provenance(test_report, current_fingerprint)
+        diagnostic = (failure_diagnostic(test_report, expected_fingerprint=current_fingerprint)
                       if test_report is not None and test_report.status is TestStatus.FAILED else None)
-        prompt = self._build_prompt(task, developer_report, test_report, base_ref, test_policy, shared_context, diagnostic)
+        prompt = self._build_prompt(task, developer_report, test_report, base_ref, test_policy, shared_context,
+                                    diagnostic, provenance)
         result = self._client.run(
             prompt, project, sandbox="read-only", timeout_seconds=timeout_seconds, model=model,
             runs_dir=self._runs_dir, output_schema=reviewer_schema(), reasoning_effort=reasoning_effort,
@@ -106,7 +109,7 @@ class ReviewerAgent:
     @staticmethod
     def _build_prompt(task: DevelopmentTask, developer_report: JsonValue | None, test_report: TestReport | None,
                       base_ref: str, test_policy: AgentTestPolicy = AgentTestPolicy(), shared_context: str | None = None,
-                      test_diagnostic: str | None = None) -> str:
+                      test_diagnostic: str | None = None, test_provenance: dict[str, object] | None = None) -> str:
         source = files("devloop").joinpath("prompts", "reviewer.md").read_text(encoding="utf-8")
         criteria = "\n".join(f"- {item.id}: {item.text}" for item in task.identified_acceptance_criteria)
         constraints = "\n".join(f"- {item}" for item in task.constraints) or "- Aucune contrainte supplémentaire."
@@ -117,6 +120,8 @@ class ReviewerAgent:
         evidence = test_report.as_evidence() if test_report else None
         if evidence is not None and test_diagnostic is not None:
             evidence["failure_diagnostic"] = test_diagnostic
+        if evidence is not None and test_provenance is not None:
+            evidence["devloop_provenance"] = test_provenance
         test_evidence = json.dumps(evidence, ensure_ascii=False, indent=2) if evidence is not None else (
             "Aucun rapport TestRunner indépendant fourni."
         )
@@ -138,6 +143,15 @@ def reviewer_schema() -> dict[str, JsonValue]:
 def validate_review_target(project_dir: Path | str) -> Path:
     """The Reviewer permits dirty targets because they are its subject."""
     return validate_git_target_project(project_dir, require_clean=False)
+
+
+def _verified_test_provenance(test_report: TestReport | None, current_fingerprint: str) -> dict[str, object] | None:
+    if test_report is None:
+        return None
+    if test_report.project_fingerprint != current_fingerprint:
+        raise ValueError("test report is stale: the target project changed after test execution")
+    return {"verified_by": "DevLoop", "project_fingerprint_expected": current_fingerprint,
+            "project_fingerprint_reported": test_report.project_fingerprint, "project_fingerprint_matches": True}
 
 
 def _report_from_response(value: JsonValue | None, task: DevelopmentTask,

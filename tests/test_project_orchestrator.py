@@ -1105,6 +1105,12 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
         result = reviewer.review(completed.run_id, allow_local_test_execution=True)
         self.assertEqual((result.status, agent.calls), ("approved", 1))
         self.assertIn("# Project", agent.evidence["specification"])
+        self.assertEqual(agent.evidence["deterministic_controls"], {
+            "verified_by": "DevLoop", "validation_report_verified": True,
+            "project_run_id": completed.run_id,
+            "expected_head": agent.evidence["deterministic_validation"]["checks"]["checkpoint_head"],
+            "global_tests_status": "passed", "test_project_fingerprint_verified": True,
+        })
 
     def test_global_reviewer_skips_agent_when_deterministic_validation_fails(self) -> None:
         store, plan_id = self.prepare(["TASK-001"])

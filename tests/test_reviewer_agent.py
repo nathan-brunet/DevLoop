@@ -90,6 +90,24 @@ class ReviewerAgentTests(unittest.TestCase):
         self.assertIn('"run_id": "test-one"', client.calls[0]["prompt"])
         self.assertIn('"tests_run": 1', client.calls[0]["prompt"])
 
+    def test_verified_test_provenance_is_transmitted_with_matching_fingerprints(self) -> None:
+        client = FakeClient(self._result(report=self.report))
+        test_report = self._test_report()
+        with self._git_target():
+            ReviewerAgent(client).review(self.task, self.project, test_report=test_report)
+        prompt = client.calls[0]["prompt"]
+        fingerprint = project_fingerprint(self.project)
+        self.assertIn('"verified_by": "DevLoop"', prompt)
+        self.assertIn(f'"project_fingerprint_expected": "{fingerprint}"', prompt)
+        self.assertIn(f'"project_fingerprint_reported": "{fingerprint}"', prompt)
+        self.assertIn('"project_fingerprint_matches": true', prompt)
+
+    def test_no_test_report_does_not_claim_verified_provenance(self) -> None:
+        client = FakeClient(self._result(report=self.report))
+        with self._git_target():
+            ReviewerAgent(client).review(self.task, self.project)
+        self.assertNotIn('"devloop_provenance":', client.calls[0]["prompt"])
+
     def test_failed_test_traceback_is_transmitted_as_untrusted_diagnostic(self) -> None:
         client = FakeClient(self._result(report=self.report))
         test_report = self._test_report(TestStatus.FAILED)
@@ -163,6 +181,7 @@ class ReviewerAgentTests(unittest.TestCase):
         client = FakeClient(self._result(report=self.report))
         with self._git_target(), self.assertRaisesRegex(ValueError, "stale"):
             ReviewerAgent(client).review(self.task, self.project, test_report=self._test_report(fingerprint="obsolete"))
+        self.assertEqual(client.calls, [])
         missing = {**self.report, "acceptance_criteria": []}
         client = FakeClient(self._result(report=missing))
         with self._git_target():

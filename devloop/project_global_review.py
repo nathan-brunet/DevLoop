@@ -52,7 +52,11 @@ class ProjectGlobalReviewer:
             entry=state.get("tasks",{}).get(task,{}) if isinstance(state.get("tasks"),dict) else {}
             if isinstance(entry,dict) and isinstance(entry.get("workflow_id"),str): children.append(_load_json(self._runs/"workflows"/entry["workflow_id"]/"report.json"))
         historical=_historical_ids(context)
-        evidence={**payload,"specification":_specification(self._validator, saved),"plan":plan,"context":context,"task_reports":children,"historical_problem_ids":historical}
+        tests=validation.report.get("global_tests") if isinstance(validation.report,dict) else {}
+        evidence={**payload,"specification":_specification(self._validator, saved),"plan":plan,"context":context,"task_reports":children,"historical_problem_ids":historical,
+                  "deterministic_controls":{"verified_by":"DevLoop","validation_report_verified":True,
+                  "project_run_id":run_id,"expected_head":state.get("expected_head"),"global_tests_status":tests.get("status") if isinstance(tests,dict) else None,
+                  "test_project_fingerprint_verified":True}}
         before=_snapshot(directory,state,project)
         workspace_data=state.get("workspace") if isinstance(state.get("workspace"),dict) else {}
         run=self._agent.review(Path(str(workspace_data.get("directory",project))),evidence,requirements,model=model,reasoning_effort=reasoning_effort,timeout_seconds=timeout_seconds,historical_ids=tuple(historical))
