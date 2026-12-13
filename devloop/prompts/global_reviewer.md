@@ -9,3 +9,4 @@ Preuves déterministes et historiques :
 {evidence}
 
 Réponds exclusivement au schéma JSON. Pour chaque problème historique, conserve séparément `task_id` et `problem_id` exactement comme fournis ; ne les concatène jamais. Ne déclare jamais un problème historique résolu sans preuve explicite dans les éléments fournis ou le code inspecté.
+Recherche explicitement les exigences obligatoires du cahier des charges original oubliées par le Planner. Déclare chacune dans `omitted_requirements` avec une référence à la spécification, un statut et une preuve. Une exigence oubliée failed ou unverifiable interdit un verdict approved.

@@ -48,11 +48,13 @@ class ProjectValidator:
         with ProjectLock(self._locks_dir, project) as lock:
             return self.validate_locked(run_id, lock, allow_local_test_execution=allow_local_test_execution,
                                         allow_docker_test_execution=allow_docker_test_execution,
-                                        test_timeout_seconds=test_timeout_seconds)
+                                        test_timeout_seconds=test_timeout_seconds,
+                                        _report_name="global-validation-independent.json")
 
     def validate_locked(self, run_id: str, lock: ProjectLock, *, allow_local_test_execution: bool = False,
                         allow_docker_test_execution: bool = False,
-                        test_timeout_seconds: float | None = None) -> ProjectValidationResult:
+                        test_timeout_seconds: float | None = None,
+                        _report_name: str = "global-validation.json") -> ProjectValidationResult:
         """Run the same validation while a caller already owns the project lock."""
         directory = (self._runs_dir / run_id).resolve()
         if directory.parent != self._runs_dir.resolve() or not run_id.startswith("project-"):
@@ -62,11 +64,11 @@ class ProjectValidator:
         lock.require_for(project)
         state = ProjectStateStore(directory).load()
         return self._validate_under_lock(directory, run_id, state, saved, allow_local_test_execution,
-                                         allow_docker_test_execution, test_timeout_seconds)
+                                         allow_docker_test_execution, test_timeout_seconds, _report_name)
 
     def _validate_under_lock(self, directory: Path, run_id: str, state: dict[str, object], saved: dict[str, object],
                              allow_local_test_execution: bool, allow_docker_test_execution: bool,
-                             test_timeout_seconds: float | None) -> ProjectValidationResult:
+                             test_timeout_seconds: float | None, report_name: str) -> ProjectValidationResult:
         """Single implementation shared by standalone and parent-lease validation."""
         report: dict[str, object] = {"format_version": 1, "run_id": run_id, "structural_validation": "not_run",
             "semantic_validation": "not_performed", "checks": {}, "global_tests": None}
@@ -81,9 +83,9 @@ class ProjectValidator:
             self._validate_global_test_evidence(test_report,saved,before["fingerprint"])
             report["structural_validation"]="passed"
             return self._persist(directory,run_id,"succeeded" if test_report.status is TestStatus.PASSED else "failed",
-                "deterministic structural validation passed" if test_report.status is TestStatus.PASSED else f"global tests {test_report.status}",report)
+                "deterministic structural validation passed" if test_report.status is TestStatus.PASSED else f"global tests {test_report.status}",report, report_name)
         except ValueError as exc:
-            report["structural_validation"]="impossible"; return self._persist(directory,run_id,"impossible",str(exc),report)
+            report["structural_validation"]="impossible"; return self._persist(directory,run_id,"impossible",str(exc),report, report_name)
 
     def _structural_checks(self, directory: Path, state: dict[str, object], saved: dict[str, object],
                            report: dict[str, object]):
@@ -225,9 +227,9 @@ class ProjectValidator:
 
     @staticmethod
     def _persist(directory: Path, run_id: str, status: str, reason: str,
-                 report: dict[str, object]) -> ProjectValidationResult:
+                 report: dict[str, object], report_name: str = "global-validation.json") -> ProjectValidationResult:
         report.update({"status": status, "reason": reason})
-        path = directory / "global-validation.json"
+        path = directory / report_name
         temporary = path.with_suffix(".json.tmp")
         temporary.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8")
         os.replace(temporary, path)

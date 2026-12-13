@@ -602,6 +602,8 @@ class ProjectOrchestrator:
             if not isinstance(path, str):
                 raise ValueError("global review usage evidence is incoherent")
             global_reference = _global_review_reference(Path(path), str(state.get("run_id", "")))
+            if global_reference is None:
+                raise ValueError("global review usage evidence is incoherent")
             key = global_reference["key"]
             if key in expected:
                 raise ValueError("global review usage evidence is duplicated")
@@ -728,6 +730,10 @@ class ProjectOrchestrator:
         resume semantics are introduced.  It intentionally never starts a
         correction workflow.
         """
+        persisted_final = state.get("final_validation")
+        if ((config.enable_final_validation and (not isinstance(persisted_final, dict) or persisted_final.get("enabled") is not True)) or
+                (not config.enable_final_validation and isinstance(persisted_final, dict) and persisted_final.get("enabled") is not False)):
+            return self._finish(directory, state, "failed", "final validation configuration is incoherent", completed, workspace, budget, started)
         if not config.enable_final_validation:
             return self._finish(directory, state, "succeeded", "all tasks succeeded", completed, workspace, budget, started)
         if self._final_validation is None:
@@ -806,19 +812,25 @@ class ProjectOrchestrator:
             timeout_seconds=min(config.agent_timeout_seconds, remaining_time), deterministic_validation=validation)
         review_duration = time.monotonic() - review_started
         reference = _global_review_reference(review.report_path, str(state["run_id"]))
-        budget.record(str(reference["agent_run"]), str(reference["stage"]), reference["usage"])
-        state["agent_call_references"] = _merge_agent_references(state.get("agent_call_references"), [reference])
+        if reference is not None:
+            budget.record(str(reference["agent_run"]), str(reference["stage"]), reference["usage"])
+            state["agent_call_references"] = _merge_agent_references(state.get("agent_call_references"), [reference])
         state["budget"] = asdict(budget.snapshot())
         final["review"].update(_final_evidence(review.report_path, review.status, review.reason, review_duration))
-        final["review"]["agent_reference"] = reference
+        if reference is not None:
+            final["review"]["agent_reference"] = reference
         final["review"]["phase"] = "returned"
         final["phase"] = "review_returned"; store.save(state)
         self._save(directory, state, "global_review_returned", status=review.status,
                    duration_seconds=review_duration, budget=state["budget"])
         self._announce(f"revue globale : {review.status}, durée {review_duration:.1f}s, appels cumulés {state['budget']['agent_calls']}")
-        if reference.get("evidence_invalid") is True:
+        if reference is not None and reference.get("evidence_invalid") is True:
             final["phase"] = "review_usage_invalid"; store.save(state)
             return self._finish(directory, state, "failed", "global review usage evidence is incoherent",
+                                completed, workspace, budget, started)
+        if review.status == "approved" and (reference is None or reference.get("evidence_invalid") is True):
+            final["phase"] = "review_evidence_missing"; store.save(state)
+            return self._finish(directory, state, "failed", "global review approval lacks persisted agent evidence",
                                 completed, workspace, budget, started)
         if review.status != "approved":
             final["phase"] = "review_failed"; store.save(state)
@@ -869,7 +881,7 @@ class ProjectOrchestrator:
         if review.get("phase") == "intent":
             raise ValueError("global review intent is ambiguous and cannot be resumed")
         if review.get("phase") != "returned":
-            return None
+            raise ValueError("persistent global review phase is unknown")
         path = Path(str(review.get("path", ""))).resolve()
         expected_path = (directory / "global-review.json").resolve()
         if path != expected_path or review.get("sha256") != _sha256(path):
@@ -879,8 +891,9 @@ class ProjectOrchestrator:
             raise ValueError("persistent global review evidence is incoherent")
         reference = review.get("agent_reference")
         actual = _global_review_reference(path, str(state["run_id"]))
-        if not isinstance(reference, dict) or any(reference.get(key) != actual.get(key)
-                                                  for key in ("key", "agent_run", "stage", "usage", "workflow_id")):
+        if (actual is None or actual.get("evidence_missing") is True or actual.get("evidence_invalid") is True or
+                not isinstance(reference, dict) or any(reference.get(key) != actual.get(key)
+                                                  for key in ("key", "agent_run", "stage", "usage", "workflow_id"))):
             raise ValueError("persistent global review usage evidence is incoherent")
         from .project_global_review import GlobalReviewResult
         return GlobalReviewResult(str(state["run_id"]), str(review["status"]), str(review.get("reason", "")), path)
@@ -1296,17 +1309,22 @@ def _usage_is_valid(value: object) -> bool:
                 values["cached_input_tokens"] > values["input_tokens"])
 
 
-def _global_review_reference(report_path: Path, run_id: str) -> dict[str, object]:
+def _global_review_reference(report_path: Path, run_id: str) -> dict[str, object] | None:
     """Extract the one launched reviewer call, conservatively if its proof failed."""
+    report: dict[str, object] | None = None
+    agent: object = None
+    unreadable = False
     try:
         report = _load_json(report_path)
         agent = report.get("agent") if isinstance(report, dict) else None
     except (OSError, ValueError):
-        agent = None
+        unreadable = True
+    if isinstance(report, dict) and "agent" not in report:
+        return None
     if not isinstance(agent, dict) or not isinstance(agent.get("logs"), str):
         return {"key": f"{run_id}:global-review:{report_path}", "agent_run": f"{run_id}:global-review:{report_path}",
                 "stage": "global_review", "usage": _unknown_usage(), "workflow_id": run_id,
-                "evidence_missing": True}
+                "evidence_missing": True, "evidence_invalid": unreadable or report is not None}
     usage = agent.get("usage")
     invalid = usage is not None and not _usage_is_valid(usage)
     return {"key": f"{run_id}:global-review:{agent['logs']}", "agent_run": agent["logs"],

@@ -5,6 +5,7 @@ import hashlib
 import subprocess
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 from pathlib import Path
 
@@ -1487,6 +1488,186 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
         resumed = runner.resume(stopped.run_id, allow_local_test_execution=True, max_agent_calls=2)
         self.assertEqual((stopped.status, resumed.status, developer.calls),
                          ("budget_exhausted", "succeeded", ["TASK-001"]))
+
+    def test_independent_validation_does_not_overwrite_integrated_proof(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        runner, _, _, _ = self._final_resume_runner(store)
+        completed = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=3,
+                                                 enable_final_validation=True))
+        state = ProjectStateStore(completed.directory).load()
+        proof = Path(state["final_validation"]["deterministic"]["path"])
+        digest = hashlib.sha256(proof.read_bytes()).hexdigest()
+        validator = ProjectValidator(plans_dir=store.root, project_runs_dir=self.root / "project-runs", locks_dir=self.locks,
+                                     test_runner=Tests(self.root))
+        independent = validator.validate(completed.run_id, allow_local_test_execution=True)
+        self.assertEqual(independent.report_path.name, "global-validation-independent.json")
+        self.assertEqual(hashlib.sha256(proof.read_bytes()).hexdigest(), digest)
+
+    def test_global_reviewer_refuses_foreign_deterministic_proof(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        completed = self.project_runner(store, Developer(self.root)).run(
+            ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        validator = ProjectValidator(plans_dir=store.root, project_runs_dir=self.root / "project-runs", locks_dir=self.locks,
+                                     test_runner=Tests(self.root))
+        valid = validator.validate(completed.run_id, allow_local_test_execution=True)
+        foreign = ProjectValidationResult("project-foreign", valid.status, valid.reason, valid.report_path, valid.report)
+        reviewer, agent = self._global_review_runner(store, self._approved_global(("REQ-001",)))
+        with ProjectLock(self.locks, self.project) as lock:
+            result = reviewer.review_locked(completed.run_id, lock, deterministic_validation=foreign)
+        self.assertEqual(result.status, "blocked")
+        self.assertEqual(agent.calls, 0)
+
+    def test_final_configuration_state_mismatch_blocks_success(self) -> None:
+        dependencies, _ = self._final_dependencies()
+        store, plan_id = self.prepare(["TASK-001"])
+        runner = self.project_runner(store, Developer(self.root), final_validation=dependencies)
+        stopped = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2,
+                                               enable_final_validation=True))
+        saved = json.loads((stopped.directory / "config.json").read_text(encoding="utf-8")); saved["enable_final_validation"] = False
+        (stopped.directory / "config.json").write_text(json.dumps(saved), encoding="utf-8")
+        resumed = runner.resume(stopped.run_id, allow_local_test_execution=True, max_agent_calls=3)
+        self.assertEqual(resumed.status, "failed")
+
+    def test_resolution_uncertain_historical_problem_is_not_implicitly_blocking(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        completed = self.project_runner(store, Developer(self.root)).run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        context = json.loads((completed.directory / "context.json").read_text(encoding="utf-8"))
+        context["open_problems"] = [{"task": "TASK-001", "problem": {"id": "ISSUE-1", "resolution": "resolution_uncertain"}}]
+        save_context(completed.directory, context)
+        state = ProjectStateStore(completed.directory).load(); state["context_sha256"] = hashlib.sha256((completed.directory / "context.json").read_bytes()).hexdigest(); ProjectStateStore(completed.directory).save(state)
+        report = self._approved_global(("REQ-001",), ({"task_id":"TASK-001","problem_id":"ISSUE-1","status":"still_open","evidence":"unresolved"},))
+        reviewer, _ = self._global_review_runner(store, report)
+        self.assertEqual(reviewer.review(completed.run_id, allow_local_test_execution=True).status, "approved")
+
+    def test_omitted_requirement_contract_allows_changes_required(self) -> None:
+        from devloop.agents.global_reviewer import _parse
+        value = {"verdict":"changes_required","summary":"missing","requirements":[{"requirement_id":"REQ-001","status":"passed","evidence":"ok"}],
+                 "omitted_requirements":[{"specification_reference":"SPEC-9","status":"failed","evidence":"absent"}],
+                 "blocking_problems":[],"non_blocking_problems":[],"recommendations":[],"historical_reassessment":[],"limitations":[]}
+        self.assertEqual(_parse(value, ("REQ-001",)).verdict, "changes_required")
+
+    def test_omitted_requirement_uses_global_reviewer_schema_contract(self) -> None:
+        from devloop.agents.global_reviewer import GlobalReviewerAgent, global_reviewer_schema
+        value = {"verdict":"changes_required","summary":"missing","requirements":[{"requirement_id":"REQ-001","status":"passed","evidence":"ok"}],
+                 "omitted_requirements":[{"specification_reference":"SPEC-9","status":"failed","evidence":"absent"}],
+                 "blocking_problems":[],"non_blocking_problems":[],"recommendations":[],"historical_reassessment":[],"limitations":[]}
+        outer = self
+        class SchemaClient:
+            def run(inner, prompt, project, **kwargs):
+                outer.assertEqual(kwargs["output_schema"], global_reviewer_schema())
+                base = codex(outer.root, "schema-global-review")
+                return CodexRunResult(base.status, base.final_response, base.exit_code, base.duration_seconds,
+                    base.paths, base.error_message, value, base.usage)
+        run = GlobalReviewerAgent(SchemaClient(), runs_dir=self.root / "agent-runs").review(
+            self.project, {"evidence": "safe"}, ("REQ-001",))
+        self.assertEqual(run.report.verdict if run.report else None, "changes_required")
+
+    def test_independent_review_uses_distinct_report_path(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        completed = self.project_runner(store, Developer(self.root)).run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        reviewer, _ = self._global_review_runner(store, self._approved_global(("REQ-001",)))
+        result = reviewer.review(completed.run_id, allow_local_test_execution=True)
+        self.assertEqual(result.report_path.name, "global-review-independent.json")
+
+    def test_cli_project_run_enables_final_validation_without_agent_call(self) -> None:
+        import devloop.__main__ as cli
+        observed = []
+        class FakeProjectOrchestrator:
+            def __init__(inner, *args, **kwargs): pass
+            def run(inner, config):
+                observed.append(config)
+                return SimpleNamespace(run_id="project-test", status="succeeded", completed_tasks=(), directory=self.root)
+        with patch("devloop.__main__.ProjectOrchestrator", FakeProjectOrchestrator):
+            self.assertEqual(cli.main(["project-run", "--plan", "plan-test", "--project", str(self.project),
+                                       "--allow-local-test-execution"]), 0)
+        self.assertTrue(observed[0].enable_final_validation)
+
+    def test_global_reviewer_failure_persists_integrity_block(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        completed = self.project_runner(store, Developer(self.root)).run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        reviewer, agent = self._global_review_runner(store, self._approved_global(("REQ-001",)), lambda path: (path / "altered.py").write_text("x\n"))
+        result = reviewer.review(completed.run_id, allow_local_test_execution=True)
+        self.assertEqual((result.status, agent.calls), ("blocked", 1))
+        self.assertTrue(result.report_path.is_file())
+
+    def test_global_reviewer_absence_is_not_counted_as_unknown_call(self) -> None:
+        dependencies, _ = self._final_dependencies()
+        outer = self
+        class AbsentReviewer:
+            def review_locked(inner, run_id, lock, **kwargs):
+                path = outer.root / "project-runs" / run_id / "global-review.json"
+                path.write_text(json.dumps({"run_id": run_id, "status": "blocked"}), encoding="utf-8")
+                return GlobalReviewResult(run_id, "blocked", "refused before agent", path)
+        dependencies = ProjectFinalValidationDependencies(dependencies.validator, AbsentReviewer())
+        store, plan_id = self.prepare(["TASK-001"])
+        result = self.project_runner(store, Developer(self.root), final_validation=dependencies).run(
+            ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=3,
+                             enable_final_validation=True))
+        state = ProjectStateStore(result.directory).load()
+        self.assertEqual((result.status, state["budget"]["agent_calls"]), ("failed", 2))
+        self.assertNotIn("agent_reference", state["final_validation"]["review"])
+
+    def test_missing_global_review_proof_is_conservative(self) -> None:
+        from devloop.project_orchestrator import _global_review_reference
+        reference = _global_review_reference(self.root / "missing-global-review.json", "project-test")
+        self.assertIsNotNone(reference)
+        self.assertTrue(reference["evidence_missing"])
+
+    def test_final_approval_requires_persisted_global_agent_evidence(self) -> None:
+        dependencies, _ = self._final_dependencies()
+        outer = self
+        class ApprovedWithoutEvidence:
+            def review_locked(inner, run_id, lock, **kwargs):
+                path = outer.root / "project-runs" / run_id / "global-review.json"
+                path.write_text(json.dumps({"run_id": run_id, "status": "approved"}), encoding="utf-8")
+                return GlobalReviewResult(run_id, "approved", "simulated approval", path)
+        store, plan_id = self.prepare(["TASK-001"])
+        initial = self.project_runner(
+            store, Developer(self.root),
+            final_validation=ProjectFinalValidationDependencies(dependencies.validator, ApprovedWithoutEvidence()),
+        ).run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=3,
+                               enable_final_validation=True))
+        state = ProjectStateStore(initial.directory).load()
+        self.assertEqual((initial.status, state["final_validation"]["phase"]), ("failed", "review_evidence_missing"))
+
+        store, plan_id = self.prepare(["TASK-001"])
+        runner, agent, _, _ = self._final_resume_runner(store)
+        completed = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=3,
+                                                 enable_final_validation=True))
+        state = ProjectStateStore(completed.directory).load()
+        proof = completed.directory / "global-review.json"
+        proof.write_text(json.dumps({"run_id": completed.run_id, "status": "approved"}), encoding="utf-8")
+        state["status"] = state["terminal_status"] = "interrupted"
+        state["final_validation"]["phase"] = "review_returned"
+        state["final_validation"]["review"]["sha256"] = hashlib.sha256(proof.read_bytes()).hexdigest()
+        ProjectStateStore(completed.directory).save(state)
+        with self.assertRaisesRegex(ValueError, "global review usage evidence"):
+            runner.resume(completed.run_id, allow_local_test_execution=True)
+        self.assertEqual(agent.calls, 1)
+
+    def test_unverifiable_omitted_requirement_preserves_blocked_verdict(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        completed = self.project_runner(store, Developer(self.root)).run(
+            ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        report = GlobalReviewerReport(
+            "blocked", "cannot verify omitted requirement",
+            (RequirementAssessment("REQ-001", "passed", "evidence"),),
+            (), (), (), (), (),
+            ({"specification_reference": "SPEC-OMITTED", "status": "unverifiable", "evidence": "missing source"},),
+        )
+        reviewer, _ = self._global_review_runner(store, report)
+        self.assertEqual(reviewer.review(completed.run_id, allow_local_test_execution=True).status, "blocked")
+
+    def test_resume_rejects_unknown_global_review_phase(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        runner, _, _, _ = self._final_resume_runner(store)
+        stopped = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2,
+                                               enable_final_validation=True))
+        state = ProjectStateStore(stopped.directory).load()
+        state["final_validation"]["review"] = {"phase": "mystery"}
+        ProjectStateStore(stopped.directory).save(state)
+        with self.assertRaisesRegex(ValueError, "phase is unknown"):
+            runner.resume(stopped.run_id, allow_local_test_execution=True, max_agent_calls=3)
 
 
 if __name__ == "__main__":

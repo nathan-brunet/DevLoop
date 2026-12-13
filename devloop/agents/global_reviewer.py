@@ -48,9 +48,11 @@ def _parse(value: JsonValue | None, requirement_ids: tuple[str,...], historical_
     if any(not isinstance(item,dict) or not isinstance(item.get("specification_reference"),str) or item.get("status") not in {"passed","failed","unverifiable"} or not isinstance(item.get("evidence"),str) or not item["evidence"].strip() for item in report.omitted_requirements): raise ValueError("omitted requirements are invalid")
     if report.verdict not in {"approved","changes_required","blocked"}: raise ValueError("invalid verdict")
     if report.verdict=="approved" and (any(row.status!="passed" for row in rows) or report.blocking_problems or any(item.get("status")!="passed" for item in report.omitted_requirements if isinstance(item,dict))): raise ValueError("approved verdict is inconsistent")
-    if report.verdict=="changes_required" and not (any(row.status=="failed" for row in rows) or report.blocking_problems): raise ValueError("changes_required verdict is inconsistent")
-    if report.verdict=="blocked" and not any(row.status=="unverifiable" for row in rows): raise ValueError("blocked verdict is inconsistent")
-    history=report.historical_reassessment
-    if Counter((item.get("task_id"),item.get("problem_id")) for item in history if isinstance(item,dict))!=Counter(historical_ids): raise ValueError("historical problems must appear exactly once")
-    if any(not isinstance(item,dict) or item.get("status") not in {"resolved","still_open","unverifiable"} or not isinstance(item.get("task_id"),str) or not isinstance(item.get("evidence"),str) or not item["evidence"].strip() for item in history): raise ValueError("historical reassessment is invalid")
+    if report.verdict=="changes_required" and not (any(row.status=="failed" for row in rows) or report.blocking_problems or any(item.get("status")=="failed" for item in report.omitted_requirements if isinstance(item,dict))): raise ValueError("changes_required verdict is inconsistent")
+    if report.verdict=="blocked" and not (any(row.status=="unverifiable" for row in rows) or any(item.get("status")=="unverifiable" for item in report.omitted_requirements if isinstance(item,dict))): raise ValueError("blocked verdict is inconsistent")
+    validate_historical_reassessment(report.historical_reassessment,historical_ids)
     return report
+
+def validate_historical_reassessment(rows: tuple[dict[str, object],...], historical_ids: tuple[tuple[str,str],...]) -> None:
+    if Counter((item.get("task_id"),item.get("problem_id")) for item in rows if isinstance(item,dict))!=Counter(historical_ids): raise ValueError("historical problems must appear exactly once")
+    if any(not isinstance(item,dict) or item.get("status") not in {"resolved","still_open","unverifiable"} or not isinstance(item.get("task_id"),str) or not isinstance(item.get("problem_id"),str) or not isinstance(item.get("evidence"),str) or not item["evidence"].strip() for item in rows): raise ValueError("historical reassessment is invalid")
