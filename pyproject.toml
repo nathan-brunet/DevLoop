@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "devloop"
-version = "0.2.0"
-description = "Foundation for safe Codex CLI development orchestration"
+version = "0.3.0"
+description = "Autonomous project development orchestrator powered by Codex CLI"
 requires-python = ">=3.14"
 dependencies = ["jsonschema>=4.0"]
 
