@@ -11,7 +11,7 @@ import subprocess
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import TYPE_CHECKING, Callable, Protocol
 
 from .budget import BudgetLimits, BudgetManager
 from .orchestrator import Orchestrator, OrchestratorConfig, OrchestratorResult, ProjectLock
@@ -24,6 +24,10 @@ from .project_context import add_completed, initial as initial_context, render a
 from .project_state import ProjectStateStore
 from .resume import ResumeManager
 
+if TYPE_CHECKING:
+    from .project_global_review import GlobalReviewResult
+    from .project_validation import ProjectValidationResult
+
 class ProjectFinalValidation(Protocol):
     """Contract reserved for the final project-validation milestone.
 
@@ -34,7 +38,7 @@ class ProjectFinalValidation(Protocol):
 
     def validate_locked(self, run_id: str, lock: ProjectLock, *,
                         allow_local_test_execution: bool = False,
-                        allow_docker_test_execution: bool = False) -> object: ...
+                        allow_docker_test_execution: bool = False) -> "ProjectValidationResult": ...
 
 
 class ProjectFinalReview(Protocol):
@@ -44,7 +48,8 @@ class ProjectFinalReview(Protocol):
                       allow_local_test_execution: bool = False,
                       allow_docker_test_execution: bool = False,
                       model: str | None = None, reasoning_effort: str | None = None,
-                      timeout_seconds: float = 600.0) -> object: ...
+                      timeout_seconds: float = 600.0,
+                      deterministic_validation: "ProjectValidationResult | None" = None) -> "GlobalReviewResult": ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +81,7 @@ class ProjectRunConfig:
     max_agent_calls: int | None = None
     max_input_tokens: int | None = None
     max_output_tokens: int | None = None
+    enable_final_validation: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -364,6 +370,8 @@ class ProjectOrchestrator:
             return self._finish(directory, state, "timed_out", str(exc), completed, workspace, budget, started)
         except (OSError, ValueError, RuntimeError) as exc:
             return self._finish(directory, state, "failed", str(exc), completed, workspace, budget, started)
+        # Final-validation lifecycle integration is deliberately not part of
+        # project resume until its durable resume contract exists (7.3.3).
         return self._finish(directory, state, "succeeded", "all tasks succeeded", completed, workspace, budget, started)
 
     def _validate_active_child(self, task_id: str, workflow_id: str, state: dict[str, object],
@@ -681,7 +689,42 @@ class ProjectOrchestrator:
             return self._finish(directory, state, "timed_out", str(exc), completed, workspace, budget, started)
         except (OSError, ValueError, RuntimeError) as exc:
             return self._finish(directory, state, "failed", str(exc), completed, workspace, budget, started)
-        return self._finish(directory, state, "succeeded", "all tasks succeeded", completed, workspace, budget, started)
+        return self._finish_after_tasks(directory, state, config, lock, completed, workspace, budget, started)
+
+    def _finish_after_tasks(self, directory: Path, state: dict[str, object], config: ProjectRunConfig,
+                            lock: ProjectLock, completed: list[str], workspace: WorkspaceInfo | None,
+                            budget: BudgetManager, started: float) -> ProjectRunResult:
+        """Optionally prove the completed project before its terminal success.
+
+        The feature is opt-in until final-validation budgets, persistence and
+        resume semantics are introduced.  It intentionally never starts a
+        correction workflow.
+        """
+        if not config.enable_final_validation:
+            return self._finish(directory, state, "succeeded", "all tasks succeeded", completed, workspace, budget, started)
+        if self._final_validation is None:
+            return self._finish(directory, state, "failed", "final validation dependencies are unavailable", completed, workspace, budget, started)
+        self._announce("validation globale : démarrage")
+        validation = self._final_validation.validator.validate_locked(
+            str(state["run_id"]), lock,
+            allow_local_test_execution=config.allow_local_test_execution,
+            allow_docker_test_execution=config.allow_docker_test_execution)
+        if validation.status != "succeeded":
+            return self._finish(directory, state, "failed", f"global validation {validation.status}: {validation.reason}",
+                                completed, workspace, budget, started)
+        self._announce("validation globale : succeeded")
+        self._announce("revue globale : démarrage")
+        review = self._final_validation.reviewer.review_locked(
+            str(state["run_id"]), lock,
+            allow_local_test_execution=config.allow_local_test_execution,
+            allow_docker_test_execution=config.allow_docker_test_execution,
+            deterministic_validation=validation)
+        if review.status != "approved":
+            return self._finish(directory, state, "failed", f"global review {review.status}: {review.reason}",
+                                completed, workspace, budget, started)
+        self._announce("revue globale : approved")
+        return self._finish(directory, state, "succeeded", "all tasks and final validation succeeded", completed,
+                            workspace, budget, started)
 
     @staticmethod
     def _verify_task_boundary(project: Path, workspace: WorkspaceInfo, expected_head: str | None,

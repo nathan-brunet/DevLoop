@@ -7,7 +7,7 @@ from .agents.global_reviewer import GlobalReviewerAgent
 from .orchestrator import ProjectLock
 from .project_orchestrator import _load_json, _sha256
 from .project_state import ProjectStateStore
-from .project_validation import ProjectValidator
+from .project_validation import ProjectValidationResult, ProjectValidator
 from .planning import git_head
 from .test_runner import project_fingerprint
 import subprocess
@@ -29,12 +29,15 @@ class ProjectGlobalReviewer:
 
     def review_locked(self, run_id:str, lock:ProjectLock, *, allow_local_test_execution:bool=False,
                       allow_docker_test_execution:bool=False, model:str|None=None,
-                      reasoning_effort:str|None=None, timeout_seconds:float=600.) -> GlobalReviewResult:
+                      reasoning_effort:str|None=None, timeout_seconds:float=600.,
+                      deterministic_validation: ProjectValidationResult | None = None) -> GlobalReviewResult:
         """Review under an already-held Project Run lease, without reacquiring it."""
         directory=(self._runs/run_id).resolve()
         if directory.parent!=self._runs.resolve() or not run_id.startswith("project-"): raise ValueError("invalid project run identifier")
         saved=_load_json(directory/"config.json"); project=Path(str(saved["project_dir"])).resolve(); lock.require_for(project)
-        validation=self._validator.validate_locked(run_id,lock,allow_local_test_execution=allow_local_test_execution,allow_docker_test_execution=allow_docker_test_execution)
+        validation=(deterministic_validation if deterministic_validation is not None else self._validator.validate_locked(
+            run_id,lock,allow_local_test_execution=allow_local_test_execution,
+            allow_docker_test_execution=allow_docker_test_execution))
         payload={"run_id":run_id,"deterministic_validation":validation.report}
         if validation.status!="succeeded": return self._persist(directory,run_id,"blocked","deterministic validation did not succeed",payload)
         state=ProjectStateStore(directory).load(); context=_load_json(directory/"context.json"); plan=_load_json(self._validator._plans.open(str(saved["plan_id"])).plan)

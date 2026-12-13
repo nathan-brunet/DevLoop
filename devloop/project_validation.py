@@ -82,7 +82,9 @@ class ProjectValidator:
 
     def _structural_checks(self, directory: Path, state: dict[str, object], saved: dict[str, object],
                            report: dict[str, object]):
-        if state.get("run_id") != directory.name or state.get("status") != "succeeded":
+        finalization_candidate = (state.get("status") == "running" and state.get("safe_step") == "task_finalized" and
+                                  state.get("active_task") is None and state.get("active_workflow_id") is None)
+        if state.get("run_id") != directory.name or (state.get("status") != "succeeded" and not finalization_candidate):
             raise ValueError("project run is not a completed success")
         project = validate_git_target_project(Path(str(saved.get("project_dir", ""))), require_clean=True)
         task_order, task_paths = _resume_task_paths(state)
