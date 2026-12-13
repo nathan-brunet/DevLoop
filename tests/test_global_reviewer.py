@@ -7,7 +7,7 @@ from devloop.models import CodexRunResult, CodexUsage, RunPaths, RunStatus
 class Client:
  def __init__(self,value): self.value=value; self.calls=0
  def run(self,*args,**kwargs):
-  self.calls+=1; d=Path(kwargs['runs_dir'])/'run'; d.mkdir(parents=True,exist_ok=True); p=RunPaths(d,d/'p',d/'e',d/'s',d/'r',d/'m')
+  self.calls+=1; self.prompt=args[0]; d=Path(kwargs['runs_dir'])/'run'; d.mkdir(parents=True,exist_ok=True); p=RunPaths(d,d/'p',d/'e',d/'s',d/'r',d/'m')
   return CodexRunResult(RunStatus.SUCCEEDED,'',0,.1,p,structured_response=self.value,usage=CodexUsage(input_tokens=1,output_tokens=1))
 def payload(statuses=('passed','passed'),verdict='approved'):
  return {'verdict':verdict,'summary':'ok','requirements':[{'requirement_id':'REQ-1','status':statuses[0],'evidence':'code'},{'requirement_id':'REQ-2','status':statuses[1],'evidence':'tests'}],'omitted_requirements':[],'blocking_problems':[],'non_blocking_problems':[],'recommendations':[],'historical_reassessment':[],'limitations':[]}
@@ -19,6 +19,10 @@ class GlobalReviewerTests(unittest.TestCase):
  def test_global_approval_has_exact_requirements(self):
   client=Client(payload()); run=GlobalReviewerAgent(client,runs_dir=self.root/'runs').review(self.root,{},('REQ-1','REQ-2'))
   self.assertEqual(run.report.verdict,'approved'); self.assertEqual(client.calls,1)
+ def test_prompt_distinguishes_devloop_checkpoints_from_agent_operations(self):
+  client=Client(payload()); GlobalReviewerAgent(client,runs_dir=self.root/'runs').review(self.root,{'deterministic_controls':{'checkpoints':[]}},('REQ-1','REQ-2'))
+  self.assertIn('ne constitue donc pas un commit réalisé par un agent IA',client.prompt)
+  self.assertIn('commit, push ou déploiement réellement établi',client.prompt)
  def test_global_unmet_requirement_requires_changes(self):
   value=payload(('failed','passed'),'changes_required'); value['blocking_problems']=['missing']; run=GlobalReviewerAgent(Client(value),runs_dir=self.root/'runs').review(self.root,{},('REQ-1','REQ-2'))
   self.assertEqual(run.report.requirements[0].status,'failed')

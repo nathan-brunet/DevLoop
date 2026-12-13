@@ -1187,6 +1187,13 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
             "project_run_id": completed.run_id,
             "expected_head": agent.evidence["deterministic_validation"]["checks"]["checkpoint_head"],
             "global_tests_status": "passed", "test_project_fingerprint_verified": True,
+            "checkpoints": [{
+                "task_id": "TASK-001", "workflow_id": ProjectStateStore(completed.directory).load()["tasks"]["TASK-001"]["workflow_id"],
+                "commit_hash": ProjectStateStore(completed.directory).load()["tasks"]["TASK-001"]["checkpoint"],
+                "parent_commit": ProjectStateStore(completed.directory).load()["tasks"]["TASK-001"]["reference_head"],
+                "branch": completed.workspace.workspace_branch,
+                "created_by": "DevLoop deterministic checkpoint manager", "verified": True,
+            }],
         })
 
     def test_global_reviewer_skips_agent_when_deterministic_validation_fails(self) -> None:

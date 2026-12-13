@@ -56,7 +56,8 @@ class ProjectGlobalReviewer:
         evidence={**payload,"specification":_specification(self._validator, saved),"plan":plan,"context":context,"task_reports":children,"historical_problem_ids":historical,
                   "deterministic_controls":{"verified_by":"DevLoop","validation_report_verified":True,
                   "project_run_id":run_id,"expected_head":state.get("expected_head"),"global_tests_status":tests.get("status") if isinstance(tests,dict) else None,
-                  "test_project_fingerprint_verified":True}}
+                  "test_project_fingerprint_verified":True,
+                  "checkpoints":_checkpoint_provenance(state)}}
         before=_snapshot(directory,state,project)
         workspace_data=state.get("workspace") if isinstance(state.get("workspace"),dict) else {}
         run=self._agent.review(Path(str(workspace_data.get("directory",project))),evidence,requirements,model=model,reasoning_effort=reasoning_effort,timeout_seconds=timeout_seconds,historical_ids=tuple(historical))
@@ -107,6 +108,34 @@ def _historical_blocking(context:dict[str,object],task_id:object,problem_id:obje
                 return problem.get("status")=="open" and isinstance(latest,dict) and latest.get("blocking") is True
             return problem.get("blocking") is True or problem.get("severity")=="blocking"
     return False
+def _checkpoint_provenance(state:dict[str,object])->list[dict[str,object]]:
+    """Expose only checkpoint facts verified by the deterministic validator.
+
+    A checkpoint is created by DevLoop after independent tests and task review;
+    it is not an action attributed to either Codex agent. This deliberately says
+    nothing about other Git operations an agent might have attempted.
+    """
+    completed=state.get("completed")
+    tasks=state.get("tasks")
+    workspace=state.get("workspace")
+    if not isinstance(completed,list) or not isinstance(tasks,dict) or not isinstance(workspace,dict):
+        return []
+    branch=workspace.get("branch")
+    result=[]
+    for task_id in completed:
+        task=tasks.get(task_id)
+        if not isinstance(task_id,str) or not isinstance(task,dict):
+            continue
+        checkpoint=task.get("checkpoint")
+        workflow=task.get("workflow_id")
+        parent=task.get("reference_head")
+        if not all(isinstance(value,str) and value for value in (checkpoint,workflow,parent,branch)):
+            continue
+        result.append({"task_id":task_id,"workflow_id":workflow,"commit_hash":checkpoint,
+                       "parent_commit":parent,"branch":branch,
+                       "created_by":"DevLoop deterministic checkpoint manager",
+                       "verified":True})
+    return result
 def _validation_evidence_is_coherent(validation:ProjectValidationResult,directory:Path,state:dict[str,object],project:Path,saved:dict[str,object])->bool:
     if validation.status!="succeeded" or validation.run_id!=state.get("run_id") or not validation.report_path.is_file(): return False
     try: persisted=_load_json(validation.report_path)
