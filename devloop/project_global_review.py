@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from .agents.global_reviewer import GlobalReviewerAgent, validate_historical_reassessment
 from .orchestrator import ProjectLock
-from .project_orchestrator import _load_json, _sha256
+from .project_orchestrator import _child_protected_artifacts, _load_json, _sha256
 from .project_state import ProjectStateStore
 from .project_validation import ProjectValidationResult, ProjectValidator
 from .planning import git_head
@@ -124,5 +124,5 @@ def _validation_evidence_is_coherent(validation:ProjectValidationResult,director
             git_head(work)==state.get("expected_head"))
 def _snapshot(directory:Path,state:dict[str,object],project:Path)->dict[str,object]:
     workspace=state.get("workspace",{}); work=Path(str(workspace.get("directory"))) if isinstance(workspace,dict) else project
-    artifacts=state.get("protected_artifacts",{}); actual={str(path):_sha256(Path(str(path))) for path in artifacts if Path(str(path)).is_file()}
+    artifacts=_child_protected_artifacts(state); actual={str(path):_sha256(Path(str(path))) for path in artifacts if Path(str(path)).is_file()}
     return {"state":_sha256(directory/"project-state.json"),"context":_sha256(directory/"context.json"),"head":git_head(work),"branch":subprocess.run(["git","-C",str(work),"branch","--show-current"],text=True,capture_output=True,check=True).stdout.strip(),"clean":not bool(subprocess.run(["git","-C",str(work),"status","--porcelain"],text=True,capture_output=True,check=True).stdout),"fingerprint":project_fingerprint(work),"original":project_fingerprint(project),"artifacts":actual}

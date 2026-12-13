@@ -399,6 +399,83 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
         self.assertIsNone(report["tasks"]["TASK-001"]["checkpoint"])
         self.assertEqual((self.project / "PROJECT.md").read_text(encoding="utf-8"), "# Project\n\nDescription")
 
+    def test_autocrlf_worktree_specification_uses_its_own_binary_reference(self) -> None:
+        self.git("config", "core.autocrlf", "true")
+        (self.project / "PROJECT.md").write_bytes(b"# Project\n\nDescription")
+        self.git("add", "PROJECT.md"); self.git("commit", "--amend", "--no-edit"); self.initial = self.git("rev-parse", "HEAD")
+        store, plan_id = self.prepare(["TASK-001"])
+        result = self.project_runner(store, Developer(self.root)).run(
+            ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        state = ProjectStateStore(result.directory).load()
+        copied = Path(state["workspace"]["directory"]) / "PROJECT.md"
+        self.assertIn(b"\r\n", copied.read_bytes())
+        self.assertEqual(result.status, "succeeded")
+        self.assertNotEqual(state["protected_artifacts"][str((self.project / "PROJECT.md").resolve())],
+                            state["worktree_protected_artifacts"][str(copied.resolve())])
+
+    def test_autocrlf_worktree_rejects_real_specification_difference_before_agent(self) -> None:
+        self.git("config", "core.autocrlf", "true")
+        (self.project / "PROJECT.md").write_bytes(b"# Project\n\nDescription")
+        self.git("add", "PROJECT.md"); self.git("commit", "--amend", "--no-edit"); self.initial = self.git("rev-parse", "HEAD")
+        store, plan_id = self.prepare(["TASK-001"])
+        class AlteringWorkspaceManager:
+            def __init__(inner): inner.delegate = WorkspaceManager(workspaces_dir=self.root / "altered-workspaces")
+            def create(inner, project, workspace_id=None):
+                workspace = inner.delegate.create(project, workspace_id=workspace_id)
+                (workspace.workspace_dir / "PROJECT.md").write_text("different content\n", encoding="utf-8")
+                return workspace
+        developer = Developer(self.root)
+        def factory(manager, runs):
+            return Orchestrator(developer, Reviewer(self.root), Tests(self.root), runs_dir=runs, workspace_manager=manager)
+        runner = ProjectOrchestrator(factory, plans_dir=store.root, project_runs_dir=self.root / "project-runs",
+            workspace_manager=AlteringWorkspaceManager(), locks_dir=self.locks)
+        result = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        self.assertEqual((result.status, developer.calls), ("failed", []))
+        self.assertIn("worktree specification differs", result.reason)
+
+    def test_autocrlf_worktree_rejects_later_line_ending_change(self) -> None:
+        self.git("config", "core.autocrlf", "true")
+        (self.project / "PROJECT.md").write_bytes(b"# Project\n\nDescription")
+        self.git("add", "PROJECT.md"); self.git("commit", "--amend", "--no-edit"); self.initial = self.git("rev-parse", "HEAD")
+        store, plan_id = self.prepare(["TASK-001"])
+        def change_only_endings(task_id, workspace):
+            path = workspace / "PROJECT.md"
+            path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n"))
+        result = self.project_runner(store, Developer(self.root, mutate=change_only_endings)).run(
+            ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        self.assertEqual(result.status, "failed")
+        self.assertIn("PROJECT.md", result.reason)
+
+    def test_autocrlf_reuses_persisted_original_and_worktree_references_on_resume(self) -> None:
+        self.git("config", "core.autocrlf", "true")
+        (self.project / "PROJECT.md").write_bytes(b"# Project\n\nDescription")
+        self.git("add", "PROJECT.md"); self.git("commit", "--amend", "--no-edit"); self.initial = self.git("rev-parse", "HEAD")
+        store, plan_id = self.prepare(["TASK-001", "TASK-002"])
+        developer = Developer(self.root)
+        runner = self.project_runner(store, developer)
+        stopped = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        before = ProjectStateStore(stopped.directory).load()
+        resumed = runner.resume(stopped.run_id, allow_local_test_execution=True, max_agent_calls=4)
+        after = ProjectStateStore(resumed.directory).load()
+        self.assertEqual((stopped.status, resumed.status), ("budget_exhausted", "succeeded"))
+        self.assertEqual(before["protected_artifacts"], after["protected_artifacts"])
+        self.assertEqual(before["worktree_protected_artifacts"], after["worktree_protected_artifacts"])
+
+    def test_child_checkpoint_rejects_original_protected_artifact_change(self) -> None:
+        store, plan_id = self.prepare(["TASK-001"])
+        def alter_original(task_id, workspace):
+            (self.project / "PROJECT.md").write_text("altered original specification\n", encoding="utf-8")
+        developer = Developer(self.root, mutate=alter_original)
+        result = self.project_runner(store, developer).run(
+            ProjectRunConfig(plan_id, self.project, "python-unittest", True, max_agent_calls=2))
+        state = ProjectStateStore(result.directory).load()
+        child = json.loads((self.root / "project-runs" / "workflows" /
+                            state["tasks"]["TASK-001"]["workflow_id"] / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual((result.status, developer.calls), ("failed", ["TASK-001"]))
+        self.assertIsNone(state["tasks"]["TASK-001"]["checkpoint"])
+        self.assertIsNone(child["checkpoint"])
+        self.assertIn(str((self.project / "PROJECT.md").resolve()), child["protected_files_modified"])
+
     def test_project_rejects_unexpected_workspace_changes(self) -> None:
         for kind in ("head", "file"):
             with self.subTest(kind=kind):
@@ -1408,6 +1485,23 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
         self.assertEqual((stopped.status, resumed.status, agent.calls), ("budget_exhausted", "succeeded", 1))
         state = ProjectStateStore(resumed.directory).load()
         self.assertEqual((state["budget"]["agent_calls"], state["final_validation"]["phase"]), (3, "approved"))
+
+    def test_autocrlf_final_validation_resumes_before_global_reviewer(self) -> None:
+        self.git("config", "core.autocrlf", "true")
+        (self.project / "PROJECT.md").write_bytes(b"# Project\n\nDescription")
+        self.git("add", "PROJECT.md"); self.git("commit", "--amend", "--no-edit"); self.initial = self.git("rev-parse", "HEAD")
+        store, plan_id = self.prepare(["TASK-001"])
+        runner, agent, tests, developer = self._final_resume_runner(store)
+        stopped = runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", True,
+                                               max_agent_calls=2, enable_final_validation=True))
+        before = ProjectStateStore(stopped.directory).load()
+        resumed = runner.resume(stopped.run_id, allow_local_test_execution=True, max_agent_calls=3)
+        after = ProjectStateStore(resumed.directory).load()
+        self.assertEqual((stopped.status, resumed.status, agent.calls, developer.calls),
+                         ("budget_exhausted", "succeeded", 1, ["TASK-001"]))
+        self.assertEqual(tests.calls, 1)
+        self.assertEqual(before["protected_artifacts"], after["protected_artifacts"])
+        self.assertEqual(before["worktree_protected_artifacts"], after["worktree_protected_artifacts"])
 
     def test_status_exposes_final_validation_resume_state(self) -> None:
         store, plan_id = self.prepare(["TASK-001"])

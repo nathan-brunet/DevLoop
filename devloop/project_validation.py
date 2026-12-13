@@ -11,7 +11,8 @@ from .planning import PlanStore, git_head
 from .project_context import FORMAT_VERSION as CONTEXT_FORMAT_VERSION
 from .project_orchestrator import (_changed_files, _completed_tasks, _context_matches,
                                    _load_json, _resume_task_paths, _sha256,
-                                   _verify_resume_workspace, _workspace_from_state)
+                                   _verify_resume_workspace, _workspace_from_state,
+                                   _worktree_artifacts_from_state)
 from .project_state import ProjectStateStore
 from .targets import validate_git_target_project
 from .test_runner import TestReport, TestRunner, TestStatus, project_fingerprint
@@ -115,6 +116,8 @@ class ProjectValidator:
         artifacts = state.get("protected_artifacts")
         if not isinstance(artifacts, dict) or _changed_files(artifacts):
             raise ValueError("protected project artifact changed")
+        if _changed_files(_worktree_artifacts_from_state(state)):
+            raise ValueError("protected worktree artifact changed")
         workspace = _workspace_from_state(state, project)
         expected_head = _verify_resume_workspace(state, workspace, completed)
         if git_head(workspace.workspace_dir) != expected_head:

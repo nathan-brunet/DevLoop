@@ -203,6 +203,8 @@ class ProjectOrchestrator:
                 if not isinstance(artifacts, dict) or _changed_files(artifacts):
                     raise ValueError("project artifact fingerprint changed")
                 workspace = _workspace_from_state(state, project)
+                if _changed_files(_worktree_artifacts_from_state(state)):
+                    raise ValueError("project worktree artifact fingerprint changed")
                 verified_completed = _completed_tasks(state, task_order)
                 _verify_resume_workspace(state, workspace, verified_completed)
                 context = _load_json(directory / "context.json")
@@ -259,6 +261,7 @@ class ProjectOrchestrator:
                 raise ValueError("active child workflow identity is incomplete")
             project, task_order, task_paths, completed, workspace, expected_head, context, artifacts = self._validate_checkpoint_reconciliation(
                 directory, state, saved, limits)
+            worktree_artifacts = _worktree_artifacts_from_state(state)
             expected_head, budget = self._reconcile_checkpoint(directory, state, active_task, active_workflow,
                 task_paths[active_task], completed, workspace, expected_head, context, artifacts, limits)
             active_task = active_workflow = None
@@ -272,6 +275,9 @@ class ProjectOrchestrator:
             artifacts = state.get("protected_artifacts")
             if not isinstance(artifacts, dict) or _changed_files(artifacts):
                 raise ValueError("project artifact fingerprint changed")
+            worktree_artifacts = _worktree_artifacts_from_state(state)
+            if _changed_files(worktree_artifacts):
+                raise ValueError("project worktree artifact fingerprint changed")
             workspace = _workspace_from_state(state, project)
             completed = _completed_tasks(state, task_order)
             expected_head = _verify_resume_workspace(state, workspace, completed, allow_active_child=active_task is not None)
@@ -334,7 +340,7 @@ class ProjectOrchestrator:
                 state["agent_call_references"] = _merge_agent_references(state.get("agent_call_references"), _agent_references(result.paths.report, active_workflow))
                 ProjectStateStore(directory).save(state)
                 state["tasks"][active_task]["violations"] = _workflow_violations(result.paths.report)
-                if changed := _changed_files(artifacts):
+                if changed := _changed_files(artifacts) + _changed_files(worktree_artifacts):
                     return self._artifact_failure(directory, state, active_task, changed, completed, workspace, budget, started)
                 if str(result.status) != "succeeded" or not checkpoint:
                     status = str(result.status) if str(result.status) in {"budget_exhausted", "timed_out", "blocked", "interrupted"} else "failed"
@@ -359,7 +365,7 @@ class ProjectOrchestrator:
                     state["tasks"][task_id]["workflow_id"] = workflow_id
                     state["active_workflow_id"] = workflow_id; state["safe_step"] = "child_reserved"; ProjectStateStore(directory).save(state)
                 result = self._run_task(config, project, task_path, workspace, budget, started, protected_tests,
-                                        artifacts, lock, render_context(context), child_created)
+                                        artifacts, worktree_artifacts, lock, render_context(context), child_created)
                 checkpoint = result.checkpoint.commit_hash if result.checkpoint else None
                 state["tasks"][task_id] = {"status": str(result.status), "document": str(task_path),
                     "workflow_id": result.paths.run_dir.name, "reference_head": reference_head, "checkpoint": checkpoint,
@@ -371,7 +377,7 @@ class ProjectOrchestrator:
                 ProjectStateStore(directory).save(state)
                 self._announce(f"tâche {task_id} : {result.status}, durée {result.duration_seconds:.1f}s, appels cumulés {state['budget']['agent_calls']}")
                 state["tasks"][task_id]["violations"] = _workflow_violations(result.paths.report)
-                if changed := _changed_files(artifacts):
+                if changed := _changed_files(artifacts) + _changed_files(worktree_artifacts):
                     return self._artifact_failure(directory, state, task_id, changed, completed, workspace, budget, started)
                 if str(result.status) != "succeeded" or not checkpoint:
                     status = str(result.status) if str(result.status) in {"budget_exhausted", "timed_out", "blocked", "interrupted"} else "failed"
@@ -409,6 +415,8 @@ class ProjectOrchestrator:
         protected = task.get("protected_tests")
         if not isinstance(protected, dict) or child_state.get("protected_files") != protected:
             raise ValueError("active child protected-test evidence is incoherent")
+        if child_state.get("protected_artifacts") != _child_protected_artifacts(state):
+            raise ValueError("active child protected-artifact evidence is incoherent")
 
     def _validate_checkpoint_reconciliation(self, directory: Path, state: dict[str, object],
                                             saved: dict[str, object], limits: BudgetLimits) -> tuple[
@@ -425,6 +433,8 @@ class ProjectOrchestrator:
         artifacts = state.get("protected_artifacts")
         if not isinstance(artifacts, dict) or _changed_files(artifacts):
             raise ValueError("project artifact fingerprint changed")
+        if _changed_files(_worktree_artifacts_from_state(state)):
+            raise ValueError("project worktree artifact fingerprint changed")
         workspace = _workspace_from_state(state, project)
         completed = _completed_tasks(state, task_order)
         expected_head = _verify_resume_workspace(state, workspace, completed, allow_active_child=True)
@@ -656,12 +666,15 @@ class ProjectOrchestrator:
             workspace = self._workspace_manager.create(project, workspace_id=str(state["run_id"]))
             expected_workspace_head = workspace.base_commit
             state["workspace"] = _workspace_json(workspace)
+            worktree_artifacts = self._worktree_artifact_snapshot(
+                config.plan_id, project, workspace, protected_artifacts)
+            state["worktree_protected_artifacts"] = worktree_artifacts
             state["safe_step"] = "workspace_created"; project_state.save(state)
             self._save(directory, state, "workspace_created")
             for task_id, task_path in zip(generated.task_order, generated.task_paths):
                 self._announce(f"tâche {task_id} ({len(completed) + 1}/{len(generated.task_order)}) : démarrage")
                 self._verify_task_boundary(project, workspace, expected_workspace_head, state["initial_fingerprint"])
-                if changed := _changed_files(protected_artifacts):
+                if changed := _changed_files(protected_artifacts) + _changed_files(worktree_artifacts):
                     return self._artifact_failure(directory, state, task_id, changed, completed, workspace, budget, started)
                 if reason := self._stop_reason(budget, started, config):
                     return self._finish(directory, state, reason, reason, completed, workspace, budget, started)
@@ -679,7 +692,8 @@ class ProjectOrchestrator:
                     state["safe_step"] = "child_reserved"
                     project_state.save(state)
                 result = self._run_task(config, project, task_path, workspace, budget, started,
-                                        protected_tests, protected_artifacts, lock, render_context(context), child_created)
+                                        protected_tests, protected_artifacts, worktree_artifacts, lock,
+                                        render_context(context), child_created)
                 checkpoint = result.checkpoint.commit_hash if result.checkpoint else None
                 state["tasks"][task_id] = {"status": str(result.status), "document": str(task_path),
                     "workflow_id": result.paths.run_dir.name, "reference_head": reference_head, "checkpoint": checkpoint,
@@ -697,7 +711,7 @@ class ProjectOrchestrator:
                 self._save(directory, state, "task_usage_recorded", task=task_id, budget=state["budget"])
                 self._announce(f"tâche {task_id} : {result.status}, durée {result.duration_seconds:.1f}s, appels cumulés {state['budget']['agent_calls']}")
                 state["tasks"][task_id]["violations"] = _workflow_violations(result.paths.report)
-                if changed := _changed_files(protected_artifacts):
+                if changed := _changed_files(protected_artifacts) + _changed_files(worktree_artifacts):
                     return self._artifact_failure(directory, state, task_id, changed, completed, workspace, budget, started)
                 if str(result.status) != "succeeded" or not checkpoint:
                     status = str(result.status) if str(result.status) in {"budget_exhausted", "timed_out", "blocked", "interrupted"} else "failed"
@@ -921,18 +935,12 @@ class ProjectOrchestrator:
 
     def _run_task(self, config: ProjectRunConfig, project: Path, task: Path, workspace: WorkspaceInfo,
                   budget: BudgetManager, started: float, protected_tests: dict[str, str],
-                  protected_artifacts: dict[str, str], lock: ProjectLock, shared_context: str, on_workflow_created) -> OrchestratorResult:
+                  protected_artifacts: dict[str, str], worktree_artifacts: dict[str, str], lock: ProjectLock,
+                  shared_context: str, on_workflow_created) -> OrchestratorResult:
         remaining_time = config.project_timeout_seconds - (time.monotonic() - started)
         if remaining_time <= 0:
             raise TimeoutError("project deadline reached before child workflow")
         used = budget.snapshot()
-        worktree_artifacts = dict(protected_artifacts)
-        for raw_path, digest in protected_artifacts.items():
-            try:
-                relative = Path(raw_path).resolve().relative_to(project)
-            except ValueError:
-                continue
-            worktree_artifacts[str((workspace.workspace_dir / relative).resolve())] = digest
         worker = self._factory(SharedWorkspaceManager(workspace), self._runs_dir / "workflows")
         worker.set_progress(lambda message: self._announce(f"tâche {task.stem} : {message}"))
         return worker.run(OrchestratorConfig(project, task, config.test_preset, config.allow_local_test_execution,
@@ -942,7 +950,8 @@ class ProjectOrchestrator:
             test_timeout_seconds=min(config.test_timeout_seconds, remaining_time), run_timeout_seconds=remaining_time,
             workspace_mode="worktree", checkpoint=True,
             protected_test_files=tuple(sorted(protected_tests.items())),
-            protected_artifacts=tuple(sorted(worktree_artifacts.items())),
+            protected_artifacts=tuple(sorted(_combine_protected_artifacts(
+                protected_artifacts, worktree_artifacts).items())),
             shared_context=shared_context,
             parent_lock=lock,
             lock_is_inherited=True,
@@ -995,6 +1004,38 @@ class ProjectOrchestrator:
         if source_path.is_file():
             candidates.append(source_path)
         return _artifact_snapshot(candidates)
+
+    def _worktree_artifact_snapshot(self, plan_id: str, project: Path, workspace: WorkspaceInfo,
+                                     protected_artifacts: dict[str, str]) -> dict[str, str]:
+        """Establish binary worktree references after the one permitted EOL comparison."""
+        specification = self._specification_source(plan_id, project)
+        snapshot: dict[str, str] = {}
+        for raw_path, digest in protected_artifacts.items():
+            original = Path(raw_path).resolve()
+            try:
+                relative = original.relative_to(project)
+            except ValueError:
+                continue
+            copied = (workspace.workspace_dir / relative).resolve()
+            if not copied.is_file():
+                raise ValueError(f"protected worktree artifact is missing: {copied}")
+            if original == specification:
+                if _lf_normalized_bytes(original) != _lf_normalized_bytes(copied):
+                    raise ValueError("worktree specification differs from the protected original")
+            elif _sha256(copied) != digest:
+                raise ValueError(f"protected worktree artifact differs from original: {copied}")
+            snapshot[str(copied)] = _sha256(copied)
+        return snapshot
+
+    def _specification_source(self, plan_id: str, project: Path) -> Path | None:
+        config = _load_json(self._plans.open(plan_id).config)
+        source = config.get("specification_source")
+        path = Path(source).resolve() if isinstance(source, str) else (project / "PROJECT.md").resolve()
+        try:
+            path.relative_to(project)
+        except ValueError:
+            return None
+        return path if path.is_file() else None
 
     def _artifact_failure(self, directory: Path, state: dict[str, object], task_id: str, changed: list[str],
                           completed: list[str], workspace: WorkspaceInfo | None, budget: BudgetManager,
@@ -1264,6 +1305,40 @@ def _changed_files(expected: dict[str, str]) -> list[str]:
         if current != digest:
             changed.append(raw_path)
     return sorted(changed)
+
+
+def _worktree_artifacts_from_state(state: dict[str, object]) -> dict[str, str]:
+    value = state.get("worktree_protected_artifacts")
+    if (not isinstance(value, dict) or
+            not all(isinstance(path, str) and isinstance(digest, str) for path, digest in value.items())):
+        raise ValueError("persisted worktree protected-artifact evidence is unavailable")
+    return value
+
+
+def _combine_protected_artifacts(original: dict[str, str], worktree: dict[str, str]) -> dict[str, str]:
+    """Keep source and worktree binary references independently immutable."""
+    combined = dict(original)
+    for path, digest in worktree.items():
+        previous = combined.get(path)
+        if previous is not None and previous != digest:
+            raise ValueError("protected artifact references collide")
+        combined[path] = digest
+    return combined
+
+
+def _child_protected_artifacts(state: dict[str, object]) -> dict[str, str]:
+    original = state.get("protected_artifacts")
+    if (not isinstance(original, dict) or
+            not all(isinstance(path, str) and isinstance(digest, str) for path, digest in original.items())):
+        raise ValueError("persisted original protected-artifact evidence is unavailable")
+    return _combine_protected_artifacts(original, _worktree_artifacts_from_state(state))
+
+
+def _lf_normalized_bytes(path: Path) -> bytes:
+    try:
+        return path.read_bytes().replace(b"\r\n", b"\n")
+    except OSError as exc:
+        raise ValueError("protected specification is unavailable") from exc
 
 
 def _test_snapshot(project: Path) -> dict[str, str]:
