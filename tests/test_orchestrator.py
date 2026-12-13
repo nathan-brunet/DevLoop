@@ -263,6 +263,35 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(resumed.status, WorkflowStatus.FAILED)
         self.assertEqual([policy.backend for policy in developer.test_policies], ["docker", "docker"])
 
+    def test_resume_reuses_verified_failure_diagnostic_for_correction(self) -> None:
+        subprocess = __import__("subprocess")
+        subprocess.run(["git", "-C", str(self.project), "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.project), "config", "user.email", "tests@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(self.project), "config", "user.name", "DevLoop Tests"], check=True)
+        (self.project / "app.py").write_text("value = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.project), "add", "app.py"], check=True)
+        subprocess.run(["git", "-C", str(self.project), "commit", "-m", "initial"], check=True, capture_output=True)
+        class TraceTests(FakeTests):
+            def run_preset(inner, project_dir, preset, **kwargs):
+                report = super().run_preset(project_dir, preset, **kwargs)
+                if report.status is TestStatus.FAILED:
+                    (report.paths.run_dir / "stderr.log").write_text(
+                        'Traceback (most recent call last):\n  File "notes_manager/service.py", line 37\n'
+                        "TypeError: 'function' object is not subscriptable\n", encoding="utf-8")
+                return report
+        developer = FakeDeveloper(self.root)
+        reviewer = FakeReviewer(self.root, [_report("changes_required", True), _report("approved")])
+        orchestrator = Orchestrator(developer, reviewer, TraceTests(self.root, [TestStatus.FAILED, TestStatus.PASSED]),
+            runs_dir=self.root / "runs-resume-diagnostic",
+            workspace_manager=WorkspaceManager(workspaces_dir=self.root / "workspaces-resume-diagnostic"))
+        first = orchestrator.run(OrchestratorConfig(self.project, self.task, "python-unittest", True,
+            workspace_mode="worktree", max_agent_calls=2))
+        self.assertEqual(first.status, WorkflowStatus.BUDGET_EXHAUSTED)
+        orchestrator.resume(first.paths.run_dir.name, allow_local_test_execution=True, max_agent_calls=4)
+        diagnostic = developer.correction_kwargs[0]["test_diagnostic"]
+        self.assertIn("notes_manager/service.py", diagnostic)
+        self.assertIn("function' object is not subscriptable", diagnostic)
+
     def test_immediate_success_persists_state_report_and_usage(self) -> None:
         result = self._run(FakeDeveloper(self.root), FakeReviewer(self.root, [_report("approved")]),
                            FakeTests(self.root, [TestStatus.PASSED]))

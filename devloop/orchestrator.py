@@ -18,7 +18,7 @@ from .models import CodexUsage, RunStatus
 from .run_state import RunPaths, RunStateStore, WorkflowStatus
 from .resume import PERSISTENCE_FORMAT_VERSION, ResumeManager, ResumePlan
 from .tasks import DevelopmentTask, load_task
-from .test_runner import TestReport, TestRunPaths, TestRunner, TestStatus, project_fingerprint
+from .test_runner import TestReport, TestRunPaths, TestRunner, TestStatus, failure_diagnostic, project_fingerprint
 from .workspace import WorkspaceInfo, WorkspaceManager
 from .workflow_reports import classify_issues
 from .budget import BudgetLimits, BudgetManager
@@ -30,7 +30,8 @@ class DeveloperWorkflowAgent(Protocol):
                   protected_paths: tuple[str, ...] = ..., test_policy: AgentTestPolicy = ...) -> DeveloperRun: ...
     def _correct_controlled(self, task: DevelopmentTask, problems: tuple[str, ...], project_dir: Path, *,
                             expected_head: str, expected_fingerprint: str, model: str | None,
-                            timeout_seconds: float, protected_paths: tuple[str, ...], test_policy: AgentTestPolicy = ...) -> DeveloperRun: ...
+                            timeout_seconds: float, protected_paths: tuple[str, ...], test_policy: AgentTestPolicy = ...,
+                            test_diagnostic: str | None = ...) -> DeveloperRun: ...
 
 
 class ReviewerWorkflowAgent(Protocol):
@@ -403,6 +404,8 @@ class Orchestrator:
                         expected_head=initial_head, expected_fingerprint=expected_fingerprint,
                         protected_paths=tuple(sorted(protected_tests or {})),
                         shared_context=config.shared_context,
+                        test_diagnostic=(failure_diagnostic(final_test, expected_fingerprint=expected_fingerprint)
+                                         if final_test.status is TestStatus.FAILED else None),
                         **_agent_options(config.developer_model, self._remaining_timeout(deadline, config.agent_timeout_seconds), config.developer_effort),
                         test_policy=AgentTestPolicy(config.test_backend))
                     iterations += 1
@@ -610,6 +613,8 @@ class Orchestrator:
                         problems = _persisted_problems(state)
                         if not problems:
                             raise ValueError("saved correction problems are unavailable")
+                        if final_test is None or final_test.project_fingerprint != expected_fingerprint:
+                            raise ValueError("saved test evidence is stale for correction resume")
                         if corrections >= config.max_corrections:
                             status, reason = WorkflowStatus.MAX_CORRECTIONS_REACHED, "maximum corrections reached"
                             break
@@ -622,6 +627,8 @@ class Orchestrator:
                             expected_head=expected_head, expected_fingerprint=expected_fingerprint,
                             protected_paths=tuple(sorted(protected)),
                             shared_context=config.shared_context,
+                            test_diagnostic=(failure_diagnostic(final_test, expected_fingerprint=expected_fingerprint)
+                                             if final_test.status is TestStatus.FAILED else None),
                             **_agent_options(config.developer_model, self._remaining_timeout(deadline, config.agent_timeout_seconds), config.developer_effort),
                             test_policy=AgentTestPolicy(config.test_backend))
                         iterations += 1

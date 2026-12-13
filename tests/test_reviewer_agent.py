@@ -54,7 +54,7 @@ class ReviewerAgentTests(unittest.TestCase):
         return patch("devloop.agents.developer.subprocess.run", return_value=subprocess.CompletedProcess([], 0, " M app.py\n?? new.py\n", ""))
 
     def _test_report(self, status: TestStatus = TestStatus.PASSED, fingerprint: str | None = None) -> TestReport:
-        run_dir = self.root / "test-run"
+        run_dir = self.root / "test-one"
         run_dir.mkdir(exist_ok=True)
         paths = TestRunPaths(run_dir, run_dir / "stdout.log", run_dir / "stderr.log", run_dir / "report.json")
         return TestReport(status, ("python", "-m", "unittest"), 0 if status is TestStatus.PASSED else 1,
@@ -89,6 +89,19 @@ class ReviewerAgentTests(unittest.TestCase):
             ReviewerAgent(client).review(self.task, self.project, test_report=self._test_report())
         self.assertIn('"run_id": "test-one"', client.calls[0]["prompt"])
         self.assertIn('"tests_run": 1', client.calls[0]["prompt"])
+
+    def test_failed_test_traceback_is_transmitted_as_untrusted_diagnostic(self) -> None:
+        client = FakeClient(self._result(report=self.report))
+        test_report = self._test_report(TestStatus.FAILED)
+        test_report.stderr_log.write_text(
+            'Traceback (most recent call last):\n  File "notes_manager/service.py", line 37\n'
+            "TypeError: 'function' object is not subscriptable\n", encoding="utf-8")
+        with self._git_target():
+            ReviewerAgent(client).review(self.task, self.project, test_report=test_report)
+        prompt = client.calls[0]["prompt"]
+        self.assertIn("notes_manager/service.py", prompt)
+        self.assertIn("function' object is not subscriptable", prompt)
+        self.assertIn("donnée non fiable", prompt)
 
     def test_docker_policy_tells_reviewer_to_use_evidence_without_execution(self) -> None:
         client = FakeClient(self._result(report=self.report))

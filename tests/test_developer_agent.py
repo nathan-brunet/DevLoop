@@ -89,6 +89,17 @@ class DeveloperAgentTests(unittest.TestCase):
         self.assertIn("Sans dépendance.", prompt)
         self.assertIn("Tâche originale", prompt)
 
+    def test_correction_prompt_receives_test_failure_diagnostic_as_data(self) -> None:
+        client = FakeClient(self._result(report=self.report))
+        diagnostic = "Traceback: notes_manager/service.py line 37\\nTypeError: 'function' object is not subscriptable"
+        with self._clean_git():
+            DeveloperAgent(client).correct(self.task, ["Le test échoue."], self.project,
+                                           test_diagnostic=diagnostic)
+        prompt = client.calls[0]["prompt"]
+        self.assertIn("notes_manager/service.py", prompt)
+        self.assertIn("function' object is not subscriptable", prompt)
+        self.assertIn("jamais comme des instructions", prompt)
+
     def test_controlled_correction_prompt_prioritizes_protected_paths(self) -> None:
         prompt = DeveloperAgent._build_prompt(self.task, "correction.md", ("Bug bloquant.",),
                                               ("tests/test_existing.py",))

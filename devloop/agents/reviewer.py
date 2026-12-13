@@ -11,7 +11,7 @@ from pathlib import Path
 from ..config import JsonValue
 from ..models import CodexRunResult, RunStatus
 from ..tasks import DevelopmentTask
-from ..test_runner import TestReport, TestStatus, project_fingerprint
+from ..test_runner import TestReport, TestStatus, failure_diagnostic, project_fingerprint
 from ..test_policy import AgentTestPolicy
 from .developer import CodexRunner, validate_git_target_project
 
@@ -88,7 +88,9 @@ class ReviewerAgent:
         project = validate_review_target(project_dir)
         if test_report is not None and test_report.project_fingerprint != project_fingerprint(project):
             raise ValueError("test report is stale: the target project changed after test execution")
-        prompt = self._build_prompt(task, developer_report, test_report, base_ref, test_policy, shared_context)
+        diagnostic = (failure_diagnostic(test_report, expected_fingerprint=project_fingerprint(project))
+                      if test_report is not None and test_report.status is TestStatus.FAILED else None)
+        prompt = self._build_prompt(task, developer_report, test_report, base_ref, test_policy, shared_context, diagnostic)
         result = self._client.run(
             prompt, project, sandbox="read-only", timeout_seconds=timeout_seconds, model=model,
             runs_dir=self._runs_dir, output_schema=reviewer_schema(), reasoning_effort=reasoning_effort,
@@ -103,7 +105,8 @@ class ReviewerAgent:
 
     @staticmethod
     def _build_prompt(task: DevelopmentTask, developer_report: JsonValue | None, test_report: TestReport | None,
-                      base_ref: str, test_policy: AgentTestPolicy = AgentTestPolicy(), shared_context: str | None = None) -> str:
+                      base_ref: str, test_policy: AgentTestPolicy = AgentTestPolicy(), shared_context: str | None = None,
+                      test_diagnostic: str | None = None) -> str:
         source = files("devloop").joinpath("prompts", "reviewer.md").read_text(encoding="utf-8")
         criteria = "\n".join(f"- {item.id}: {item.text}" for item in task.identified_acceptance_criteria)
         constraints = "\n".join(f"- {item}" for item in task.constraints) or "- Aucune contrainte supplémentaire."
@@ -111,7 +114,10 @@ class ReviewerAgent:
             json.dumps(developer_report, ensure_ascii=False, indent=2)
             if developer_report is not None else "Aucun rapport Developer fourni."
         )
-        test_evidence = json.dumps(test_report.as_evidence(), ensure_ascii=False, indent=2) if test_report else (
+        evidence = test_report.as_evidence() if test_report else None
+        if evidence is not None and test_diagnostic is not None:
+            evidence["failure_diagnostic"] = test_diagnostic
+        test_evidence = json.dumps(evidence, ensure_ascii=False, indent=2) if evidence is not None else (
             "Aucun rapport TestRunner indépendant fourni."
         )
         return source.format(

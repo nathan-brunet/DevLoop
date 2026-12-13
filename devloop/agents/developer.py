@@ -62,22 +62,25 @@ class DeveloperAgent:
                          protected_paths=protected_paths, shared_context=shared_context, test_policy=test_policy)
 
     def correct(self, task: DevelopmentTask, problems: tuple[str, ...] | list[str], project_dir: Path | str, *,
-                model: str | None = None, timeout_seconds: float = 300.0, test_policy: AgentTestPolicy = AgentTestPolicy()) -> DeveloperRun:
+                model: str | None = None, timeout_seconds: float = 300.0, test_policy: AgentTestPolicy = AgentTestPolicy(),
+                test_diagnostic: str | None = None) -> DeveloperRun:
         if not problems or not all(problem.strip() for problem in problems):
             raise ValueError("at least one non-empty problem is required for correction")
         return self._run(task, project_dir, template="correction.md", problems=tuple(problems), model=model,
-                         timeout_seconds=timeout_seconds, test_policy=test_policy)
+                         timeout_seconds=timeout_seconds, test_policy=test_policy, test_diagnostic=test_diagnostic)
 
     def _correct_controlled(
         self, task: DevelopmentTask, problems: tuple[str, ...], project_dir: Path | str, *, expected_head: str,
         expected_fingerprint: str, protected_paths: tuple[str, ...], model: str | None, timeout_seconds: float,
         reasoning_effort: str | None = None, shared_context: str | None = None, test_policy: AgentTestPolicy = AgentTestPolicy(),
+        test_diagnostic: str | None = None,
     ) -> DeveloperRun:
         """Internal orchestrator-only correction for a verified dirty target."""
         project = validate_git_target_project(project_dir, require_clean=False)
         if _git_head(project) != expected_head or project_fingerprint(project) != expected_fingerprint:
             raise ValueError("controlled correction target changed unexpectedly")
-        prompt = self._build_prompt(task, "correction.md", problems, protected_paths, test_policy, shared_context)
+        prompt = self._build_prompt(task, "correction.md", problems, protected_paths, test_policy, shared_context,
+                                    test_diagnostic)
         result = self._client.run(prompt, project, sandbox="workspace-write", timeout_seconds=timeout_seconds,
                                   model=model, reasoning_effort=reasoning_effort, runs_dir=self._runs_dir, output_schema=developer_schema())
         report = _report_from_response(result.structured_response) if result.status is RunStatus.SUCCEEDED else None
@@ -85,9 +88,10 @@ class DeveloperAgent:
 
     def _run(self, task: DevelopmentTask, project_dir: Path | str, *, template: str, problems: tuple[str, ...],
              model: str | None, timeout_seconds: float, reasoning_effort: str | None = None,
-             protected_paths: tuple[str, ...] = (), shared_context: str | None = None, test_policy: AgentTestPolicy = AgentTestPolicy()) -> DeveloperRun:
+             protected_paths: tuple[str, ...] = (), shared_context: str | None = None, test_policy: AgentTestPolicy = AgentTestPolicy(),
+             test_diagnostic: str | None = None) -> DeveloperRun:
         project = validate_target_project(project_dir)
-        prompt = self._build_prompt(task, template, problems, protected_paths, test_policy, shared_context)
+        prompt = self._build_prompt(task, template, problems, protected_paths, test_policy, shared_context, test_diagnostic)
         result = self._client.run(prompt, project, sandbox="workspace-write", timeout_seconds=timeout_seconds,
                                   model=model, reasoning_effort=reasoning_effort, runs_dir=self._runs_dir, output_schema=developer_schema())
         report = _report_from_response(result.structured_response) if result.status is RunStatus.SUCCEEDED else None
@@ -95,7 +99,8 @@ class DeveloperAgent:
 
     @staticmethod
     def _build_prompt(task: DevelopmentTask, template: str, problems: tuple[str, ...],
-                      protected_paths: tuple[str, ...] = (), test_policy: AgentTestPolicy = AgentTestPolicy(), shared_context: str | None = None) -> str:
+                      protected_paths: tuple[str, ...] = (), test_policy: AgentTestPolicy = AgentTestPolicy(), shared_context: str | None = None,
+                      test_diagnostic: str | None = None) -> str:
         source = files("devloop").joinpath("prompts", template).read_text(encoding="utf-8")
         criteria = "\n".join(f"- {item}" for item in task.acceptance_criteria)
         constraints = "\n".join(f"- {item}" for item in task.constraints) or "- Aucune contrainte supplémentaire."
@@ -103,7 +108,9 @@ class DeveloperAgent:
         protected_text = "\n".join(f"- {item}" for item in protected_paths) or "- Aucun fichier protégé."
         return source.format(identifier=task.identifier, title=task.title, description=task.description,
                              acceptance_criteria=criteria, constraints=constraints, problems=issue_text,
-                             protected_paths=protected_text, shared_context=shared_context or "- Aucun contexte historique.", test_execution_instructions=test_policy.developer_instructions())
+                             protected_paths=protected_text, shared_context=shared_context or "- Aucun contexte historique.",
+                             test_diagnostic=test_diagnostic or "Aucun diagnostic TestRunner supplémentaire fourni.",
+                             test_execution_instructions=test_policy.developer_instructions())
 
 
 def developer_schema() -> dict[str, JsonValue]:

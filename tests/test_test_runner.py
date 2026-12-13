@@ -8,7 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from devloop.docker_runner import DockerExecution, DockerRunInterrupted
-from devloop.test_runner import TestRunner, TestStatus, project_fingerprint
+from devloop.test_runner import (MAX_FAILURE_DIAGNOSTIC_CHARS, TestReport, TestRunPaths, TestRunner,
+                                 TestStatus, failure_diagnostic, project_fingerprint)
 
 
 class TestRunnerTests(unittest.TestCase):
@@ -135,6 +136,23 @@ class TestRunnerTests(unittest.TestCase):
         (self.project / "untracked.py").write_text("first", encoding="utf-8")
         changed = project_fingerprint(self.project)
         self.assertNotEqual(initial, changed)
+
+    def test_failure_diagnostic_is_bounded_filtered_and_marks_missing_logs(self) -> None:
+        run_dir = self.root / "diagnostic-run"; run_dir.mkdir()
+        paths = TestRunPaths(run_dir, run_dir / "stdout.log", run_dir / "stderr.log", run_dir / "report.json")
+        paths.stderr_log.write_text(
+            "Traceback (most recent call last):\x1b[31m\n"
+            '  File "notes_manager/service.py", line 37\n'
+            "TypeError: 'function' object is not subscriptable\n"
+            + ("ignored line\n" * 2_000) + "password=super-secret\n", encoding="utf-8")
+        report = TestReport(TestStatus.FAILED, ("python",), 1, 1.0, 1, paths.stdout_log, paths.stderr_log,
+                            None, run_dir.name, project_fingerprint(self.project), paths)
+        diagnostic = failure_diagnostic(report, expected_fingerprint=report.project_fingerprint)
+        self.assertLessEqual(len(diagnostic), MAX_FAILURE_DIAGNOSTIC_CHARS)
+        self.assertIn("notes_manager/service.py", diagnostic)
+        self.assertIn("[REDACTED]", diagnostic)
+        self.assertIn("[stdout indisponible]", diagnostic)
+        self.assertIn("[sortie tronquée]", diagnostic)
 
 
 if __name__ == "__main__":
