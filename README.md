@@ -142,6 +142,8 @@ python -m devloop run --project ..\mon-site --task ..\TASK.md --test-preset web-
 
 Le validateur embarqué est lancé par une commande fixe avec `python -I`; le projet ne fournit ni commande, ni module Python importable par ce processus. DevLoop vérifie le contrat de preuve `web-static-controls-v1` produit par l’image. Cette garantie dépend toutefois de la confiance accordée à l’image locale identifiée par Docker.
 
+Le contrat préparatoire `react-vite` vérifie déjà, sans exécuter Node, npm ni les scripts du projet, un manifeste `package.json`, un `package-lock.json` npm cohérent, `index.html`, l’entrée JavaScript/JSX, la configuration Vite et l’intégration Tailwind. Il n’est volontairement pas encore un preset CLI utilisable : la toolchain Docker verrouillée, la compilation hors ligne et ses preuves seront livrées au jalon 4.3.2. Les dépendances directes hors liste DevLoop, ainsi que les références `file:`, `link:`, Git, URL ou chemins externes, sont refusées par cette prévalidation. Un verrou npm reste une donnée à vérifier et non une preuve de confiance autonome.
+
 Docker isole le TestRunner, pas les agents. Cette isolation reste une défense bornée : elle ne détecte pas universellement les secrets et ne remplace pas une revue de sécurité.
 
 ## Budgets, délais et reprises
@@ -176,6 +178,7 @@ Le contexte partagé est un JSON versionné conservé hors du dépôt cible. Il 
 ## Limites actuelles
 
 - Les profils disponibles sont `python-unittest` et `web-static`; ce dernier reste limité aux contrôles statiques HTML/CSS/JavaScript, sans navigateur ni dépendances applicatives.
+- Le contrat `react-vite` est préparatoire uniquement : aucune compilation React, installation npm, image Docker React ou exécution de script npm n’est encore disponible.
 - Aucun parallélisme de tâches, dashboard, hébergement cloud ou support multi-fournisseurs IA n’est disponible.
 - La validation déterministe couvre structure, intégrité et tests ; la validation sémantique dépend du Global Reviewer et de ses preuves explicites.
 - Les reprises refusent volontairement les situations ambiguës plutôt que de rejouer un agent ou un checkpoint.
