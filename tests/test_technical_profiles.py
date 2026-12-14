@@ -41,6 +41,7 @@ class TechnicalProfileTests(unittest.TestCase):
                          ("-B", "-m", "unittest", "discover", "-s", "tests", "-v"))
         self.assertEqual(technical.backends, frozenset({"local", "docker"}))
         self.assertEqual(technical.protected_test_roots, ("tests",))
+        self.assertEqual(technical.snapshot_required_paths, ("tests",))
 
     def test_rejects_unknown_technical_profile(self) -> None:
         with self.assertRaisesRegex(ValueError, "unsupported test preset: unknown"):

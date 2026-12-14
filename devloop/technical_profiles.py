@@ -7,7 +7,18 @@ validation profiles used by the TestRunner and orchestrators.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable
+from pathlib import PurePosixPath, PureWindowsPath
+from types import MappingProxyType
+from typing import Iterable, Mapping
+from .validation_evidence import UnittestResultInterpreter, ValidationResultInterpreter
+
+
+def _is_safe_project_relative_path(value: str) -> bool:
+    """Reject absolute, drive-qualified and parent-traversing paths on every OS."""
+    posix = PurePosixPath(value)
+    windows = PureWindowsPath(value)
+    return (not posix.is_absolute() and not windows.is_absolute() and not windows.root and not windows.drive and
+            value not in {".", ""} and ".." not in posix.parts and ".." not in windows.parts)
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,7 +33,10 @@ class TechnicalProfile:
     environment_requirements: tuple[str, ...]
     backends: frozenset[str]
     protected_test_roots: tuple[str, ...]
+    snapshot_required_paths: tuple[str, ...]
     evidence_kind: str
+    automated_tests: bool
+    result_interpreter: ValidationResultInterpreter
 
     def __post_init__(self) -> None:
         if (not self.identifier or not self.technology or not self.command_template or
@@ -34,23 +48,28 @@ class TechnicalProfile:
             raise ValueError("technical profile has an unsupported backend")
         if "docker" in self.backends and (not self.container_entrypoint or not self.container_command):
             raise ValueError("Docker technical profile command is incomplete")
-        if any(not root or root.startswith("/") or ".." in root.split("/") for root in self.protected_test_roots):
+        if any(not _is_safe_project_relative_path(root) for root in self.protected_test_roots):
             raise ValueError("technical profile has an invalid protected test root")
+        if any(not _is_safe_project_relative_path(path) for path in self.snapshot_required_paths):
+            raise ValueError("technical profile has an invalid snapshot required path")
 
     def command(self, python_executable: str) -> tuple[str, ...]:
         """Return the fixed command; no user or agent text is interpolated."""
         return tuple(python_executable if value == "{python}" else value for value in self.command_template)
 
 
+@dataclass(frozen=True, slots=True)
 class TechnicalProfileRegistry:
     """Small immutable registry whose resolution is deterministic and fail-closed."""
+
+    _profiles: Mapping[str, TechnicalProfile]
 
     def __init__(self, profiles: Iterable[TechnicalProfile]) -> None:
         values = tuple(profiles)
         registered = {profile.identifier: profile for profile in values}
         if len(values) != len(registered):
             raise ValueError("technical profile identifiers must be unique")
-        self._profiles = registered
+        object.__setattr__(self, "_profiles", MappingProxyType(registered))
 
     def resolve(self, identifier: str) -> TechnicalProfile:
         try:
@@ -71,7 +90,10 @@ PYTHON_UNITTEST_PROFILE = TechnicalProfile(
     environment_requirements=("python",),
     backends=frozenset({"local", "docker"}),
     protected_test_roots=("tests",),
+    snapshot_required_paths=("tests",),
     evidence_kind="unittest-text",
+    automated_tests=True,
+    result_interpreter=UnittestResultInterpreter(),
 )
 
 TECHNICAL_PROFILES = TechnicalProfileRegistry((PYTHON_UNITTEST_PROFILE,))

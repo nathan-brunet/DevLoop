@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
+from typing import Mapping
 from .targets import validate_git_target_project
 from .technical_profiles import TECHNICAL_PROFILES
 
@@ -59,6 +60,14 @@ class TestReport:
     snapshot_duration_seconds: float | None = None
     container_duration_seconds: float | None = None
     cleanup_duration_seconds: float | None = None
+    technical_profile: str | None = None
+    evidence_kind: str | None = None
+    controls_executed: int | None = None
+
+    @property
+    def has_effective_validation(self) -> bool:
+        """Accept V0.3 reports, but require coherent metadata for new reports."""
+        return evidence_has_effective_validation(self.as_evidence())
 
     def as_evidence(self) -> dict[str, object]:
         """Produce the non-sensitive fields supplied to the Reviewer."""
@@ -79,6 +88,9 @@ class TestReport:
             "snapshot_duration_seconds": self.snapshot_duration_seconds,
             "container_duration_seconds": self.container_duration_seconds,
             "cleanup_duration_seconds": self.cleanup_duration_seconds,
+            "technical_profile": self.technical_profile,
+            "evidence_kind": self.evidence_kind,
+            "controls_executed": self.controls_executed,
         }
 
 
@@ -175,12 +187,18 @@ class TestRunner:
         command = technical_profile.command(self._python_executable)
         fingerprint = project_fingerprint(project)
         paths, run_id = self._create_paths()
+        def create_report(status: TestStatus, selected_command: tuple[str, ...], exit_code: int | None, duration: float,
+                          tests_run: int | None, stdout: str, stderr: str, message: str | None, **details: object) -> TestReport:
+            return self._report(status, selected_command, exit_code, duration, tests_run, stdout, stderr, message,
+                                run_id, fingerprint, paths, technical_profile=technical_profile.identifier,
+                                evidence_kind=technical_profile.evidence_kind,
+                                controls_executed=details.pop("controls_executed", None), **details)
         if backend not in technical_profile.backends:
             raise ValueError("unsupported test backend")
         if backend == "docker":
             if not allow_docker_execution:
-                report = self._report(TestStatus.UNVERIFIED, command, None, 0.0, None, "", "",
-                    "Docker test execution requires --allow-docker-test-execution.", run_id, fingerprint, paths)
+                report = create_report(TestStatus.UNVERIFIED, command, None, 0.0, None, "", "",
+                    "Docker test execution requires --allow-docker-test-execution.")
                 self._persist(report, "", ""); return report
             from .docker_runner import DockerOptions, DockerRunner, build_snapshot, remove_snapshot
             options = docker_options if isinstance(docker_options, DockerOptions) else DockerOptions("python:3.12-slim")
@@ -190,17 +208,18 @@ class TestRunner:
             verification = None
             try:
                 runner = DockerRunner(); verification = runner.verify(options)
-                snapshot_started = time.monotonic(); snapshot = build_snapshot(project)
+                snapshot_started = time.monotonic(); snapshot = build_snapshot(
+                    project, required_paths=technical_profile.snapshot_required_paths
+                )
                 snapshot_duration = time.monotonic() - snapshot_started
-                execution = runner.run(snapshot, options, verification,
-                                       entrypoint=technical_profile.container_entrypoint or "",
-                                       test_command=technical_profile.container_command,
+                execution = runner.run(snapshot, options, verification, profile=technical_profile,
                                        timeout_seconds=timeout_seconds)
                 stdout, stderr = execution.stdout, execution.stderr
-                tests_run = _tests_run(stdout + "\n" + stderr)
-                status = TestStatus.PASSED if execution.exit_code == 0 and tests_run not in (None, 0) else TestStatus.FAILED
-                message = "No tests were detected." if execution.exit_code == 0 and tests_run == 0 else None
-                report = self._report(status, execution.command, execution.exit_code, time.monotonic() - started, tests_run, stdout, stderr, message, run_id, fingerprint, paths,
+                interpretation = technical_profile.result_interpreter.interpret(execution.exit_code, stdout, stderr)
+                report = create_report(TestStatus.PASSED if interpretation.succeeded else TestStatus.FAILED,
+                    execution.command, execution.exit_code, time.monotonic() - started,
+                    interpretation.automated_tests_run, stdout, stderr, interpretation.message,
+                    controls_executed=interpretation.controls_executed,
                     backend="docker", image_identity=verification.image_id, snapshot_fingerprint=snapshot.fingerprint,
                     isolation=_docker_isolation(options, verification.endpoint), cleanup=execution.cleanup,
                     snapshot_duration_seconds=snapshot_duration, container_duration_seconds=execution.execution_duration_seconds,
@@ -208,16 +227,17 @@ class TestRunner:
                 self._persist(report, stdout, stderr); return report
             except subprocess.TimeoutExpired as exc:
                 stdout, stderr = _as_text(exc.stdout), _as_text(exc.stderr)
-                report = self._report(TestStatus.TIMEOUT, tuple(exc.cmd) if isinstance(exc.cmd, (list, tuple)) else command, None, time.monotonic() - started, _tests_run(stdout + "\n" + stderr), stdout, stderr,
-                    f"Tests timed out after {timeout_seconds:g} seconds.", run_id, fingerprint, paths, backend="docker",
+                interpretation = technical_profile.result_interpreter.interpret(None, stdout, stderr)
+                report = create_report(TestStatus.TIMEOUT, tuple(exc.cmd) if isinstance(exc.cmd, (list, tuple)) else command, None, time.monotonic() - started, interpretation.automated_tests_run, stdout, stderr,
+                    f"Tests timed out after {timeout_seconds:g} seconds.", controls_executed=interpretation.controls_executed, backend="docker",
                     image_identity=verification.image_id if verification else None, snapshot_fingerprint=snapshot.fingerprint if snapshot else None,
                     isolation=_docker_isolation(options, verification.endpoint) if verification else None,
                     cleanup=getattr(exc, "cleanup", "unconfirmed"), snapshot_duration_seconds=snapshot_duration,
                     container_duration_seconds=getattr(exc, "execution_duration_seconds", None), cleanup_duration_seconds=getattr(exc, "cleanup_duration_seconds", None))
                 self._persist(report, stdout, stderr); return report
             except KeyboardInterrupt as exc:
-                report = self._report(TestStatus.ERROR, command, None, time.monotonic() - started, None, "", "",
-                    "Docker test execution was interrupted.", run_id, fingerprint, paths, backend="docker",
+                report = create_report(TestStatus.ERROR, command, None, time.monotonic() - started, None, "", "",
+                    "Docker test execution was interrupted.", backend="docker",
                     image_identity=verification.image_id if verification else None, snapshot_fingerprint=snapshot.fingerprint if snapshot else None,
                     isolation=_docker_isolation(options, verification.endpoint) if verification else None,
                     cleanup=getattr(exc, "cleanup", "unconfirmed"), snapshot_duration_seconds=snapshot_duration,
@@ -225,7 +245,7 @@ class TestRunner:
                 self._persist(report, "", "")
                 raise
             except (ValueError, OSError) as exc:
-                report = self._report(TestStatus.ERROR, command, None, time.monotonic() - started, None, "", str(exc), str(exc), run_id, fingerprint, paths,
+                report = create_report(TestStatus.ERROR, command, None, time.monotonic() - started, None, "", str(exc), str(exc),
                     backend="docker", image_identity=verification.image_id if verification else None,
                     snapshot_fingerprint=snapshot.fingerprint if snapshot else None, snapshot_duration_seconds=snapshot_duration,
                     cleanup="unconfirmed" if snapshot else None)
@@ -234,8 +254,8 @@ class TestRunner:
                 if snapshot is not None:
                     remove_snapshot(snapshot)
         if backend == "local" and not allow_local_execution:
-            report = self._report(TestStatus.UNVERIFIED, command, None, 0.0, None, "", "", 
-                "Local test execution requires --allow-local-test-execution.", run_id, fingerprint, paths)
+            report = create_report(TestStatus.UNVERIFIED, command, None, 0.0, None, "", "",
+                "Local test execution requires --allow-local-test-execution.")
             self._persist(report, "", "")
             return report
         started = time.monotonic()
@@ -244,19 +264,21 @@ class TestRunner:
                                        capture_output=True, timeout=timeout_seconds, check=False, shell=False,
                                        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
             stdout, stderr = completed.stdout or "", completed.stderr or ""
-            tests_run = _tests_run(stdout + "\n" + stderr)
-            status = TestStatus.PASSED if completed.returncode == 0 and tests_run not in (None, 0) else TestStatus.FAILED
-            message = "No tests were detected." if completed.returncode == 0 and tests_run == 0 else None
-            report = self._report(status, command, completed.returncode, time.monotonic() - started, tests_run,
-                                  stdout, stderr, message, run_id, fingerprint, paths)
+            interpretation = technical_profile.result_interpreter.interpret(completed.returncode, stdout, stderr)
+            report = create_report(TestStatus.PASSED if interpretation.succeeded else TestStatus.FAILED,
+                            command, completed.returncode, time.monotonic() - started,
+                            interpretation.automated_tests_run, stdout, stderr, interpretation.message,
+                            controls_executed=interpretation.controls_executed)
         except subprocess.TimeoutExpired as exc:
             stdout, stderr = _as_text(exc.stdout), _as_text(exc.stderr)
-            report = self._report(TestStatus.TIMEOUT, command, None, time.monotonic() - started,
-                                  _tests_run(stdout + "\n" + stderr), stdout, stderr,
-                                  f"Tests timed out after {timeout_seconds:g} seconds.", run_id, fingerprint, paths)
+            interpretation = technical_profile.result_interpreter.interpret(None, stdout, stderr)
+            report = create_report(TestStatus.TIMEOUT, command, None, time.monotonic() - started,
+                            interpretation.automated_tests_run, stdout, stderr,
+                            f"Tests timed out after {timeout_seconds:g} seconds.",
+                            controls_executed=interpretation.controls_executed)
         except OSError as exc:
-            report = self._report(TestStatus.ERROR, command, None, time.monotonic() - started, None, "", "",
-                                  f"Unable to start tests: {exc}", run_id, fingerprint, paths)
+            report = create_report(TestStatus.ERROR, command, None, time.monotonic() - started, None, "", "",
+                            f"Unable to start tests: {exc}")
         self._persist(report, stdout if 'stdout' in locals() else "", stderr if 'stderr' in locals() else "")
         return report
 
@@ -289,6 +311,9 @@ class TestRunner:
             "snapshot_duration_seconds": report.snapshot_duration_seconds,
             "container_duration_seconds": report.container_duration_seconds,
             "cleanup_duration_seconds": report.cleanup_duration_seconds,
+            "technical_profile": report.technical_profile,
+            "evidence_kind": report.evidence_kind,
+            "controls_executed": report.controls_executed,
         }
         report.paths.report.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
@@ -306,6 +331,38 @@ def project_fingerprint(project_dir: Path | str) -> str:
             while block := handle.read(1024 * 1024):
                 digest.update(block)
     return digest.hexdigest()
+
+
+def evidence_has_effective_validation(evidence: Mapping[str, object], *, expected_profile: str | None = None,
+                                      allow_legacy_status: bool = False) -> bool:
+    """Validate modern metadata, with an explicit, narrow V0.3 resume fallback."""
+    profile = evidence.get("technical_profile")
+    kind = evidence.get("evidence_kind")
+    controls = evidence.get("controls_executed")
+    if profile is None and kind is None and controls is None:
+        tests_run = evidence.get("tests_run")
+        if isinstance(tests_run, int) and not isinstance(tests_run, bool):
+            return tests_run > 0 and (expected_profile in {None, "python-unittest"})
+        # Only ResumeManager opts into this V0.2/V0.3 state fallback. Global
+        # validation never treats an absent counter as a successful proof.
+        return (allow_legacy_status and "tests_run" not in evidence and evidence.get("status") == "passed" and
+                expected_profile in {None, "python-unittest"})
+    if not (isinstance(profile, str) and isinstance(kind, str) and isinstance(controls, int) and
+            not isinstance(controls, bool) and controls > 0):
+        return False
+    try:
+        technical_profile = TECHNICAL_PROFILES.resolve(profile)
+    except ValueError:
+        return False
+    if expected_profile is not None and profile != expected_profile:
+        return False
+    if technical_profile.evidence_kind != kind:
+        return False
+    tests_run = evidence.get("tests_run")
+    if technical_profile.automated_tests:
+        return (isinstance(tests_run, int) and not isinstance(tests_run, bool) and tests_run > 0 and
+                tests_run == controls)
+    return tests_run is None
 
 
 def _tests_run(output: str) -> int | None:

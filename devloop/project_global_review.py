@@ -8,6 +8,7 @@ from .orchestrator import ProjectLock
 from .project_orchestrator import _child_protected_artifacts, _load_json, _sha256
 from .project_state import ProjectStateStore
 from .project_validation import ProjectValidationResult, ProjectValidator
+from .test_runner import evidence_has_effective_validation
 from .planning import git_head
 from .test_runner import project_fingerprint
 import subprocess
@@ -150,7 +151,7 @@ def _validation_evidence_is_coherent(validation:ProjectValidationResult,director
     return (persisted==validation.report and persisted.get("run_id")==state.get("run_id") and persisted.get("status")=="succeeded" and
             isinstance(checks,dict) and checks.get("checkpoint_head")==state.get("expected_head") and
             isinstance(tests,dict) and tests.get("status")=="passed" and tests.get("backend")==saved.get("test_backend","local") and tests.get("exit_code")==0 and
-            isinstance(tests.get("tests_run"),int) and tests.get("tests_run")>0 and tests.get("project_fingerprint")==project_fingerprint(work) and
+            evidence_has_effective_validation(tests, expected_profile=str(saved.get("test_preset", ""))) and tests.get("project_fingerprint")==project_fingerprint(work) and
             git_head(work)==state.get("expected_head"))
 def _snapshot(directory:Path,state:dict[str,object],project:Path)->dict[str,object]:
     workspace=state.get("workspace",{}); work=Path(str(workspace.get("directory"))) if isinstance(workspace,dict) else project

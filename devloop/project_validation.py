@@ -15,7 +15,7 @@ from .project_orchestrator import (_changed_files, _completed_tasks, _context_ma
                                    _worktree_artifacts_from_state)
 from .project_state import ProjectStateStore
 from .targets import validate_git_target_project
-from .test_runner import TestReport, TestRunner, TestStatus, project_fingerprint
+from .test_runner import TestReport, TestRunner, TestStatus, evidence_has_effective_validation, project_fingerprint
 from .tasks import load_task
 
 
@@ -200,7 +200,8 @@ class ProjectValidator:
     def _validate_global_test_evidence(test_report: TestReport, saved: dict[str, object], expected_fingerprint: str) -> None:
         backend = saved.get("test_backend", "local")
         if (test_report.project_fingerprint != expected_fingerprint or test_report.backend != backend or
-                test_report.tests_run is None or test_report.tests_run <= 0):
+                not evidence_has_effective_validation(test_report.as_evidence(),
+                                                      expected_profile=str(saved.get("test_preset", "")))):
             raise ValueError("global test evidence is incoherent")
         if test_report.status is TestStatus.PASSED and test_report.exit_code != 0:
             raise ValueError("global test evidence is incoherent")

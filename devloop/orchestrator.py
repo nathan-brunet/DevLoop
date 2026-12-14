@@ -903,7 +903,9 @@ def _test_event(report: TestReport) -> dict[str, object]:
             "isolation": report.isolation, "cleanup": report.cleanup,
             "snapshot_duration_seconds": report.snapshot_duration_seconds,
             "container_duration_seconds": report.container_duration_seconds,
-            "cleanup_duration_seconds": report.cleanup_duration_seconds}
+            "cleanup_duration_seconds": report.cleanup_duration_seconds,
+            "technical_profile": report.technical_profile, "evidence_kind": report.evidence_kind,
+            "controls_executed": report.controls_executed}
 
 
 def _checkpoint_event(report: CheckpointReport) -> dict[str, object]:
@@ -1029,7 +1031,10 @@ def _test_from_event(value: object) -> TestReport | None:
                           cleanup=value.get("cleanup") if isinstance(value.get("cleanup"),str) else None,
                           snapshot_duration_seconds=float(value["snapshot_duration_seconds"]) if isinstance(value.get("snapshot_duration_seconds"),(int,float)) else None,
                           container_duration_seconds=float(value["container_duration_seconds"]) if isinstance(value.get("container_duration_seconds"),(int,float)) else None,
-                          cleanup_duration_seconds=float(value["cleanup_duration_seconds"]) if isinstance(value.get("cleanup_duration_seconds"),(int,float)) else None)
+                          cleanup_duration_seconds=float(value["cleanup_duration_seconds"]) if isinstance(value.get("cleanup_duration_seconds"),(int,float)) else None,
+                          technical_profile=value.get("technical_profile") if isinstance(value.get("technical_profile"),str) else None,
+                          evidence_kind=value.get("evidence_kind") if isinstance(value.get("evidence_kind"),str) else None,
+                          controls_executed=value.get("controls_executed") if isinstance(value.get("controls_executed"),int) and not isinstance(value.get("controls_executed"),bool) else None)
     except (KeyError, TypeError, ValueError):
         return None
 

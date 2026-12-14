@@ -7,7 +7,7 @@ from devloop.technical_profiles import TECHNICAL_PROFILES
 class DockerRunnerTests(unittest.TestCase):
  def test_command_is_restricted(self):
   profile=TECHNICAL_PROFILES.resolve('python-unittest')
-  command=DockerRunner().command(Path('C:/safe'),DockerOptions('python:3.12-slim'), 'devloop-test-one',entrypoint=profile.container_entrypoint or '',test_command=profile.container_command)
+  command=DockerRunner().command(Path('C:/safe'),DockerOptions('python:3.12-slim'), 'devloop-test-one',profile=profile)
   for value in ('--network','none','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges','--user','65534:65534','--pids-limit'):
    self.assertIn(value,command)
   self.assertNotIn('--privileged',command)
@@ -41,7 +41,7 @@ class DockerRunnerTests(unittest.TestCase):
    snap=Path(directory)
    runner=DockerRunner()
    with patch('devloop.docker_runner.subprocess.run',side_effect=subprocess.TimeoutExpired(['docker'],1)), patch.object(runner,'_cleanup',return_value=('removed',0.2)) as cleanup:
-    with self.assertRaises(subprocess.TimeoutExpired) as raised: runner.run(type('S',(),{'directory':snap})(),DockerOptions('python'),type('V',(),{'image_id':'sha256:x'})(),entrypoint='python',test_command=('-B','-m','unittest','discover','-s','tests','-v'),timeout_seconds=1)
+    with self.assertRaises(subprocess.TimeoutExpired) as raised: runner.run(type('S',(),{'directory':snap})(),DockerOptions('python'),type('V',(),{'image_id':'sha256:x'})(),profile=TECHNICAL_PROFILES.resolve('python-unittest'),timeout_seconds=1)
    self.assertTrue(cleanup.call_args.args[0].startswith('devloop-test-'))
    self.assertEqual(raised.exception.cleanup,'removed')
    self.assertGreaterEqual(raised.exception.execution_duration_seconds,0.0)

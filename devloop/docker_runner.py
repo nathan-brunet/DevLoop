@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib, json, os, shutil, stat, subprocess, tempfile, time, uuid
 from dataclasses import dataclass
 from pathlib import Path
+from .technical_profiles import PYTHON_UNITTEST_PROFILE, TECHNICAL_PROFILES, TechnicalProfile
 
 _EXCLUDED_DIRS={".git",".venv","venv","env","__pycache__",".pytest_cache",".mypy_cache",".ruff_cache"}
 _SENSITIVE_NAMES={".env","id_rsa","id_dsa","credentials","credentials.json"}
@@ -37,7 +38,7 @@ class DockerRunInterrupted(KeyboardInterrupt):
   super().__init__(); self.cleanup=cleanup; self.execution_duration_seconds=execution_duration_seconds
   self.cleanup_duration_seconds=cleanup_duration_seconds
 
-def build_snapshot(project:Path|str)->Snapshot:
+def build_snapshot(project:Path|str, *, required_paths:tuple[str,...] = ("tests",))->Snapshot:
  """Copy regular source/test files outside the target; reject unsafe content.
 
  VCS/build metadata is excluded. Identifiable credentials are refused rather
@@ -58,7 +59,10 @@ def build_snapshot(project:Path|str)->Snapshot:
     if _sensitive(relative): raise ValueError(f"identifiable sensitive file cannot be copied: {relative}")
     destination=target/relative; destination.parent.mkdir(parents=True,exist_ok=True)
     shutil.copyfile(path,destination,follow_symlinks=False); os.chmod(destination,stat.S_IREAD|stat.S_IWRITE); files.append(relative)
-  if not any(item.startswith("tests/") for item in files): raise ValueError("secure test snapshot contains no tests directory")
+  for required in required_paths:
+   prefix=required.rstrip("/")+"/"
+   if not any(item==required or item.startswith(prefix) for item in files):
+    raise ValueError(f"secure test snapshot misses required path: {required}")
   result=Snapshot(target,_snapshot_fingerprint(target),tuple(sorted(files)))
   if _snapshot_fingerprint(target)!=result.fingerprint: raise ValueError("secure test snapshot integrity check failed")
   return result
@@ -83,13 +87,13 @@ def _snapshot_fingerprint(directory:Path)->str:
 
 class DockerRunner:
  def __init__(self,executable:str="docker")->None: self.executable=executable
- def command(self,source:Path,options:DockerOptions,name:str,image_id:str|None=None,*,entrypoint:str|None=None,test_command:tuple[str,...]|None=None)->list[str]:
+ def command(self,source:Path,options:DockerOptions,name:str,image_id:str|None=None,*,profile:TechnicalProfile|None=None)->list[str]:
   image=image_id or options.image
-  if entrypoint is None and test_command is None:
-   # Compatibility for the V0.3 internal API. The definition itself remains
-   # owned by the registered technical profile, not duplicated here.
-   from .technical_profiles import PYTHON_UNITTEST_PROFILE
-   entrypoint,test_command=PYTHON_UNITTEST_PROFILE.container_entrypoint,PYTHON_UNITTEST_PROFILE.container_command
+  profile=profile or PYTHON_UNITTEST_PROFILE
+  try: registered=TECHNICAL_PROFILES.resolve(profile.identifier)
+  except ValueError as exc: raise ValueError("Docker technical profile is not registered") from exc
+  if registered is not profile: raise ValueError("Docker technical profile is not registered")
+  entrypoint,test_command=profile.container_entrypoint,profile.container_command
   if not entrypoint or not test_command: raise ValueError("container test command is required")
   return [self.executable,"run","--name",name,"--label","devloop.managed=true","--pull","never","--network","none","--read-only","--user","65534:65534","--cap-drop","ALL","--security-opt","no-new-privileges","--memory",options.memory,"--cpus",options.cpus,"--pids-limit",str(options.pids_limit),"--tmpfs","/tmp:rw,noexec,nosuid,size=64m","--mount",f"type=bind,src={source},dst=/workspace,readonly","-w","/workspace","-e","PYTHONDONTWRITEBYTECODE=1","--entrypoint",entrypoint,image,*test_command]
  def verify(self,options:DockerOptions)->DockerVerification:
@@ -102,8 +106,8 @@ class DockerRunner:
   image=self._run("image","inspect","--format","{{.Id}}",options.image); identity=image.stdout.strip()
   if image.returncode or not identity.startswith("sha256:"): raise ValueError("Docker image is not available locally with an immutable identity")
   return DockerVerification(identity,endpoint)
- def run(self,snapshot:Snapshot,options:DockerOptions,verification:DockerVerification,*,timeout_seconds:float,entrypoint:str|None=None,test_command:tuple[str,...]|None=None)->DockerExecution:
-  name=f"devloop-test-{uuid.uuid4().hex}"; command=tuple(self.command(snapshot.directory,options,name,verification.image_id,entrypoint=entrypoint,test_command=test_command))
+ def run(self,snapshot:Snapshot,options:DockerOptions,verification:DockerVerification,*,timeout_seconds:float,profile:TechnicalProfile|None=None)->DockerExecution:
+  name=f"devloop-test-{uuid.uuid4().hex}"; command=tuple(self.command(snapshot.directory,options,name,verification.image_id,profile=profile))
   started=time.monotonic()
   try:
    completed=subprocess.run(command,text=True,encoding="utf-8",errors="replace",capture_output=True,timeout=timeout_seconds,check=False,shell=False,env={"PATH":os.environ.get("PATH","")})

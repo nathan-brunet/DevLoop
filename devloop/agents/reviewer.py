@@ -181,7 +181,7 @@ def _validate_report_decisions(report: ReviewerReport, task: DevelopmentTask, te
         raise ValueError("an approved review cannot contain blocking issues")
     if any(criterion.status in {"failed", "unverified"} for criterion in report.acceptance_criteria):
         raise ValueError("an approved review cannot contain failed or unverified acceptance criteria")
-    if test_report is not None and (test_report.status is not TestStatus.PASSED or test_report.tests_run in (None, 0)):
+    if test_report is not None and (test_report.status is not TestStatus.PASSED or not test_report.has_effective_validation):
         raise ValueError("an approved review cannot rely on failed or unverified tests")
 
 

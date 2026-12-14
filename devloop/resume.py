@@ -11,6 +11,7 @@ from typing import Any
 from .run_state import RunPaths, RunStateStore, WorkflowStatus
 from .test_runner import project_fingerprint
 from .workspace import WorkspaceInfo
+from .test_runner import evidence_has_effective_validation
 
 PERSISTENCE_FORMAT_VERSION = 2
 
@@ -85,7 +86,11 @@ class ResumeManager:
             tests = state.get("last_test_report")
             if not isinstance(review, dict) or review.get("report_status") != "approved":
                 raise ValueError("checkpoint intent lacks a valid approved review")
-            if not isinstance(tests, dict) or tests.get("status") != "passed" or tests.get("project_fingerprint") != expected_fingerprint:
+            if (not isinstance(tests, dict) or tests.get("status") != "passed" or
+                    tests.get("project_fingerprint") != expected_fingerprint or
+                    not evidence_has_effective_validation(
+                        tests, expected_profile=str(config.get("test_preset", "")), allow_legacy_status=True
+                    )):
                 raise ValueError("checkpoint intent lacks matching passing test evidence")
             if config.get("test_backend") == "docker" and (tests.get("backend") != "docker" or
                     not isinstance(tests.get("image_identity"), str) or not isinstance(tests.get("snapshot_fingerprint"), str) or
