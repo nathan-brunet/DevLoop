@@ -10,7 +10,9 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
 from types import MappingProxyType
 from typing import Iterable, Mapping
-from .validation_evidence import UnittestResultInterpreter, ValidationResultInterpreter
+from .validation_evidence import UnittestResultInterpreter, ValidationResultInterpreter, WebStaticResultInterpreter
+from .validation_execution import LocalValidationExecutor
+from .web_static_validator import WebStaticValidator
 
 
 def _is_safe_project_relative_path(value: str) -> bool:
@@ -37,6 +39,7 @@ class TechnicalProfile:
     evidence_kind: str
     automated_tests: bool
     result_interpreter: ValidationResultInterpreter
+    local_executor: LocalValidationExecutor | None = None
 
     def __post_init__(self) -> None:
         if (not self.identifier or not self.technology or not self.command_template or
@@ -104,6 +107,23 @@ PYTHON_UNITTEST_PROFILE = TechnicalProfile(
     evidence_kind="unittest-text",
     automated_tests=True,
     result_interpreter=UnittestResultInterpreter(),
+    local_executor=None,
 )
 
-TECHNICAL_PROFILES = TechnicalProfileRegistry((PYTHON_UNITTEST_PROFILE,))
+WEB_STATIC_PROFILE = TechnicalProfile(
+    identifier="web-static",
+    technology="HTML/CSS/JavaScript",
+    command_template=("<validateur-web-statique-interne>",),
+    container_entrypoint=None,
+    container_command=(),
+    environment_requirements=("node (uniquement si JavaScript local présent)",),
+    backends=frozenset({"local"}),
+    protected_test_roots=(),
+    snapshot_required_paths=("index.html",),
+    evidence_kind="web-static-controls-v1",
+    automated_tests=False,
+    result_interpreter=WebStaticResultInterpreter(),
+    local_executor=WebStaticValidator(),
+)
+
+TECHNICAL_PROFILES = TechnicalProfileRegistry((PYTHON_UNITTEST_PROFILE, WEB_STATIC_PROFILE))
