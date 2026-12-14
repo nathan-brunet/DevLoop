@@ -1182,6 +1182,10 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
         result = reviewer.review(completed.run_id, allow_local_test_execution=True)
         self.assertEqual((result.status, agent.calls), ("approved", 1))
         self.assertIn("# Project", agent.evidence["specification"])
+        self.assertEqual(agent.evidence["technical_profile"], {
+            "identifier": "python-unittest", "technology": "python", "evidence_kind": "unittest-text",
+            "automated_tests": True, "protected_test_roots": ["tests"],
+        })
         self.assertEqual(agent.evidence["deterministic_controls"], {
             "verified_by": "DevLoop", "validation_report_verified": True,
             "project_run_id": completed.run_id,

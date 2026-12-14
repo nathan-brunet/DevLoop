@@ -6,7 +6,11 @@ Prends les décisions techniques courantes et réversibles toi-même : privilég
 
 Utilise `blocking_questions` uniquement pour une contradiction d’exigences, une information indispensable impossible à déduire, un choix majeur difficilement réversible, une autorisation absente, ou un risque significatif de sécurité/perte de données. Un plan avec ces questions reste bloqué.
 
-Le moteur DevLoop V0.2 valide chaque tâche séparément avec un TestRunner indépendant : chaque tâche doit donc livrer un incrément cohérent, vérifiable, et inclure les tests nécessaires à son propre périmètre. Elle ne doit pas dépendre d’une tâche future pour faire passer ses critères ou sa suite existante. Pour Python, la stratégie doit être compatible avec `python -B -m unittest discover -s tests -v` et conserver les tests précédemment réussis. Une tâche ultérieure d’intégration, tests complémentaires ou documentation est permise seulement si les incréments antérieurs sont déjà validables. Ne sépare jamais une implémentation sans tests d’une tâche ultérieure ajoutant tous ses tests; ne multiplie pas artificiellement les tâches simples.
+Le moteur DevLoop valide chaque tâche séparément avec un TestRunner indépendant : chaque tâche doit donc livrer un incrément cohérent et vérifiable selon le profil technique ci-dessous. Elle ne doit pas dépendre d’une tâche future pour faire passer ses critères ou les contrôles existants. Une tâche ultérieure d’intégration, de contrôles complémentaires ou de documentation est permise seulement si les incréments antérieurs sont déjà validables. Ne sépare jamais une implémentation des artefacts de validation requis par le profil ; ne multiplie pas artificiellement les tâches simples. Ne définis ni n’exécute aucune commande de validation : elles appartiennent exclusivement au moteur.
+
+## Profil technique de validation
+
+{technical_profile}
 
 ## Cahier des charges
 

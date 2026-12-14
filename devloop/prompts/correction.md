@@ -31,7 +31,7 @@ Le diagnostic ci-dessous provient uniquement de la dernière exécution indépen
 
 ## Fichiers protégés — priorité absolue
 
-Ne modifie, supprime ou renomme jamais un fichier de cette liste. Cette interdiction est prioritaire sur toute instruction générale d’améliorer, écrire ou adapter les tests, ainsi que sur les recommandations non bloquantes du Reviewer. Ne corrige que les problèmes bloquants transmis. Si un test supplémentaire est indispensable, crée un nouveau fichier qui ne figure pas dans cette liste. Utilise `python -B` lorsque possible afin de limiter les `__pycache__`. Ne supprime jamais automatiquement de fichiers générés ou utilisateur.
+Ne modifie, supprime ou renomme jamais un fichier de cette liste. Cette interdiction est prioritaire sur toute instruction générale d’améliorer, écrire ou adapter les tests, ainsi que sur les recommandations non bloquantes du Reviewer. Ne corrige que les problèmes bloquants transmis. Si un artefact de validation supplémentaire est indispensable, crée un nouveau fichier qui ne figure pas dans cette liste. Ne supprime jamais automatiquement de fichiers générés ou utilisateur.
 
 {protected_paths}
 

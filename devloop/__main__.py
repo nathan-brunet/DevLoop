@@ -125,7 +125,7 @@ def build_parser() -> argparse.ArgumentParser:
     ps=projects.add_subparsers(dest="projects_command", required=True)
     ps.add_parser("list"); show=ps.add_parser("show"); show.add_argument("name"); validate=ps.add_parser("validate"); validate.add_argument("name")
     plan=subcommands.add_parser("plan",help="create a read-only, non-executable project development plan")
-    plan.add_argument("--project",type=Path,required=True); plan.add_argument("--spec",type=Path,required=True); plan.add_argument("--planner-model"); plan.add_argument("--planner-effort"); plan.add_argument("--timeout",type=float,default=300.0); plan.add_argument("--verbose",action="store_true")
+    plan.add_argument("--project",type=Path,required=True); plan.add_argument("--spec",type=Path,required=True); plan.add_argument("--test-preset",default=PYTHON_UNITTEST_PROFILE.identifier,choices=TECHNICAL_PROFILES.identifiers()); plan.add_argument("--planner-model"); plan.add_argument("--planner-effort"); plan.add_argument("--timeout",type=float,default=300.0); plan.add_argument("--verbose",action="store_true")
     plans=subcommands.add_parser("plans",help="inspect persisted plans without launching an agent")
     psub=plans.add_subparsers(dest="plans_command",required=True); psub.add_parser("list"); pshow=psub.add_parser("show"); pshow.add_argument("plan_id"); pvalidate=psub.add_parser("validate"); pvalidate.add_argument("plan_id"); pgenerate=psub.add_parser("generate-tasks"); pgenerate.add_argument("plan_id"); ptasks=psub.add_parser("tasks"); ptasks.add_argument("plan_id")
     project_run=subcommands.add_parser("project-run",help="execute validated plan tasks sequentially in one worktree")
@@ -191,7 +191,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report,ensure_ascii=False,indent=2)); return 0
     if args.command == "plan":
         try:
-            result=ProjectPlanner(PlannerAgent(CodexClient(event_sink=_verbose_event if args.verbose else None))).create(args.project,args.spec,model=args.planner_model,reasoning_effort=args.planner_effort,timeout_seconds=args.timeout)
+            result=ProjectPlanner(PlannerAgent(CodexClient(event_sink=_verbose_event if args.verbose else None))).create(args.project,args.spec,test_preset=args.test_preset,model=args.planner_model,reasoning_effort=args.planner_effort,timeout_seconds=args.timeout)
         except ValueError as exc: print(f"Planification impossible : {exc}"); return 2
         print(f"Plan : {result.paths.directory.name}"); print(f"Statut : {result.status}"); print(f"Artefacts : {result.paths.directory}")
         return 0 if result.status in {"valid","blocked"} else 1

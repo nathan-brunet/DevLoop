@@ -19,7 +19,7 @@ Critères d'acceptation :
 Contraintes :
 {constraints}
 
-Utilise `python -B` lorsque possible afin de limiter les `__pycache__`. Ne supprime jamais automatiquement de fichiers générés ou utilisateur.
+Ne supprime jamais automatiquement de fichiers générés ou utilisateur.
 
 ## Fichiers protégés
 

@@ -32,5 +32,5 @@ class PlanningTests(unittest.TestCase):
   plan=plan_from_json(data); result=validate_plan(plan); self.assertEqual(result.status,PlanStatus.BLOCKED); self.assertEqual(plan.decisions,("Conserver les espaces internes",)); self.assertEqual(plan.assumptions,("ValueError pour entrée vide",))
  def test_prompt_contains_autonomy_and_independent_test_policy(self):
   prompt=files("devloop").joinpath("prompts","planner.md").read_text(encoding="utf-8")
-  self.assertIn("décisions techniques courantes et réversibles",prompt); self.assertIn("blocking_questions",prompt); self.assertIn("chaque tâche doit donc livrer un incrément cohérent",prompt); self.assertIn("python -B -m unittest discover -s tests -v",prompt)
+  self.assertIn("décisions techniques courantes et réversibles",prompt); self.assertIn("blocking_questions",prompt); self.assertIn("chaque tâche doit donc livrer un incrément cohérent",prompt); self.assertIn("{technical_profile}",prompt); self.assertNotIn("python -B -m unittest discover -s tests -v",prompt)
 if __name__=="__main__":unittest.main()

@@ -14,6 +14,19 @@ class TaskGeneratorTests(unittest.TestCase):
  def tearDown(self):self.tmp.cleanup()
  def test_generates_loadable_task_with_exact_criteria_and_manifest(self):
   result=TaskGenerator(plans_dir=self.store.root).generate(self.paths.directory.name); task=load_task(result.task_paths[0]); self.assertEqual(task.identifier,"TASK-001"); self.assertEqual(task.acceptance_criteria,("Critère exact",)); text=result.task_paths[0].read_text(encoding="utf-8"); self.assertIn("REQ-001: Exigence",text); self.assertIn("Décision",text); self.assertIn("Hypothèse",text); manifest=json.loads(result.manifest.read_text(encoding="utf-8")); self.assertEqual(manifest["task_order"],["TASK-001"])
+ def test_generated_tasks_persist_the_default_technical_profile(self):
+  result=TaskGenerator(plans_dir=self.store.root).generate(self.paths.directory.name)
+  manifest=json.loads(result.manifest.read_text(encoding="utf-8"))
+  self.assertEqual(result.test_preset,"python-unittest")
+  self.assertEqual(manifest["test_preset"],"python-unittest")
+  self.assertIn("Profil technique DevLoop : python-unittest",result.task_paths[0].read_text(encoding="utf-8"))
+ def test_existing_v03_manifest_without_profile_stays_compatible(self):
+  first=TaskGenerator(plans_dir=self.store.root).generate(self.paths.directory.name)
+  legacy=json.loads(first.manifest.read_text(encoding="utf-8")); legacy.pop("test_preset")
+  first.manifest.write_text(json.dumps(legacy,ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
+  second=TaskGenerator(plans_dir=self.store.root).generate(self.paths.directory.name)
+  self.assertEqual(second.test_preset,"python-unittest")
+  self.assertNotIn("test_preset",json.loads(second.manifest.read_text(encoding="utf-8")))
  def test_generation_is_idempotent_and_detects_modified_document(self):
   generator=TaskGenerator(plans_dir=self.store.root); first=generator.generate(self.paths.directory.name); second=generator.generate(self.paths.directory.name); self.assertEqual(first.manifest.read_bytes(),second.manifest.read_bytes()); first.task_paths[0].write_text("changed",encoding="utf-8")
   with self.assertRaisesRegex(ValueError,"modified"): generator.generate(self.paths.directory.name)

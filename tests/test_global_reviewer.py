@@ -23,6 +23,10 @@ class GlobalReviewerTests(unittest.TestCase):
   client=Client(payload()); GlobalReviewerAgent(client,runs_dir=self.root/'runs').review(self.root,{'deterministic_controls':{'checkpoints':[]}},('REQ-1','REQ-2'))
   self.assertIn('ne constitue donc pas un commit réalisé par un agent IA',client.prompt)
   self.assertIn('commit, push ou déploiement réellement établi',client.prompt)
+ def test_prompt_describes_the_selected_technical_profile_as_data(self):
+  client=Client(payload()); GlobalReviewerAgent(client,runs_dir=self.root/'runs').review(self.root,{'technical_profile':{'identifier':'python-unittest','evidence_kind':'unittest-text'}},('REQ-1','REQ-2'))
+  self.assertIn('"identifier": "python-unittest"',client.prompt)
+  self.assertIn('technical_profile',client.prompt)
  def test_global_unmet_requirement_requires_changes(self):
   value=payload(('failed','passed'),'changes_required'); value['blocking_problems']=['missing']; run=GlobalReviewerAgent(Client(value),runs_dir=self.root/'runs').review(self.root,{},('REQ-1','REQ-2'))
   self.assertEqual(run.report.requirements[0].status,'failed')

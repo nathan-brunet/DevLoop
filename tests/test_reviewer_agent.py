@@ -131,6 +131,15 @@ class ReviewerAgentTests(unittest.TestCase):
         self.assertIn("ne lance pas Docker", prompt)
         self.assertNotIn("Tu peux exécuter les vérifications compatibles", prompt)
 
+    def test_profile_is_transmitted_to_reviewer_prompt(self) -> None:
+        client = FakeClient(self._result(report=self.report))
+        with self._git_target():
+            ReviewerAgent(client).review(self.task, self.project, test_policy=AgentTestPolicy("docker"))
+        prompt = client.calls[0]["prompt"]
+        self.assertIn("Profil technique DevLoop : python-unittest", prompt)
+        self.assertIn("preuve attendue : unittest-text", prompt)
+        self.assertIn("ne lance pas Docker", prompt)
+
     def test_schema_accepts_statuses_and_rejects_extra_property(self) -> None:
         validator = validator_for(reviewer_schema())(reviewer_schema())
         for status in ("approved", "changes_required", "blocked"):

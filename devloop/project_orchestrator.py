@@ -19,7 +19,7 @@ from .planning import PlanStore, git_head
 from .task_generator import GeneratedTaskSet, TaskGenerator
 from .targets import validate_git_target_project
 from .test_runner import project_fingerprint
-from .technical_profiles import TECHNICAL_PROFILES
+from .technical_profiles import PYTHON_UNITTEST_PROFILE, TECHNICAL_PROFILES
 from .workspace import WorkspaceInfo, WorkspaceManager
 from .project_context import add_completed, initial as initial_context, render as render_context, save as save_context
 from .project_state import ProjectStateStore
@@ -260,6 +260,7 @@ class ProjectOrchestrator:
             raise ValueError("active child checkpoint reconciliation is not available")
         project = validate_git_target_project(Path(str(saved.get("project_dir", ""))), require_clean=True)
         config = _resume_config(saved, allow_local, allow_docker, calls, inputs, outputs)
+        self._verify_plan_profile(config.plan_id, config.test_preset)
         self._validate_authorization(config)
         limits = BudgetLimits(config.max_agent_calls, config.max_input_tokens, config.max_output_tokens)
         if reconciling_checkpoint:
@@ -651,7 +652,7 @@ class ProjectOrchestrator:
         self._validate_authorization(config)
         project = validate_git_target_project(config.project_dir, require_clean=True)
         generated = TaskGenerator(plans_dir=self._plans.root).generate(config.plan_id)
-        self._verify_plan_target(config.plan_id, project)
+        self._verify_plan_target(config.plan_id, project, config.test_preset)
         protected_artifacts = self._project_artifacts(config.plan_id, project, generated)
         directory, state = self._create_run(config, project, generated, protected_artifacts)
         project_state = ProjectStateStore(directory)
@@ -980,12 +981,21 @@ class ProjectOrchestrator:
         else:
             raise ValueError("unsupported test backend")
 
-    def _verify_plan_target(self, plan_id: str, project: Path) -> None:
+    def _verify_plan_target(self, plan_id: str, project: Path, test_preset: str) -> None:
         metadata = _load_json(self._plans.open(plan_id).config)
+        self._verify_plan_profile(plan_id, test_preset, metadata)
         if Path(str(metadata.get("project"))).resolve() != project:
             raise ValueError("plan targets another project")
         if metadata.get("head") != git_head(project) or metadata.get("project_fingerprint") != project_fingerprint(project):
             raise ValueError("plan is obsolete for the target project")
+
+    def _verify_plan_profile(self, plan_id: str, test_preset: str, metadata: dict[str, object] | None = None) -> None:
+        value = metadata if metadata is not None else _load_json(self._plans.open(plan_id).config)
+        plan_preset = str(value.get("test_preset", PYTHON_UNITTEST_PROFILE.identifier))
+        TECHNICAL_PROFILES.resolve(plan_preset)
+        TECHNICAL_PROFILES.resolve(test_preset)
+        if plan_preset != test_preset:
+            raise ValueError("plan technical profile is incompatible with project run")
 
     def _create_run(self, config: ProjectRunConfig, project: Path, generated: GeneratedTaskSet,
                     protected_artifacts: dict[str, str]) -> tuple[Path, dict[str, object]]:

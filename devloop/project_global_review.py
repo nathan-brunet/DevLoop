@@ -9,6 +9,7 @@ from .project_orchestrator import _child_protected_artifacts, _load_json, _sha25
 from .project_state import ProjectStateStore
 from .project_validation import ProjectValidationResult, ProjectValidator
 from .test_runner import evidence_has_effective_validation
+from .technical_profiles import PYTHON_UNITTEST_PROFILE, TECHNICAL_PROFILES
 from .planning import git_head
 from .test_runner import project_fingerprint
 import subprocess
@@ -55,7 +56,9 @@ class ProjectGlobalReviewer:
             if isinstance(entry,dict) and isinstance(entry.get("workflow_id"),str): children.append(_load_json(self._runs/"workflows"/entry["workflow_id"]/"report.json"))
         historical=_historical_ids(context)
         tests=validation.report.get("global_tests") if isinstance(validation.report,dict) else {}
+        profile=TECHNICAL_PROFILES.resolve(str(saved.get("test_preset",PYTHON_UNITTEST_PROFILE.identifier)))
         evidence={**payload,"specification":_specification(self._validator, saved),"plan":plan,"context":context,"task_reports":children,"historical_problem_ids":historical,
+                  "technical_profile":{"identifier":profile.identifier,"technology":profile.technology,"evidence_kind":profile.evidence_kind,"automated_tests":profile.automated_tests,"protected_test_roots":list(profile.protected_test_roots)},
                   "deterministic_controls":{"verified_by":"DevLoop","validation_report_verified":True,
                   "project_run_id":run_id,"expected_head":state.get("expected_head"),"global_tests_status":tests.get("status") if isinstance(tests,dict) else None,
                   "test_project_fingerprint_verified":True,

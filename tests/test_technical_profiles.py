@@ -81,8 +81,14 @@ class TechnicalProfileTests(unittest.TestCase):
         values = parser.parse_args(["project-run", "--plan", "plan-1", "--project", str(self.project)])
 
         self.assertEqual(values.test_preset, "python-unittest")
+        plan = parser.parse_args(["plan", "--project", str(self.project), "--spec", "PROJECT.md",
+                                  "--test-preset", "python-unittest"])
+        self.assertEqual(plan.test_preset, "python-unittest")
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
             parser.parse_args(["run", "--test-preset", "unknown"])
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            parser.parse_args(["plan", "--project", str(self.project), "--spec", "PROJECT.md",
+                               "--test-preset", "unknown"])
 
     def test_test_runner_uses_registered_command_and_existing_authorization(self) -> None:
         runner = TestRunner(runs_dir=self.root / "runs", python_executable="test-python")

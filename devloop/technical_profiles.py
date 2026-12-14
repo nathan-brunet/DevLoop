@@ -57,6 +57,16 @@ class TechnicalProfile:
         """Return the fixed command; no user or agent text is interpolated."""
         return tuple(python_executable if value == "{python}" else value for value in self.command_template)
 
+    def agent_context(self) -> str:
+        """Declarative prompt context; it never authorizes an agent command."""
+        command = " ".join("<runtime-géré>" if value == "{python}" else value for value in self.command_template)
+        validation = ("tests automatisés avec un compteur strictement positif"
+                      if self.automated_tests else "contrôles déterministes sans compteur de tests inventé")
+        roots = ", ".join(self.protected_test_roots) or "aucune racine de test protégée"
+        return (f"Profil technique DevLoop : {self.identifier} ; technologie : {self.technology} ; "
+                f"preuve attendue : {self.evidence_kind} ({validation}) ; "
+                f"commande réservée au moteur : `{command}` ; racines protégées : {roots}.")
+
 
 @dataclass(frozen=True, slots=True)
 class TechnicalProfileRegistry:

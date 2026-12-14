@@ -6,14 +6,16 @@ from .agents.planner import PlannerAgent,PlannerRun
 from .models import CodexUsage,RunStatus
 from .planning import PlanPaths,PlanStatus,PlanStore,PlanValidation,ProjectSpecification,git_head,load_specification,plan_json,project_fingerprint,validate_plan,validation_json
 from .targets import validate_git_target_project
+from .technical_profiles import PYTHON_UNITTEST_PROFILE, TECHNICAL_PROFILES
 @dataclass(frozen=True,slots=True)
 class PlanResult: paths:PlanPaths; status:PlanStatus; validation:PlanValidation|None; planner_run:PlannerRun|None
 class ProjectPlanner:
  def __init__(self,agent:PlannerAgent,*,plans_dir:Path|str|None=None)->None:self.agent=agent;self.store=PlanStore(plans_dir)
- def create(self,project_dir:Path|str,spec_path:Path|str,*,model:str|None=None,timeout_seconds:float=300.0,reasoning_effort:str|None=None)->PlanResult:
+ def create(self,project_dir:Path|str,spec_path:Path|str,*,test_preset:str=PYTHON_UNITTEST_PROFILE.identifier,model:str|None=None,timeout_seconds:float=300.0,reasoning_effort:str|None=None)->PlanResult:
+  technical_profile=TECHNICAL_PROFILES.resolve(test_preset)
   project=validate_git_target_project(project_dir,require_clean=False); spec=load_specification(spec_path); head=git_head(project); fingerprint=project_fingerprint(project)
-  paths=self.store.create(spec,project,head,fingerprint,{"planner_model":model,"planner_effort":reasoning_effort,"timeout_seconds":timeout_seconds})
-  run=self.agent.plan(spec,project,architecture_summary=_architecture(project),model=model,timeout_seconds=timeout_seconds,reasoning_effort=reasoning_effort)
+  paths=self.store.create(spec,project,head,fingerprint,{"planner_model":model,"planner_effort":reasoning_effort,"timeout_seconds":timeout_seconds,"test_preset":technical_profile.identifier})
+  run=self.agent.plan(spec,project,architecture_summary=_architecture(project),technical_profile=technical_profile,model=model,timeout_seconds=timeout_seconds,reasoning_effort=reasoning_effort)
   after_head,after_fingerprint=git_head(project),project_fingerprint(project)
   changed=after_head!=head or after_fingerprint!=fingerprint
   if run.plan is None:

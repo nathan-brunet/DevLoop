@@ -310,7 +310,7 @@ class Orchestrator:
                         **_agent_options(config.developer_model, self._remaining_timeout(deadline, config.agent_timeout_seconds), config.developer_effort),
                         protected_paths=tuple(sorted(protected_tests)),
                         shared_context=config.shared_context,
-                        test_policy=AgentTestPolicy(config.test_backend))
+                        test_policy=AgentTestPolicy(config.test_backend, config.test_preset))
                     iterations = 1
                     # The call has returned: preserve its evidence before any
                     # technical, fingerprint, or integrity validation can fail.
@@ -355,7 +355,7 @@ class Orchestrator:
                         developer_report=_developer_json(developer_run) if developer_run else None, test_report=final_test, base_ref=config.base_ref,
                         **_agent_options(config.reviewer_model, self._remaining_timeout(deadline, config.agent_timeout_seconds), config.reviewer_effort),
                         shared_context=config.shared_context,
-                        test_policy=AgentTestPolicy(config.test_backend))
+                        test_policy=AgentTestPolicy(config.test_backend, config.test_preset))
                     history.append(_review_event(final_reviewer, task))
                     budget.record(str(final_reviewer.codex_result.paths.run_dir), "reviewer", final_reviewer.codex_result.usage)
                     store.event("review_finished", iteration=iterations,
@@ -412,7 +412,7 @@ class Orchestrator:
                         test_diagnostic=(failure_diagnostic(final_test, expected_fingerprint=expected_fingerprint)
                                          if final_test.status is TestStatus.FAILED else None),
                         **_agent_options(config.developer_model, self._remaining_timeout(deadline, config.agent_timeout_seconds), config.developer_effort),
-                        test_policy=AgentTestPolicy(config.test_backend))
+                        test_policy=AgentTestPolicy(config.test_backend, config.test_preset))
                     iterations += 1
                     history.append(_developer_event("correction", developer_run))
                     budget.record(str(developer_run.codex_result.paths.run_dir), "developer", developer_run.codex_result.usage)
@@ -580,7 +580,7 @@ class Orchestrator:
                             developer_report=_saved_developer_report(state), test_report=final_test, base_ref=config.base_ref,
                             **_agent_options(config.reviewer_model, self._remaining_timeout(deadline, config.agent_timeout_seconds), config.reviewer_effort),
                             shared_context=config.shared_context,
-                            test_policy=AgentTestPolicy(config.test_backend))
+                            test_policy=AgentTestPolicy(config.test_backend, config.test_preset))
                         history.append(_review_event(final_reviewer, task))
                         budget.record(str(final_reviewer.codex_result.paths.run_dir), "reviewer", final_reviewer.codex_result.usage)
                         store.event("review_finished", iteration=iterations, resumed=True,
@@ -639,7 +639,7 @@ class Orchestrator:
                             test_diagnostic=(failure_diagnostic(final_test, expected_fingerprint=expected_fingerprint)
                                              if final_test.status is TestStatus.FAILED else None),
                             **_agent_options(config.developer_model, self._remaining_timeout(deadline, config.agent_timeout_seconds), config.developer_effort),
-                            test_policy=AgentTestPolicy(config.test_backend))
+                            test_policy=AgentTestPolicy(config.test_backend, config.test_preset))
                         iterations += 1
                         history.append(_developer_event("correction", developer_run))
                         budget.record(str(developer_run.codex_result.paths.run_dir), "developer", developer_run.codex_result.usage)

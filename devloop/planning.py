@@ -127,4 +127,4 @@ class PlanStore:
  def summary(self,ident:str)->dict[str,object]:
   paths=self.open(ident); config=json.loads(paths.config.read_text(encoding="utf-8")); report=json.loads(paths.report.read_text(encoding="utf-8")) if paths.report.is_file() else {}
   plan=json.loads(paths.plan.read_text(encoding="utf-8")) if paths.plan.is_file() else {}
-  return {"plan_id":ident,"project_name":plan.get("project_name"),"status":report.get("status"),"task_count":len(plan.get("tasks",[])) if isinstance(plan.get("tasks"),list) else None,"project":config.get("project")}
+  return {"plan_id":ident,"project_name":plan.get("project_name"),"status":report.get("status"),"task_count":len(plan.get("tasks",[])) if isinstance(plan.get("tasks"),list) else None,"project":config.get("project"),"test_preset":config.get("test_preset","python-unittest")}

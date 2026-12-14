@@ -117,6 +117,15 @@ class DeveloperAgentTests(unittest.TestCase):
             self.assertIn("ne lance pas Docker", prompt)
             self.assertNotIn("exécute les vérifications disponibles", prompt)
 
+    def test_profile_is_transmitted_to_initial_and_correction_prompts(self) -> None:
+        policy = AgentTestPolicy("local", "python-unittest")
+        initial = DeveloperAgent._build_prompt(self.task, "developer.md", (), test_policy=policy)
+        correction = DeveloperAgent._build_prompt(self.task, "correction.md", ("Bug.",), (), policy)
+        for prompt in (initial, correction):
+            self.assertIn("Profil technique DevLoop : python-unittest", prompt)
+            self.assertIn("technologie : python", prompt)
+            self.assertIn("commande r", prompt)
+
     def test_local_policy_preserves_available_verifications(self) -> None:
         prompt = DeveloperAgent._build_prompt(self.task, "developer.md", ())
         self.assertIn("exécute les vérifications disponibles", prompt)
