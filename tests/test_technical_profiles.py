@@ -43,6 +43,14 @@ class TechnicalProfileTests(unittest.TestCase):
         self.assertEqual(technical.protected_test_roots, ("tests",))
         self.assertEqual(technical.snapshot_required_paths, ("tests",))
 
+    def test_web_static_profile_declares_the_fixed_docker_contract(self) -> None:
+        technical = TECHNICAL_PROFILES.resolve("web-static")
+
+        self.assertEqual(technical.backends, frozenset({"local", "docker"}))
+        self.assertEqual(technical.container_entrypoint, "python3")
+        self.assertEqual(technical.snapshot_required_paths, ("index.html",))
+        self.assertEqual(technical.container_contract, "devloop-web-static-v1")
+
     def test_rejects_unknown_technical_profile(self) -> None:
         with self.assertRaisesRegex(ValueError, "unsupported test preset: unknown"):
             TECHNICAL_PROFILES.resolve("unknown")

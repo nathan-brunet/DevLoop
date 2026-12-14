@@ -974,7 +974,7 @@ class ProjectOrchestrator:
             if not config.allow_docker_test_execution:
                 raise ValueError("Docker tests require --allow-docker-test-execution")
             from .docker_runner import DockerOptions, DockerRunner
-            DockerRunner().verify(DockerOptions(config.docker_image or ""))
+            DockerRunner().verify(DockerOptions(config.docker_image or ""), profile=TECHNICAL_PROFILES.resolve(config.test_preset))
         elif config.test_backend == "local":
             if not config.allow_local_test_execution:
                 raise ValueError("local tests require --allow-local-test-execution")

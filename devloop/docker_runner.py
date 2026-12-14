@@ -95,8 +95,10 @@ class DockerRunner:
   if registered is not profile: raise ValueError("Docker technical profile is not registered")
   entrypoint,test_command=profile.container_entrypoint,profile.container_command
   if not entrypoint or not test_command: raise ValueError("container test command is required")
-  return [self.executable,"run","--name",name,"--label","devloop.managed=true","--pull","never","--network","none","--read-only","--user","65534:65534","--cap-drop","ALL","--security-opt","no-new-privileges","--memory",options.memory,"--cpus",options.cpus,"--pids-limit",str(options.pids_limit),"--tmpfs","/tmp:rw,noexec,nosuid,size=64m","--mount",f"type=bind,src={source},dst=/workspace,readonly","-w","/workspace","-e","PYTHONDONTWRITEBYTECODE=1","--entrypoint",entrypoint,image,*test_command]
- def verify(self,options:DockerOptions)->DockerVerification:
+  environment=["-e","PYTHONDONTWRITEBYTECODE=1"]
+  if profile.container_contract: environment.extend(["-e",f"DEVLOOP_WEB_STATIC_CONTRACT={profile.container_contract}"])
+  return [self.executable,"run","--name",name,"--label","devloop.managed=true","--pull","never","--network","none","--read-only","--user","65534:65534","--cap-drop","ALL","--security-opt","no-new-privileges","--memory",options.memory,"--cpus",options.cpus,"--pids-limit",str(options.pids_limit),"--tmpfs","/tmp:rw,noexec,nosuid,size=64m","--mount",f"type=bind,src={source},dst=/workspace,readonly","-w","/workspace",*environment,"--entrypoint",entrypoint,image,*test_command]
+ def verify(self,options:DockerOptions,*,profile:TechnicalProfile|None=None)->DockerVerification:
   if any(os.environ.get(key) for key in ("DOCKER_HOST","DOCKER_CONTEXT","DOCKER_TLS_VERIFY","DOCKER_CERT_PATH")): raise ValueError("Docker client redirection environment variables are not allowed")
   context=self._run("context","inspect","--format","{{json .Endpoints.docker.Host}}")
   if context.returncode: raise ValueError("Docker context inspection failed")
@@ -105,6 +107,9 @@ class DockerRunner:
   if not isinstance(endpoint,str) or not(endpoint.startswith("unix://") or endpoint.startswith("npipe://")): raise ValueError("Docker endpoint is not a local Unix socket or Windows named pipe")
   image=self._run("image","inspect","--format","{{.Id}}",options.image); identity=image.stdout.strip()
   if image.returncode or not identity.startswith("sha256:"): raise ValueError("Docker image is not available locally with an immutable identity")
+  if profile and profile.container_contract:
+   contract=self._run("image","inspect","--format","{{ index .Config.Labels \"io.devloop.web-static-contract\" }}",options.image)
+   if contract.returncode or contract.stdout.strip()!=profile.container_contract: raise ValueError("Docker image validator contract is incompatible")
   return DockerVerification(identity,endpoint)
  def run(self,snapshot:Snapshot,options:DockerOptions,verification:DockerVerification,*,timeout_seconds:float,profile:TechnicalProfile|None=None)->DockerExecution:
   name=f"devloop-test-{uuid.uuid4().hex}"; command=tuple(self.command(snapshot.directory,options,name,verification.image_id,profile=profile))

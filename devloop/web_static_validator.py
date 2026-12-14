@@ -20,6 +20,8 @@ from urllib.parse import unquote, urlsplit
 
 from .validation_execution import ValidationExecution
 
+WEB_STATIC_VALIDATOR_CONTRACT = "devloop-web-static-v1"
+
 
 @dataclass(frozen=True, slots=True)
 class _Reference:
@@ -104,7 +106,7 @@ class WebStaticValidator:
             failed.append({"file": "validation", "message": f"Erreur de lecture ou d'exécution : {exc}"})
         controls = len(passed) + len(failed)
         payload = {
-            "format": "devloop-web-static-v1",
+            "format": WEB_STATIC_VALIDATOR_CONTRACT,
             "inspected_files": sorted(set(inspected)),
             "controls_executed": controls,
             "controls_passed": passed,
@@ -168,6 +170,9 @@ class WebStaticValidator:
         try:
             if any(ord(character) < 32 for character in value):
                 raise ValueError("caractère de contrôle")
+            windows = PureWindowsPath(value)
+            if windows.is_absolute() or windows.root or windows.drive:
+                raise ValueError("chemin Windows enraciné")
             parsed = urlsplit(value)
         except ValueError:
             failed.append({"file": self._relative(project, reference.source),
@@ -199,7 +204,8 @@ class WebStaticValidator:
     def _safe_reference(project: Path, parent: Path, value: str) -> Path | None:
         posix, windows = PurePosixPath(value), PureWindowsPath(value)
         if (not value or any(ord(character) < 32 for character in value) or posix.is_absolute() or
-                windows.is_absolute() or windows.root or windows.drive):
+                windows.is_absolute() or windows.root or windows.drive or "\\" in value or
+                not _reference_components_safe(parent, project, value)):
             return None
         candidate = Path(os.path.normpath(str(parent / value)))
         try:
@@ -284,6 +290,27 @@ def _has_unsafe_component(path: Path, project: Path) -> bool:
         if current.is_symlink() or attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
             return True
     return False
+
+
+def _reference_components_safe(parent: Path, project: Path, value: str) -> bool:
+    """Inspect each lexical component before ``..`` normalization can erase it."""
+    try:
+        parts = list(parent.relative_to(project).parts)
+    except ValueError:
+        return False
+    for part in PurePosixPath(value).parts:
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            if not parts:
+                return False
+            parts.pop()
+            continue
+        candidate = project.joinpath(*parts, part)
+        if _has_unsafe_component(candidate, project):
+            return False
+        parts.append(part)
+    return True
 
 
 def _trusted_path(project: Path) -> str:

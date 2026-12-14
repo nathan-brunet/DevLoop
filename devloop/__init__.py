@@ -1,47 +1,37 @@
-"""DevLoop: a small, safe foundation for Codex CLI orchestration."""
+"""DevLoop public API, with lazy exports for validation-only environments."""
+from __future__ import annotations
 
-from .agents import DeveloperAgent, DeveloperReport, DeveloperRun, ReviewerAgent, ReviewerReport, ReviewerRun, PlannerAgent, PlannerRun
-from .planning import DevelopmentPlan, PlanTask, PlanRequirement, PlanStatus, PlanValidation, ProjectSpecification, load_specification, validate_plan
-from .codex_client import CodexClient
-from .checkpoints import CheckpointManager, CheckpointReport, CheckpointStatus
-from .budget import BudgetLimits, BudgetManager, BudgetSnapshot
-from .models import CodexRunResult, CodexUsage, RunStatus
-from .orchestrator import Orchestrator, OrchestratorConfig, OrchestratorResult
-from .resume import ResumeManager, ResumePlan
-from .tasks import AcceptanceCriterion, DevelopmentTask, load_task
-from .test_runner import TestReport, TestRunner, TestStatus
-from .workspace import WorkspaceInfo, WorkspaceManager
+from importlib import import_module
+from typing import Any
 
-__all__ = [
-    "CodexClient",
-    "CheckpointManager",
-    "CheckpointReport",
-    "CheckpointStatus",
-    "BudgetLimits",
-    "BudgetManager",
-    "BudgetSnapshot",
-    "CodexRunResult",
-    "CodexUsage",
-    "DeveloperAgent",
-    "DeveloperReport",
-    "DeveloperRun",
-    "ReviewerAgent",
-    "ReviewerReport",
-    "ReviewerRun",
-    "PlannerAgent", "PlannerRun", "DevelopmentPlan", "PlanTask", "PlanRequirement", "PlanStatus", "PlanValidation", "ProjectSpecification", "load_specification", "validate_plan",
-    "DevelopmentTask",
-    "AcceptanceCriterion",
-    "RunStatus",
-    "Orchestrator",
-    "OrchestratorConfig",
-    "OrchestratorResult",
-    "ResumeManager",
-    "ResumePlan",
-    "TestReport",
-    "TestRunner",
-    "TestStatus",
-    "WorkspaceInfo",
-    "WorkspaceManager",
-    "load_task",
-]
 __version__ = "0.1.0"
+_EXPORTS = {
+    "CodexClient": ("codex_client", "CodexClient"),
+    "CheckpointManager": ("checkpoints", "CheckpointManager"), "CheckpointReport": ("checkpoints", "CheckpointReport"), "CheckpointStatus": ("checkpoints", "CheckpointStatus"),
+    "BudgetLimits": ("budget", "BudgetLimits"), "BudgetManager": ("budget", "BudgetManager"), "BudgetSnapshot": ("budget", "BudgetSnapshot"),
+    "CodexRunResult": ("models", "CodexRunResult"), "CodexUsage": ("models", "CodexUsage"), "RunStatus": ("models", "RunStatus"),
+    "DeveloperAgent": ("agents.developer", "DeveloperAgent"), "DeveloperReport": ("agents.developer", "DeveloperReport"), "DeveloperRun": ("agents.developer", "DeveloperRun"),
+    "ReviewerAgent": ("agents.reviewer", "ReviewerAgent"), "ReviewerReport": ("agents.reviewer", "ReviewerReport"), "ReviewerRun": ("agents.reviewer", "ReviewerRun"),
+    "PlannerAgent": ("agents.planner", "PlannerAgent"), "PlannerRun": ("agents.planner", "PlannerRun"),
+    "DevelopmentPlan": ("planning", "DevelopmentPlan"), "PlanTask": ("planning", "PlanTask"), "PlanRequirement": ("planning", "PlanRequirement"), "PlanStatus": ("planning", "PlanStatus"), "PlanValidation": ("planning", "PlanValidation"), "ProjectSpecification": ("planning", "ProjectSpecification"), "load_specification": ("planning", "load_specification"), "validate_plan": ("planning", "validate_plan"),
+    "Orchestrator": ("orchestrator", "Orchestrator"), "OrchestratorConfig": ("orchestrator", "OrchestratorConfig"), "OrchestratorResult": ("orchestrator", "OrchestratorResult"),
+    "ResumeManager": ("resume", "ResumeManager"), "ResumePlan": ("resume", "ResumePlan"),
+    "AcceptanceCriterion": ("tasks", "AcceptanceCriterion"), "DevelopmentTask": ("tasks", "DevelopmentTask"), "load_task": ("tasks", "load_task"),
+    "TestReport": ("test_runner", "TestReport"), "TestRunner": ("test_runner", "TestRunner"), "TestStatus": ("test_runner", "TestStatus"),
+    "WorkspaceInfo": ("workspace", "WorkspaceInfo"), "WorkspaceManager": ("workspace", "WorkspaceManager"),
+}
+__all__ = sorted(_EXPORTS)
+
+
+def __getattr__(name: str) -> Any:
+    try:
+        module_name, attribute = _EXPORTS[name]
+    except KeyError as exc:
+        raise AttributeError(name) from exc
+    value = getattr(import_module(f".{module_name}", __name__), attribute)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

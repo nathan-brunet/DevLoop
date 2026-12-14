@@ -13,6 +13,7 @@ from typing import Iterable, Mapping
 from .validation_evidence import UnittestResultInterpreter, ValidationResultInterpreter, WebStaticResultInterpreter
 from .validation_execution import LocalValidationExecutor
 from .web_static_validator import WebStaticValidator
+from .web_static_validator import WEB_STATIC_VALIDATOR_CONTRACT
 
 
 def _is_safe_project_relative_path(value: str) -> bool:
@@ -40,6 +41,7 @@ class TechnicalProfile:
     automated_tests: bool
     result_interpreter: ValidationResultInterpreter
     local_executor: LocalValidationExecutor | None = None
+    container_contract: str | None = None
 
     def __post_init__(self) -> None:
         if (not self.identifier or not self.technology or not self.command_template or
@@ -114,16 +116,17 @@ WEB_STATIC_PROFILE = TechnicalProfile(
     identifier="web-static",
     technology="HTML/CSS/JavaScript",
     command_template=("<validateur-web-statique-interne>",),
-    container_entrypoint=None,
-    container_command=(),
+    container_entrypoint="python3",
+    container_command=("-I", "-B", "-c", "import sys; sys.path.insert(0, '/opt/devloop'); from devloop.web_static_container import main; raise SystemExit(main())"),
     environment_requirements=("node (uniquement si JavaScript local présent)",),
-    backends=frozenset({"local"}),
+    backends=frozenset({"local", "docker"}),
     protected_test_roots=(),
     snapshot_required_paths=("index.html",),
     evidence_kind="web-static-controls-v1",
     automated_tests=False,
     result_interpreter=WebStaticResultInterpreter(),
     local_executor=WebStaticValidator(),
+    container_contract=WEB_STATIC_VALIDATOR_CONTRACT,
 )
 
 TECHNICAL_PROFILES = TechnicalProfileRegistry((PYTHON_UNITTEST_PROFILE, WEB_STATIC_PROFILE))

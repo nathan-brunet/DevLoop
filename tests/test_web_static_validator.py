@@ -61,7 +61,7 @@ class WebStaticValidatorTests(unittest.TestCase):
         self.assertEqual(execution.exit_code, 1)
         messages = "\n".join(item["message"] for item in evidence["controls_failed"])
         self.assertIn("non sûre", messages)
-        self.assertIn("non sûre", messages)
+        self.assertIn("introuvable", messages)
 
     def test_relative_parent_reference_remaining_in_project_is_supported(self) -> None:
         (self.project / "pages").mkdir()
@@ -144,7 +144,7 @@ class WebStaticValidatorTests(unittest.TestCase):
         self.assertIn("Node.js est requis", messages)
 
     def test_symlink_and_malformed_url_are_rejected_before_resolution(self) -> None:
-        self._site('<img src="linked.png"><img src="bad%00.png"><a href="http://[invalid">bad</a>')
+        self._site('<img src="linked.png"><img src="bad%00.png"><a href="C:\\escape.html">win</a><a href="http://[invalid">bad</a>')
         outside = self.project.parent / "outside.png"; outside.write_text("outside", encoding="utf-8")
         try:
             (self.project / "linked.png").symlink_to(outside)
@@ -174,14 +174,14 @@ class WebStaticValidatorTests(unittest.TestCase):
         self.assertIn("Bloc CSS non terminé", diagnostic)
         self.assertIn("données non fiables", diagnostic)
 
-    def test_profile_is_registered_and_refuses_docker(self) -> None:
+    def test_profile_is_registered_and_requires_docker_authorization(self) -> None:
         self.assertIs(TECHNICAL_PROFILES.resolve("web-static"), WEB_STATIC_PROFILE)
-        self.assertEqual(WEB_STATIC_PROFILE.backends, frozenset({"local"}))
+        self.assertEqual(WEB_STATIC_PROFILE.backends, frozenset({"local", "docker"}))
         self._site()
         with patch("devloop.test_runner.validate_git_target_project", return_value=self.project):
-            with self.assertRaisesRegex(ValueError, "unsupported test backend"):
-                TestRunner(runs_dir=self.project.parent / "runs").run_preset(
-                    self.project, "web-static", allow_local_execution=True, backend="docker", allow_docker_execution=True)
+            report = TestRunner(runs_dir=self.project.parent / "runs").run_preset(
+                self.project, "web-static", allow_local_execution=True, backend="docker", allow_docker_execution=False)
+        self.assertEqual(report.status, TestStatus.UNVERIFIED)
 
     def test_cli_and_toml_select_web_static_without_commands(self) -> None:
         parser = build_parser()
@@ -195,9 +195,8 @@ class WebStaticValidatorTests(unittest.TestCase):
         self.assertEqual(planned.test_preset, "web-static")
         self.assertEqual(run.test_preset, "web-static")
         self.assertEqual(profile("site", config).values["test_preset"], "web-static")
-        config.write_text('[projects.site]\nproject="site"\ntask="TASK.md"\ntest_preset="web-static"\ntest_backend="docker"\n', encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "invalid test_backend"):
-            profile("site", config)
+        config.write_text('[projects.site]\nproject="site"\ntask="TASK.md"\ntest_preset="web-static"\ntest_backend="docker"\ndocker_image="devloop-web-static:local"\n', encoding="utf-8")
+        self.assertEqual(profile("site", config).values["test_backend"], "docker")
 
     def test_agent_policy_describes_profile_without_authorizing_commands(self) -> None:
         instructions = AgentTestPolicy("local", "web-static").developer_instructions()
@@ -205,8 +204,9 @@ class WebStaticValidatorTests(unittest.TestCase):
         self.assertIn("web-static", instructions)
         self.assertIn("HTML/CSS/JavaScript", instructions)
         self.assertIn("exclusivement celles du moteur DevLoop", instructions)
-        with self.assertRaisesRegex(ValueError, "incompatible"):
-            AgentTestPolicy("docker", "web-static")
+        docker = AgentTestPolicy("docker", "web-static").developer_instructions()
+        self.assertIn("backend TestRunner effectif est Docker", docker)
+        self.assertIn("ne lance pas Docker", docker)
 
 
 if __name__ == "__main__":

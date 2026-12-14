@@ -219,13 +219,15 @@ class TestRunner:
                     "Docker test execution requires --allow-docker-test-execution.")
                 self._persist(report, "", ""); return report
             from .docker_runner import DockerOptions, DockerRunner, build_snapshot, remove_snapshot
+            if docker_options is None and technical_profile.container_contract:
+                raise ValueError("Docker web-static validation requires an explicit compatible image")
             options = docker_options if isinstance(docker_options, DockerOptions) else DockerOptions("python:3.12-slim")
             snapshot = None
             started = time.monotonic()
             snapshot_duration = None
             verification = None
             try:
-                runner = DockerRunner(); verification = runner.verify(options)
+                runner = DockerRunner(); verification = runner.verify(options, profile=technical_profile)
                 snapshot_started = time.monotonic(); snapshot = build_snapshot(
                     project, required_paths=technical_profile.snapshot_required_paths
                 )

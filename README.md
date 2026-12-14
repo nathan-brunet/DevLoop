@@ -132,6 +132,16 @@ Le backend local est opt-in avec `--allow-local-test-execution`. Il exécute du 
 
 Le backend Docker est opt-in avec les trois éléments suivants : `--test-backend docker`, `--docker-image IMAGE` et `--allow-docker-test-execution`. DevLoop ne pull ni ne build d’image et ne bascule jamais silencieusement vers le local. Il construit une copie temporaire vérifiée, refuse liens et fichiers sensibles identifiables, puis exécute le TestRunner avec réseau désactivé, racine lecture seule, utilisateur non-root, capabilities supprimées, `no-new-privileges`, limites CPU/mémoire/PID et `/tmp` borné.
 
+Le profil `web-static` accepte les backends local et Docker. Son image est construite explicitement depuis le contexte racine ; elle embarque Python, Node et une copie du validateur DevLoop hors du montage `/workspace` :
+
+```powershell
+docker build --pull=false -f docker/web-static/Dockerfile -t devloop-web-static:local .
+python -m devloop run --project ..\mon-site --task ..\TASK.md --test-preset web-static `
+  --test-backend docker --docker-image devloop-web-static:local --allow-docker-test-execution
+```
+
+Le validateur embarqué est lancé par une commande fixe avec `python -I`; le projet ne fournit ni commande, ni module Python importable par ce processus. DevLoop vérifie le contrat de preuve `web-static-controls-v1` produit par l’image. Cette garantie dépend toutefois de la confiance accordée à l’image locale identifiée par Docker.
+
 Docker isole le TestRunner, pas les agents. Cette isolation reste une défense bornée : elle ne détecte pas universellement les secrets et ne remplace pas une revue de sécurité.
 
 ## Budgets, délais et reprises
@@ -165,7 +175,7 @@ Le contexte partagé est un JSON versionné conservé hors du dépôt cible. Il 
 
 ## Limites actuelles
 
-- Le preset de projet couvert est `python-unittest`; le support multi-technologies est planifié pour V0.4.
+- Les profils disponibles sont `python-unittest` et `web-static`; ce dernier reste limité aux contrôles statiques HTML/CSS/JavaScript, sans navigateur ni dépendances applicatives.
 - Aucun parallélisme de tâches, dashboard, hébergement cloud ou support multi-fournisseurs IA n’est disponible.
 - La validation déterministe couvre structure, intégrité et tests ; la validation sémantique dépend du Global Reviewer et de ses preuves explicites.
 - Les reprises refusent volontairement les situations ambiguës plutôt que de rejouer un agent ou un checkpoint.

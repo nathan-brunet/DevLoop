@@ -108,7 +108,8 @@ class OrchestratorTests(unittest.TestCase):
         self.temp.cleanup()
 
     def _run(self, developer, reviewer, tests, workspace_manager=None, checkpoint_manager=None, **kwargs):
-        config = OrchestratorConfig(self.project, self.task, "python-unittest", True, **kwargs)
+        test_preset = kwargs.pop("test_preset", "python-unittest")
+        config = OrchestratorConfig(self.project, self.task, test_preset, True, **kwargs)
         orchestrator = Orchestrator(developer, reviewer, tests, runs_dir=self.root / "runs",
                                     workspace_manager=workspace_manager, checkpoint_manager=checkpoint_manager,
                                     locks_dir=self.root / "runs" / "locks")
@@ -213,6 +214,27 @@ class OrchestratorTests(unittest.TestCase):
         # Fake test evidence is intentionally local, so Docker checkpoint validation rejects it.
         self.assertEqual(result.status, WorkflowStatus.FAILED)
         self.assertEqual([policy.backend for policy in developer.test_policies], ["docker", "docker"])
+        self.assertEqual([policy.backend for policy in reviewer.test_policies], ["docker", "docker"])
+
+    def test_web_static_docker_workflow_corrects_and_accepts_deterministic_controls(self) -> None:
+        class WebTests(FakeTests):
+            def run_preset(inner, project_dir, preset, **kwargs):
+                status = inner.statuses[min(inner.calls, len(inner.statuses) - 1)]
+                inner.calls += 1
+                run_dir = inner.root / f"web-test-{inner.calls}"; run_dir.mkdir(exist_ok=True)
+                paths = TestRunPaths(run_dir, run_dir / "out", run_dir / "err", run_dir / "report")
+                return TestReport(status, ("docker", "run"), 0 if status is TestStatus.PASSED else 1, 1.0, None,
+                    paths.stdout_log, paths.stderr_log, None, f"web-test-{inner.calls}", project_fingerprint(project_dir), paths,
+                    backend="docker", image_identity="sha256:web", snapshot_fingerprint="snapshot", cleanup="removed",
+                    technical_profile="web-static", evidence_kind="web-static-controls-v1", controls_executed=1)
+        developer = FakeDeveloper(self.root)
+        reviewer = FakeReviewer(self.root, [_report("changes_required", True), _report("approved")])
+        result = self._run(developer, reviewer, WebTests(self.root, [TestStatus.FAILED, TestStatus.PASSED]),
+            test_preset="web-static", test_backend="docker", docker_image="devloop-web-static:local",
+            allow_docker_test_execution=True, max_corrections=1)
+
+        self.assertEqual(result.status, WorkflowStatus.SUCCEEDED)
+        self.assertEqual([policy.test_preset for policy in developer.test_policies], ["web-static", "web-static"])
         self.assertEqual([policy.backend for policy in reviewer.test_policies], ["docker", "docker"])
 
     def test_budget_exhaustion_then_resume_reaches_checkpoint_with_simulated_agents(self) -> None:

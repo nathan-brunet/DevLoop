@@ -770,7 +770,8 @@ class Orchestrator:
         if not config.allow_docker_test_execution:
             raise ValueError("Docker tests require --allow-docker-test-execution")
         from .docker_runner import DockerOptions, DockerRunner
-        verified = DockerRunner().verify(DockerOptions(config.docker_image or "", config.docker_memory, config.docker_cpus, config.docker_pids_limit))
+        verified = DockerRunner().verify(DockerOptions(config.docker_image or "", config.docker_memory, config.docker_cpus, config.docker_pids_limit),
+                                         profile=TECHNICAL_PROFILES.resolve(config.test_preset))
         expected = config.docker_image_identity
         if expected is not None and expected != verified.image_id:
             raise ValueError("persisted Docker image identity no longer matches the local image")

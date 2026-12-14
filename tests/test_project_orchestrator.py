@@ -125,28 +125,32 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
         result = subprocess.run(["git", "-C", str(self.project), *args], text=True, encoding="utf-8", capture_output=True, check=True)
         return result.stdout.strip()
 
-    def prepare(self, ids: list[str]) -> tuple[PlanStore, str]:
+    def prepare(self, ids: list[str], test_preset: str = "python-unittest") -> tuple[PlanStore, str]:
         store = PlanStore(self.root / "plans")
         paths = store.create(load_specification(self.project / "PROJECT.md"), self.project, self.initial, project_fingerprint(self.project), {})
         plan = plan_from_json(plan_payload(ids))
         store.write(paths.plan, plan_json(plan))
         store.write(paths.validation, validation_json(validate_plan(plan)))
         store.write(paths.report, {"status": "valid"})
+        config = json.loads(paths.config.read_text(encoding="utf-8"))
+        config["test_preset"] = test_preset
+        store.write(paths.config, config)
         TaskGenerator(plans_dir=store.root).generate(paths.directory.name)
         self.plan_paths = paths
         return store, paths.directory.name
 
     def execute(self, ids: list[str], failure: str | None = None, mutate=None, correction_mutate=None, correction_for=None,
-                config_kwargs=None, developer_obj=None, reviewer_obj=None, orchestrator_type=Orchestrator):
-        store, plan_id = self.prepare(ids)
+                config_kwargs=None, developer_obj=None, reviewer_obj=None, tests_obj=None, orchestrator_type=Orchestrator):
+        values = dict(config_kwargs or {})
+        test_preset = str(values.pop("test_preset", "python-unittest"))
+        store, plan_id = self.prepare(ids, test_preset)
         developer = developer_obj or Developer(self.root, failure, mutate, correction_mutate)
-        reviewer, tests = reviewer_obj or Reviewer(self.root, correction_for), Tests(self.root)
+        reviewer, tests = reviewer_obj or Reviewer(self.root, correction_for), tests_obj or Tests(self.root)
         def factory(manager, runs):
             return orchestrator_type(developer, reviewer, tests, runs_dir=runs, workspace_manager=manager)
         runner = ProjectOrchestrator(factory, plans_dir=store.root, project_runs_dir=self.root / "project-runs",
             workspace_manager=WorkspaceManager(workspaces_dir=self.root / "workspaces"), locks_dir=self.locks)
-        values = config_kwargs or {}
-        return runner.run(ProjectRunConfig(plan_id, self.project, "python-unittest", allow_local_test_execution=True, **values)), developer
+        return runner.run(ProjectRunConfig(plan_id, self.project, test_preset, allow_local_test_execution=True, **values)), developer
 
     def project_runner(self, store, developer, reviewer=None, orchestrator_type=Orchestrator,
                        final_validation=None):
@@ -166,6 +170,32 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
         self.assertTrue(report["tasks"]["TASK-002"]["checkpoint"])
         self.assertNotIn("TASK-003", report["tasks"])
         with ProjectLock(self.locks, self.project): pass
+
+    def test_project_orchestrator_runs_web_static_docker_controls_without_test_counter(self) -> None:
+        class WebTests(Tests):
+            def run_preset(inner, project_dir, preset, **kwargs):
+                inner.calls += 1
+                directory = inner.root / f"web-test-{inner.calls}"; directory.mkdir(exist_ok=True)
+                paths = TestRunPaths(directory, directory / "out", directory / "err", directory / "report")
+                return TestReport(TestStatus.PASSED, ("docker", "run"), 0, 0.1, None,
+                    paths.stdout_log, paths.stderr_log, None, directory.name, project_fingerprint(project_dir), paths,
+                    backend="docker", image_identity="sha256:web", snapshot_fingerprint="snapshot", cleanup="removed",
+                    technical_profile="web-static", evidence_kind="web-static-controls-v1", controls_executed=1)
+        verification = SimpleNamespace(image_id="sha256:web", endpoint="npipe://local")
+        with patch("devloop.docker_runner.DockerRunner.verify", return_value=verification):
+            result, developer = self.execute(["TASK-001"], tests_obj=WebTests(self.root), config_kwargs={
+                "test_preset": "web-static", "test_backend": "docker", "docker_image": "devloop-web-static:local",
+                "allow_docker_test_execution": True,
+            })
+
+        self.assertEqual(result.status, "succeeded")
+        self.assertEqual(developer.calls, ["TASK-001"])
+        report = json.loads((result.directory / "report.json").read_text(encoding="utf-8"))
+        workflow_id = report["tasks"]["TASK-001"]["workflow_id"]
+        child = json.loads((result.directory.parent / "workflows" / workflow_id / "report.json").read_text(encoding="utf-8"))
+        test_step = next(item for item in child["steps"] if item["stage"] == "tests")
+        self.assertIsNone(test_step["tests_run"])
+        self.assertEqual(test_step["technical_profile"], "web-static")
 
     def test_project_budget_exhaustion_during_task(self) -> None:
         reviewer = Reviewer(self.root)
