@@ -83,9 +83,15 @@ def _snapshot_fingerprint(directory:Path)->str:
 
 class DockerRunner:
  def __init__(self,executable:str="docker")->None: self.executable=executable
- def command(self,source:Path,options:DockerOptions,name:str,image_id:str|None=None)->list[str]:
+ def command(self,source:Path,options:DockerOptions,name:str,image_id:str|None=None,*,entrypoint:str|None=None,test_command:tuple[str,...]|None=None)->list[str]:
   image=image_id or options.image
-  return [self.executable,"run","--name",name,"--label","devloop.managed=true","--pull","never","--network","none","--read-only","--user","65534:65534","--cap-drop","ALL","--security-opt","no-new-privileges","--memory",options.memory,"--cpus",options.cpus,"--pids-limit",str(options.pids_limit),"--tmpfs","/tmp:rw,noexec,nosuid,size=64m","--mount",f"type=bind,src={source},dst=/workspace,readonly","-w","/workspace","-e","PYTHONDONTWRITEBYTECODE=1","--entrypoint","python",image,"-B","-m","unittest","discover","-s","tests","-v"]
+  if entrypoint is None and test_command is None:
+   # Compatibility for the V0.3 internal API. The definition itself remains
+   # owned by the registered technical profile, not duplicated here.
+   from .technical_profiles import PYTHON_UNITTEST_PROFILE
+   entrypoint,test_command=PYTHON_UNITTEST_PROFILE.container_entrypoint,PYTHON_UNITTEST_PROFILE.container_command
+  if not entrypoint or not test_command: raise ValueError("container test command is required")
+  return [self.executable,"run","--name",name,"--label","devloop.managed=true","--pull","never","--network","none","--read-only","--user","65534:65534","--cap-drop","ALL","--security-opt","no-new-privileges","--memory",options.memory,"--cpus",options.cpus,"--pids-limit",str(options.pids_limit),"--tmpfs","/tmp:rw,noexec,nosuid,size=64m","--mount",f"type=bind,src={source},dst=/workspace,readonly","-w","/workspace","-e","PYTHONDONTWRITEBYTECODE=1","--entrypoint",entrypoint,image,*test_command]
  def verify(self,options:DockerOptions)->DockerVerification:
   if any(os.environ.get(key) for key in ("DOCKER_HOST","DOCKER_CONTEXT","DOCKER_TLS_VERIFY","DOCKER_CERT_PATH")): raise ValueError("Docker client redirection environment variables are not allowed")
   context=self._run("context","inspect","--format","{{json .Endpoints.docker.Host}}")
@@ -96,8 +102,8 @@ class DockerRunner:
   image=self._run("image","inspect","--format","{{.Id}}",options.image); identity=image.stdout.strip()
   if image.returncode or not identity.startswith("sha256:"): raise ValueError("Docker image is not available locally with an immutable identity")
   return DockerVerification(identity,endpoint)
- def run(self,snapshot:Snapshot,options:DockerOptions,verification:DockerVerification,*,timeout_seconds:float)->DockerExecution:
-  name=f"devloop-test-{uuid.uuid4().hex}"; command=tuple(self.command(snapshot.directory,options,name,verification.image_id))
+ def run(self,snapshot:Snapshot,options:DockerOptions,verification:DockerVerification,*,timeout_seconds:float,entrypoint:str|None=None,test_command:tuple[str,...]|None=None)->DockerExecution:
+  name=f"devloop-test-{uuid.uuid4().hex}"; command=tuple(self.command(snapshot.directory,options,name,verification.image_id,entrypoint=entrypoint,test_command=test_command))
   started=time.monotonic()
   try:
    completed=subprocess.run(command,text=True,encoding="utf-8",errors="replace",capture_output=True,timeout=timeout_seconds,check=False,shell=False,env={"PATH":os.environ.get("PATH","")})

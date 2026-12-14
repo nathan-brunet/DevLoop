@@ -14,6 +14,7 @@ from .orchestrator import Orchestrator, OrchestratorConfig, WorkflowStatus
 from .resume import ResumeManager
 from .tasks import load_task
 from .test_runner import TestRunner
+from .technical_profiles import TECHNICAL_PROFILES, PYTHON_UNITTEST_PROFILE
 from .workflow_reports import list_workflows, load_json
 from .project_config import default_path, load_profiles, profile
 from .agents.planner import PlannerAgent
@@ -68,7 +69,7 @@ def build_parser() -> argparse.ArgumentParser:
     review.add_argument("--developer-report", type=Path, help="optional Developer JSON report")
     review.add_argument("--base-ref", default="HEAD", help="Git reference used for comparison (default: HEAD)")
     review.add_argument("--timeout", type=float, default=300.0, help="timeout in seconds (default: 300)")
-    review.add_argument("--test-preset", choices=[TestRunner.PYTHON_UNITTEST], help="independent test preset")
+    review.add_argument("--test-preset", choices=TECHNICAL_PROFILES.identifiers(), help="independent test preset")
     review.add_argument("--test-timeout", type=float, default=300.0, help="test timeout in seconds (default: 300)")
     review.add_argument("--allow-local-test-execution", action="store_true", help="explicitly run trusted local test code")
     review.add_argument("--model", help="optional Codex model override")
@@ -81,7 +82,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--workspace", choices=["direct", "worktree"], default=None)
     run.add_argument("--checkpoint", action="store_true", default=None, help="commit an approved worktree checkpoint")
     run.add_argument("--no-checkpoint", action="store_false", dest="checkpoint", help="disable a profile checkpoint")
-    run.add_argument("--test-preset", choices=[TestRunner.PYTHON_UNITTEST])
+    run.add_argument("--test-preset", choices=TECHNICAL_PROFILES.identifiers())
     run.add_argument("--test-backend", choices=["local","docker"])
     run.add_argument("--docker-image")
     run.add_argument("--docker-memory")
@@ -128,7 +129,7 @@ def build_parser() -> argparse.ArgumentParser:
     plans=subcommands.add_parser("plans",help="inspect persisted plans without launching an agent")
     psub=plans.add_subparsers(dest="plans_command",required=True); psub.add_parser("list"); pshow=psub.add_parser("show"); pshow.add_argument("plan_id"); pvalidate=psub.add_parser("validate"); pvalidate.add_argument("plan_id"); pgenerate=psub.add_parser("generate-tasks"); pgenerate.add_argument("plan_id"); ptasks=psub.add_parser("tasks"); ptasks.add_argument("plan_id")
     project_run=subcommands.add_parser("project-run",help="execute validated plan tasks sequentially in one worktree")
-    project_run.add_argument("--plan",required=True); project_run.add_argument("--project",type=Path,required=True); project_run.add_argument("--test-preset",default=TestRunner.PYTHON_UNITTEST,choices=[TestRunner.PYTHON_UNITTEST]); project_run.add_argument("--test-backend",choices=["local","docker"],default="local"); project_run.add_argument("--docker-image"); project_run.add_argument("--allow-local-test-execution",action="store_true"); project_run.add_argument("--allow-docker-test-execution",action="store_true"); project_run.add_argument("--max-corrections",type=int,default=3); project_run.add_argument("--timeout",type=float,default=600.); project_run.add_argument("--test-timeout",type=float,default=300.); project_run.add_argument("--project-timeout",type=float,default=3600.); project_run.add_argument("--max-agent-calls",type=int); project_run.add_argument("--max-input-tokens",type=int); project_run.add_argument("--max-output-tokens",type=int); project_run.add_argument("--verbose",action="store_true")
+    project_run.add_argument("--plan",required=True); project_run.add_argument("--project",type=Path,required=True); project_run.add_argument("--test-preset",default=PYTHON_UNITTEST_PROFILE.identifier,choices=TECHNICAL_PROFILES.identifiers()); project_run.add_argument("--test-backend",choices=["local","docker"],default="local"); project_run.add_argument("--docker-image"); project_run.add_argument("--allow-local-test-execution",action="store_true"); project_run.add_argument("--allow-docker-test-execution",action="store_true"); project_run.add_argument("--max-corrections",type=int,default=3); project_run.add_argument("--timeout",type=float,default=600.); project_run.add_argument("--test-timeout",type=float,default=300.); project_run.add_argument("--project-timeout",type=float,default=3600.); project_run.add_argument("--max-agent-calls",type=int); project_run.add_argument("--max-input-tokens",type=int); project_run.add_argument("--max-output-tokens",type=int); project_run.add_argument("--verbose",action="store_true")
     project_runs=subcommands.add_parser("project-runs",help="inspect persisted project runs")
     prsub=project_runs.add_subparsers(dest="project_runs_command",required=True); prsub.add_parser("list"); prshow=prsub.add_parser("show"); prshow.add_argument("run_id")
     prstatus=prsub.add_parser("status",help="inspect a persisted Project Run without launching agents"); prstatus.add_argument("run_id")
@@ -430,7 +431,7 @@ def _load_developer_report(path: Path) -> dict[str, object]:
 
 def _run_values(args: object) -> dict[str, object]:
     if args.profile and args.project: raise ValueError("--profile and --project cannot be combined")
-    base={"mode":"develop","workspace":"direct","checkpoint":False,"test_preset":"python-unittest","test_backend":"local","docker_image":None,"docker_memory":"512m","docker_cpus":"1","docker_pids_limit":128,"max_corrections":3,"timeout":600.0,"test_timeout":300.0,"run_timeout":1800.0}
+    base={"mode":"develop","workspace":"direct","checkpoint":False,"test_preset":PYTHON_UNITTEST_PROFILE.identifier,"test_backend":"local","docker_image":None,"docker_memory":"512m","docker_cpus":"1","docker_pids_limit":128,"max_corrections":3,"timeout":600.0,"test_timeout":300.0,"run_timeout":1800.0}
     if args.profile:
         item=profile(args.profile,args.config or default_path()); base.update(item.values); base["project"]=item.project; base["task"]=item.task
     else:

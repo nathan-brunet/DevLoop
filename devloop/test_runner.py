@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from .targets import validate_git_target_project
+from .technical_profiles import TECHNICAL_PROFILES
 
 
 class TestStatus(StrEnum):
@@ -168,14 +169,13 @@ class TestRunner:
         allow_docker_execution: bool = False,
     ) -> TestReport:
         project = validate_git_target_project(project_dir, require_clean=False)
-        if preset != self.PYTHON_UNITTEST:
-            raise ValueError(f"unsupported test preset: {preset}")
+        technical_profile = TECHNICAL_PROFILES.resolve(preset)
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be greater than zero")
-        command = (self._python_executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-v")
+        command = technical_profile.command(self._python_executable)
         fingerprint = project_fingerprint(project)
         paths, run_id = self._create_paths()
-        if backend not in {"local", "docker"}:
+        if backend not in technical_profile.backends:
             raise ValueError("unsupported test backend")
         if backend == "docker":
             if not allow_docker_execution:
@@ -192,7 +192,10 @@ class TestRunner:
                 runner = DockerRunner(); verification = runner.verify(options)
                 snapshot_started = time.monotonic(); snapshot = build_snapshot(project)
                 snapshot_duration = time.monotonic() - snapshot_started
-                execution = runner.run(snapshot, options, verification, timeout_seconds=timeout_seconds)
+                execution = runner.run(snapshot, options, verification,
+                                       entrypoint=technical_profile.container_entrypoint or "",
+                                       test_command=technical_profile.container_command,
+                                       timeout_seconds=timeout_seconds)
                 stdout, stderr = execution.stdout, execution.stderr
                 tests_run = _tests_run(stdout + "\n" + stderr)
                 status = TestStatus.PASSED if execution.exit_code == 0 and tests_run not in (None, 0) else TestStatus.FAILED

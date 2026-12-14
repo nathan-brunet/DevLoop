@@ -4,6 +4,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from .technical_profiles import TECHNICAL_PROFILES
 
 _KEYS={"project","task","mode","workspace","checkpoint","test_preset","test_backend","docker_image","docker_memory","docker_cpus","docker_pids_limit","max_corrections","timeout","test_timeout","run_timeout","developer_model","reviewer_model","developer_effort","reviewer_effort","max_agent_calls","max_input_tokens","max_output_tokens","verbose"}
 
@@ -39,8 +40,11 @@ def _validate(name:str,v:dict[str,object])->None:
  for key in ("mode",):
   if key in v and v[key] not in {"develop","repair"}: raise ValueError(f"invalid {key} for {name}")
  if "workspace" in v and v["workspace"] not in {"direct","worktree"}: raise ValueError(f"invalid workspace for {name}")
- if "test_preset" in v and v["test_preset"]!="python-unittest": raise ValueError(f"invalid test_preset for {name}")
+ preset=str(v.get("test_preset", "python-unittest"))
+ try: technical=TECHNICAL_PROFILES.resolve(preset)
+ except ValueError as exc: raise ValueError(str(exc)) from exc
  if "test_backend" in v and v["test_backend"] not in {"local","docker"}: raise ValueError(f"invalid test_backend for {name}")
+ if "test_backend" in v and v["test_backend"] not in technical.backends: raise ValueError(f"invalid test_backend for {name}")
  for key in ("docker_image","docker_memory","docker_cpus"):
   if key in v and (not isinstance(v[key],str) or not v[key]): raise ValueError(f"{key} must be a non-empty string for {name}")
  if "docker_pids_limit" in v and (not isinstance(v["docker_pids_limit"],int) or isinstance(v["docker_pids_limit"],bool) or v["docker_pids_limit"]<=0): raise ValueError(f"docker_pids_limit must be positive integer for {name}")

@@ -14,6 +14,7 @@ from typing import Callable, Protocol
 from .agents.developer import DeveloperAgent, DeveloperRun, validate_target_project
 from .agents.reviewer import ReviewerAgent, ReviewerRun
 from .checkpoints import CheckpointManager, CheckpointReport, CheckpointStatus
+from .technical_profiles import TECHNICAL_PROFILES
 from .models import CodexUsage, RunStatus
 from .run_state import RunPaths, RunStateStore, WorkflowStatus
 from .resume import PERSISTENCE_FORMAT_VERSION, ResumeManager, ResumePlan
@@ -95,7 +96,8 @@ class OrchestratorConfig:
             raise ValueError("mode must be develop or repair")
         if self.workspace_mode not in {"direct", "worktree"}:
             raise ValueError("workspace_mode must be direct or worktree")
-        if self.test_backend not in {"local", "docker"}:
+        technical_profile = TECHNICAL_PROFILES.resolve(self.test_preset)
+        if self.test_backend not in technical_profile.backends:
             raise ValueError("test_backend must be local or docker")
         if self.test_backend == "docker" and not self.docker_image:
             raise ValueError("docker test backend requires an explicit image")
@@ -258,9 +260,10 @@ class Orchestrator:
                              "created_at": existing_config.get("created_at")})
         initial_head, initial_fingerprint = _git_head(project), project_fingerprint(project)
         base_initial_head = initial_head
+        technical_profile = TECHNICAL_PROFILES.resolve(config.test_preset)
         protected_tests = dict(config.protected_test_files)
         if config.mode == "repair":
-            protected_tests.update(_protected_test_files(project))
+            protected_tests.update(_protected_test_files(project, technical_profile.protected_test_roots))
         protected_artifacts = dict(config.protected_artifacts)
         self._persistence_context = {
             "persistence_format": PERSISTENCE_FORMAT_VERSION,
@@ -282,7 +285,9 @@ class Orchestrator:
         reason = "workflow did not complete"
         self._save(store, "started", iterations, corrections, initial_head, initial_fingerprint, history)
         def verify_protection(stage: str) -> None:
-            changed = _protected_test_changes(protected_tests, _protected_test_files(project))
+            changed = _protected_test_changes(
+                protected_tests, _protected_test_files(project, technical_profile.protected_test_roots)
+            )
             changed.extend(_protected_artifact_changes(protected_artifacts))
             if changed:
                 changed = sorted(changed)
@@ -587,7 +592,11 @@ class Orchestrator:
                                    next_step="correction")
                         _require_agent(final_reviewer.technical_succeeded, "Reviewer failed")
                         expected_fingerprint = self._verify(project, expected_head, task_path, task_text)
-                        changed = _protected_test_changes(protected, _protected_test_files(project))
+                        changed = _protected_test_changes(
+                            protected, _protected_test_files(
+                                project, TECHNICAL_PROFILES.resolve(config.test_preset).protected_test_roots
+                            )
+                        )
                         changed.extend(_protected_artifact_changes(protected_artifacts))
                         if changed:
                             changed = sorted(changed)
@@ -636,7 +645,11 @@ class Orchestrator:
                         budget.record(str(developer_run.codex_result.paths.run_dir), "developer", developer_run.codex_result.usage)
                         _require_agent(developer_run.technical_succeeded, "Developer correction failed")
                         expected_fingerprint = self._verify(project, expected_head, task_path, task_text)
-                        changed = _protected_test_changes(protected, _protected_test_files(project))
+                        changed = _protected_test_changes(
+                            protected, _protected_test_files(
+                                project, TECHNICAL_PROFILES.resolve(config.test_preset).protected_test_roots
+                            )
+                        )
                         changed.extend(_protected_artifact_changes(protected_artifacts))
                         if changed:
                             history.append({"stage": "protected_files_violation", "paths": changed})
@@ -1047,15 +1060,18 @@ def _workspace_context(mode: str, original: Path, workspace: WorkspaceInfo | Non
             "base_commit": workspace.base_commit if workspace else None}
 
 
-def _protected_test_files(project: Path) -> dict[str, str]:
+def _protected_test_files(project: Path, roots: tuple[str, ...]) -> dict[str, str]:
     """Snapshot only pre-existing test files; new test files remain permitted."""
-    root = project / "tests"
-    if not root.is_dir():
-        return {}
-    return {
-        item.relative_to(project).as_posix(): hashlib.sha256(item.read_bytes()).hexdigest()
-        for item in root.rglob("*") if item.is_file() and "__pycache__" not in item.parts
-    }
+    snapshot: dict[str, str] = {}
+    for relative_root in roots:
+        root = project / relative_root
+        if not root.is_dir():
+            continue
+        snapshot.update({
+            item.relative_to(project).as_posix(): hashlib.sha256(item.read_bytes()).hexdigest()
+            for item in root.rglob("*") if item.is_file() and "__pycache__" not in item.parts
+        })
+    return snapshot
 
 
 def _protected_test_changes(before: dict[str, str], after: dict[str, str]) -> list[str]:

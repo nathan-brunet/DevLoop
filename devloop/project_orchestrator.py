@@ -19,6 +19,7 @@ from .planning import PlanStore, git_head
 from .task_generator import GeneratedTaskSet, TaskGenerator
 from .targets import validate_git_target_project
 from .test_runner import project_fingerprint
+from .technical_profiles import TECHNICAL_PROFILES
 from .workspace import WorkspaceInfo, WorkspaceManager
 from .project_context import add_completed, initial as initial_context, render as render_context, save as save_context
 from .project_state import ProjectStateStore
@@ -83,6 +84,11 @@ class ProjectRunConfig:
     max_input_tokens: int | None = None
     max_output_tokens: int | None = None
     enable_final_validation: bool = False
+
+    def __post_init__(self) -> None:
+        technical_profile = TECHNICAL_PROFILES.resolve(self.test_preset)
+        if self.test_backend not in technical_profile.backends:
+            raise ValueError("unsupported test backend")
 
 
 @dataclass(frozen=True, slots=True)
@@ -359,7 +365,8 @@ class ProjectOrchestrator:
                 reference_head = git_head(workspace.workspace_dir)
                 state["tasks"][task_id] = {"status": "running", "document": str(task_path), "reference_head": reference_head}
                 state["active_task"] = task_id; state["safe_step"] = "task_prepared"; ProjectStateStore(directory).save(state)
-                protected_tests = _test_snapshot(workspace.workspace_dir) if config.test_preset == "python-unittest" else {}
+                protected_tests = _test_snapshot(workspace.workspace_dir,
+                                                 TECHNICAL_PROFILES.resolve(config.test_preset).protected_test_roots)
                 state["tasks"][task_id]["protected_tests"] = protected_tests
                 def child_created(workflow_id: str) -> None:
                     state["tasks"][task_id]["workflow_id"] = workflow_id
@@ -682,7 +689,8 @@ class ProjectOrchestrator:
                 state["tasks"][task_id] = {"status": "running", "document": str(task_path), "reference_head": reference_head}
                 state["active_task"] = task_id; state["safe_step"] = "task_prepared"; project_state.save(state)
                 self._save(directory, state, "task_started", task=task_id)
-                protected_tests = _test_snapshot(workspace.workspace_dir) if config.test_preset == "python-unittest" else {}
+                protected_tests = _test_snapshot(workspace.workspace_dir,
+                                                 TECHNICAL_PROFILES.resolve(config.test_preset).protected_test_roots)
                 state["tasks"][task_id]["protected_tests"] = protected_tests
                 self._save(directory, state, "task_protection_snapshot", task=task_id,
                            protected_tests=sorted(protected_tests))
@@ -1341,12 +1349,15 @@ def _lf_normalized_bytes(path: Path) -> bytes:
         raise ValueError("protected specification is unavailable") from exc
 
 
-def _test_snapshot(project: Path) -> dict[str, str]:
-    root = project / "tests"
-    if not root.is_dir():
-        return {}
-    return {item.relative_to(project).as_posix(): hashlib.sha256(item.read_bytes()).hexdigest()
-            for item in root.rglob("*") if item.is_file() and "__pycache__" not in item.parts}
+def _test_snapshot(project: Path, roots: tuple[str, ...]) -> dict[str, str]:
+    snapshot: dict[str, str] = {}
+    for relative_root in roots:
+        root = project / relative_root
+        if not root.is_dir():
+            continue
+        snapshot.update({item.relative_to(project).as_posix(): hashlib.sha256(item.read_bytes()).hexdigest()
+                         for item in root.rglob("*") if item.is_file() and "__pycache__" not in item.parts})
+    return snapshot
 
 
 def _workflow_violations(report_path: Path) -> list[str]:
