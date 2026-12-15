@@ -32,7 +32,7 @@ Planification, tâches déterministes, orchestration multi-tâches, contexte par
 - Expérimentation réelle Laravel + React.
 - Préservation du support Python existant.
 
-Le découpage Laravel prévu est : 4.4.1 contrat Composer et préflight statique ; 4.4.2 image Docker PHP et dépendances contrôlées (Dockerfile et manifeste préparés, verrou réel à générer et revoir explicitement) ; 4.4.3 SQL/SQLite ; 4.4.4 MySQL et orchestration de services ; 4.4.5 PHPUnit et tests API REST ; 4.4.6 expérimentation autonome Laravel avec base de données. Ces premières étapes ne remplacent ni la résolution Composer réelle, ni une vérification cryptographique de la toolchain, ni des tests applicatifs.
+Le découpage Laravel prévu est : 4.4.1 contrat Composer et préflight statique ; 4.4.2 image Docker PHP et dépendances contrôlées (Dockerfile, verrou réel et image validés) ; 4.4.3 SQL/SQLite (contrat transversal, base éphémère et fixture déterministe disponibles) ; 4.4.4 MySQL et orchestration de services ; 4.4.5 PHPUnit et tests API REST ; 4.4.6 expérimentation autonome Laravel avec base de données. SQLite ne valide pas encore une application ni ses migrations ; ces étapes ne remplacent pas une vérification cryptographique de la toolchain ni des tests applicatifs.
 
 ## V0.5 — Validation visuelle et qualité web
 

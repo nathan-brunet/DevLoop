@@ -148,6 +148,16 @@ Le contrat préparatoire `laravel-api` décrit PHP 8.4, Laravel 13.x, Composer 2
 
 La préparation 4.4.2 fournit désormais le Dockerfile `docker/laravel-api/Dockerfile`, un verrou Composer réel examiné et l’image PHP 8.4/Composer 2.11.4 validée manuellement. DevLoop ne télécharge, ne résout et ne construit rien automatiquement. Les commandes PowerShell, résultats de validation, audit Composer et test Docker opt-in sont détaillés dans [`docker/laravel-api/README.md`](docker/laravel-api/README.md). Le preset reste indisponible tant que la validation PHPUnit/API et la copie contrôlée du projet ne sont pas implémentées.
 
+Le contrat transversal SQLite est disponible pour les futurs profils : DevLoop crée une base neuve dans un répertoire temporaire contrôlé, force les clés étrangères et exécute une fixture fixe de création, lecture, mise à jour, contraintes, relation, transaction/rollback, suppression, persistance fichier et `integrity_check`. Une base mémoire est possible pour les contrôles sans persistance. Aucune base fournie par un projet n’est ouverte, aucun SQL du projet n’est exécuté et MySQL reste hors périmètre. La configuration Laravel préparatoire fixe `APP_ENV=testing`, SQLite, une base DevLoop, les contraintes étrangères et neutralise les URL/caches hérités ; elle n’exécute toutefois ni migration ni application.
+
+Le contrôle PDO SQLite de l’image Laravel est opt-in et ne valide pas une application Laravel :
+
+```powershell
+$env:DEVLOOP_DOCKER_INTEGRATION = "1"
+$env:DEVLOOP_LARAVEL_API_IMAGE = "devloop-laravel-api:local"
+python -m unittest tests.test_laravel_sqlite_docker_integration -v
+```
+
 Préparez l’image explicitement, une seule fois, après examen humain du verrou de la toolchain. DevLoop ne réalise aucune de ces opérations automatiquement :
 
 ```powershell
@@ -207,6 +217,7 @@ Le contexte partagé est un JSON versionné conservé hors du dépôt cible. Il 
 - Les profils disponibles sont `python-unittest` et `web-static`; ce dernier reste limité aux contrôles statiques HTML/CSS/JavaScript, sans navigateur ni dépendances applicatives.
 - `react-vite` compile uniquement en Docker avec une toolchain explicitement préparée ; TypeScript, Next.js, scripts npm applicatifs, navigateur, rendu et interactions React restent hors périmètre.
 - `laravel-api` n’est pour l’instant qu’un contrat et un préflight statique : aucune installation Composer, compilation PHP, migration, connexion SQLite/MySQL, test PHPUnit ou API REST n’est encore disponible.
+- SQLite fournit une capacité SQL isolée et transversale, pas encore une validation de base Laravel/Python ; MySQL, migrations, PHPUnit et tests API REST restent à implémenter.
 - Aucun parallélisme de tâches, dashboard, hébergement cloud ou support multi-fournisseurs IA n’est disponible.
 - La validation déterministe couvre structure, intégrité et tests ; la validation sémantique dépend du Global Reviewer et de ses preuves explicites.
 - Les reprises refusent volontairement les situations ambiguës plutôt que de rejouer un agent ou un checkpoint.
