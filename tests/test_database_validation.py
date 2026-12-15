@@ -20,13 +20,14 @@ class DatabaseValidationTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp.cleanup()
 
-    def test_contract_is_language_neutral_and_only_sqlite_is_implemented(self) -> None:
+    def test_contract_is_language_neutral_and_capability_engines_are_explicit(self) -> None:
         self.assertTrue(NO_DATABASE_CONTRACT.implemented)
         self.assertTrue(SQLITE_DATABASE_CONTRACT.implemented)
         self.assertTrue(SQLITE_DATABASE_CONTRACT.supports_file_database)
         self.assertTrue(SQLITE_DATABASE_CONTRACT.supports_memory_database)
-        self.assertFalse(MYSQL_DATABASE_CONTRACT.implemented)
+        self.assertTrue(MYSQL_DATABASE_CONTRACT.implemented)
         self.assertEqual(MYSQL_DATABASE_CONTRACT.engine, DatabaseEngine.MYSQL)
+        self.assertFalse(MYSQL_DATABASE_CONTRACT.supports_file_database)
 
     def test_file_fixture_executes_real_sql_and_cleans_its_database(self) -> None:
         evidence = SQLiteCapabilityValidator().validate(self.root)

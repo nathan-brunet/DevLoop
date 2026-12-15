@@ -7,12 +7,13 @@ database below a caller-owned DevLoop temporary root and removes it afterwards.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sqlite3
 import stat
 import tempfile
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
@@ -20,6 +21,7 @@ from typing import Mapping
 
 
 DATABASE_EVIDENCE_FORMAT = "devloop-sqlite-controls-v1"
+MYSQL_EVIDENCE_FORMAT = "devloop-mysql-controls-v1"
 _REPARSE_POINT = 0x0400
 _ENVIRONMENT_TOKEN = object()
 _FILE_CONTROLS = frozenset({
@@ -28,6 +30,11 @@ _FILE_CONTROLS = frozenset({
     "sqlite:integrity-check", "sqlite:file-persistence",
 })
 _MEMORY_CONTROLS = _FILE_CONTROLS - {"sqlite:file-persistence"}
+_MYSQL_CONTROLS = frozenset({
+    "mysql:available", "sql:create-tables", "sql:insert-read-update", "sql:not-null", "sql:unique",
+    "sql:foreign-key", "sql:transaction-rollback", "sql:delete", "mysql:reconnect-persistence",
+    "mysql:validation-isolation",
+})
 
 
 class DatabaseEngine(StrEnum):
@@ -51,13 +58,52 @@ NO_DATABASE_CONTRACT = DatabaseContract(DatabaseEngine.NONE, True, False, False,
                                         frozenset({DatabaseEngine.SQLITE, DatabaseEngine.MYSQL}))
 SQLITE_DATABASE_CONTRACT = DatabaseContract(DatabaseEngine.SQLITE, True, True, True,
                                             frozenset({DatabaseEngine.MYSQL}))
-MYSQL_DATABASE_CONTRACT = DatabaseContract(DatabaseEngine.MYSQL, False, False, False, frozenset())
+# MySQL is available only through the explicitly prepared, Docker-isolated
+# capability service.  It is not a technical profile nor an application
+# validator yet.
+MYSQL_DATABASE_CONTRACT = DatabaseContract(DatabaseEngine.MYSQL, True, False, False, frozenset())
 
 
 @dataclass(frozen=True, slots=True)
 class SQLiteControlFailure:
     control: str
     message: str
+
+
+@dataclass(frozen=True, slots=True)
+class MySQLControlFailure:
+    """A non-secret failure from DevLoop's fixed PDO MySQL fixture."""
+
+    control: str
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class MySQLValidationEvidence:
+    """Structured evidence produced by the trusted PDO MySQL fixture.
+
+    Credentials, DSNs and container names intentionally have no place in this
+    persistent representation.
+    """
+
+    format: str
+    engine: DatabaseEngine
+    controls_executed: int
+    controls_passed: tuple[str, ...]
+    controls_failed: tuple[MySQLControlFailure, ...]
+    integrity_check: str | None
+
+    @property
+    def succeeded(self) -> bool:
+        return mysql_evidence_is_coherent(self) and not self.controls_failed
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "format": self.format, "engine": self.engine, "controls_executed": self.controls_executed,
+            "controls_passed": list(self.controls_passed),
+            "controls_failed": [{"control": item.control, "message": item.message} for item in self.controls_failed],
+            "integrity_check": self.integrity_check,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -291,6 +337,40 @@ def laravel_sqlite_environment(environment: SQLiteValidationEnvironment) -> Lara
     return LaravelSQLiteEnvironment(values)
 
 
+@dataclass(frozen=True, slots=True)
+class LaravelMySQLEnvironment:
+    """Ephemeral Laravel MySQL variables; ``redacted`` is safe to persist."""
+
+    variables: Mapping[str, str] = field(repr=False)
+
+    def redacted(self) -> Mapping[str, str]:
+        return MappingProxyType({
+            key: "[redacted]" if key == "DB_PASSWORD" else value
+            for key, value in self.variables.items()
+        })
+
+    def __repr__(self) -> str:
+        return f"LaravelMySQLEnvironment(variables={dict(self.redacted())!r})"
+
+
+def laravel_mysql_environment(*, database: str, username: str, password: str,
+                              host: str = "mysql", port: int = 3306) -> LaravelMySQLEnvironment:
+    """Return only DevLoop-generated MySQL settings for a future Docker run."""
+    if (not _safe_mysql_identifier(database) or not _safe_mysql_identifier(username) or
+            not password or host != "mysql" or port != 3306):
+        raise ValueError("Laravel MySQL configuration is invalid.")
+    return LaravelMySQLEnvironment(MappingProxyType({
+        "APP_ENV": "testing", "APP_DEBUG": "false", "APP_KEY": "",
+        "DB_CONNECTION": "mysql", "DB_HOST": host, "DB_PORT": str(port),
+        "DB_DATABASE": database, "DB_USERNAME": username, "DB_PASSWORD": password,
+        "DB_URL": "", "DATABASE_URL": "", "APP_CONFIG_CACHE": "/tmp/devloop-laravel-config.php",
+        "APP_EVENTS_CACHE": "/tmp/devloop-laravel-events.php",
+        "APP_PACKAGES_CACHE": "/tmp/devloop-laravel-packages.php",
+        "APP_ROUTES_CACHE": "/tmp/devloop-laravel-routes.php",
+        "APP_SERVICES_CACHE": "/tmp/devloop-laravel-services.php",
+    }))
+
+
 def _expects_integrity_error(operation: object, expected_fragment: str) -> None:
     try:
         operation()  # type: ignore[operator]
@@ -315,6 +395,35 @@ def sqlite_evidence_is_coherent(evidence: SQLiteValidationEvidence) -> bool:
     if failed:
         return all(item.control and item.message for item in failed)
     return required == frozenset(passed) and evidence.integrity_check == "ok"
+
+
+def mysql_evidence_is_coherent(evidence: MySQLValidationEvidence) -> bool:
+    """Reject incomplete or secret-bearing MySQL capability evidence."""
+    if (not isinstance(evidence.format, str) or evidence.format != MYSQL_EVIDENCE_FORMAT or
+            evidence.engine is not DatabaseEngine.MYSQL or not isinstance(evidence.controls_executed, int) or
+            isinstance(evidence.controls_executed, bool) or evidence.controls_executed <= 0 or
+            evidence.integrity_check not in {"ok", None} or not isinstance(evidence.controls_passed, tuple) or
+            not isinstance(evidence.controls_failed, tuple)):
+        return False
+    passed, failed = evidence.controls_passed, evidence.controls_failed
+    if len(passed) + len(failed) != evidence.controls_executed or len(passed) != len(set(passed)):
+        return False
+    if any(not isinstance(item, str) or not item or item not in _MYSQL_CONTROLS for item in passed):
+        return False
+    if failed:
+        return all(isinstance(item, MySQLControlFailure) and item.control and item.message and
+                   not _looks_like_secret(item.message) for item in failed)
+    return frozenset(passed) == _MYSQL_CONTROLS and evidence.integrity_check == "ok"
+
+
+def _safe_mysql_identifier(value: str) -> bool:
+    return bool(value) and value.replace("_", "").isalnum() and value[0].isalpha() and len(value) <= 64
+
+
+def _looks_like_secret(value: str) -> bool:
+    lowered = value.casefold()
+    return (any(marker in lowered for marker in ("password=", "mysql_password", "db_password", "pwd=")) or
+            bool(re.search(r"://[^\s:/]+:[^\s@]+@", value)))
 
 
 def _controlled_root(value: Path) -> Path:

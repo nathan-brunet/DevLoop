@@ -84,6 +84,10 @@ dans les jalons 4.4.5 et 4.4.6.
 
 Cette image prépare uniquement la toolchain. Elle ne rend pas `laravel-api`
 sélectionnable dans DevLoop et ne valide encore ni application Laravel, ni
-migration, ni SQLite/MySQL, ni test PHPUnit/API REST. Le build d’image reste
-une opération de confiance explicite ; les validations futures fonctionneront
-sans réseau avec snapshots et toolchain en lecture seule.
+migration, ni PHPUnit/API REST. Les fixtures PDO SQLite et MySQL de confiance
+vérifient les capacités SQL de l'image, pas le code d'un projet. La fixture
+MySQL utilise un réseau Docker interne, une base et des identifiants éphémères;
+elle exige une image locale `mysql:8.4` explicitement préparée. Son intégration
+réelle a réussi avec MySQL 8.4.13. Le build d’image
+reste une opération de confiance explicite ; les validations futures
+fonctionneront sans réseau avec snapshots et toolchain en lecture seule.

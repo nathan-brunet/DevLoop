@@ -148,7 +148,11 @@ Le contrat préparatoire `laravel-api` décrit PHP 8.4, Laravel 13.x, Composer 2
 
 La préparation 4.4.2 fournit désormais le Dockerfile `docker/laravel-api/Dockerfile`, un verrou Composer réel examiné et l’image PHP 8.4/Composer 2.11.4 validée manuellement. DevLoop ne télécharge, ne résout et ne construit rien automatiquement. Les commandes PowerShell, résultats de validation, audit Composer et test Docker opt-in sont détaillés dans [`docker/laravel-api/README.md`](docker/laravel-api/README.md). Le preset reste indisponible tant que la validation PHPUnit/API et la copie contrôlée du projet ne sont pas implémentées.
 
-Le contrat transversal SQLite est disponible pour les futurs profils : DevLoop crée une base neuve dans un répertoire temporaire contrôlé, force les clés étrangères et exécute une fixture fixe de création, lecture, mise à jour, contraintes, relation, transaction/rollback, suppression, persistance fichier et `integrity_check`. Une base mémoire est possible pour les contrôles sans persistance. Aucune base fournie par un projet n’est ouverte, aucun SQL du projet n’est exécuté et MySQL reste hors périmètre. La configuration Laravel préparatoire fixe `APP_ENV=testing`, SQLite, une base DevLoop, les contraintes étrangères et neutralise les URL/caches hérités ; elle n’exécute toutefois ni migration ni application.
+Le contrat transversal SQLite est disponible pour les futurs profils : DevLoop crée une base neuve dans un répertoire temporaire contrôlé, force les clés étrangères et exécute une fixture fixe de création, lecture, mise à jour, contraintes, relation, transaction/rollback, suppression, persistance fichier et `integrity_check`. Une base mémoire est possible pour les contrôles sans persistance. Aucune base fournie par un projet n’est ouverte et aucun SQL du projet n’est exécuté.
+
+MySQL 8.4 est maintenant disponible uniquement comme **capacité Docker opt-in** : DevLoop crée pour chaque vérification un réseau bridge interne, une base et un utilisateur applicatif éphémères, puis exécute une fixture PDO fixe depuis l'image Laravel de confiance. Les deux images doivent déjà être locales et sont inspectées par identité immuable ; aucun port n’est publié, aucun volume utilisateur ni socket Docker n’est monté. Le serveur utilise un `tmpfs` dédié (aucun volume à réutiliser), la disponibilité exige une connexion PDO authentifiée avec `SELECT 1` et une version 8.4, et les ressources portent les labels `devloop.managed=true` et de session ; seule cette double appartenance est éligible au nettoyage. Après contrôle de propriété, la suppression de conteneur demande aussi celle des éventuels volumes anonymes ; une inspection ou suppression non confirmée reste signalée. Les identifiants temporaires ne sont jamais placés dans les preuves DevLoop, mais l'administrateur Docker local peut les observer pendant l'exécution : ce n’est pas un coffre à secrets. L’intégration réelle a été validée avec MySQL 8.4.13. Cette capacité ne valide ni une application Laravel, ni ses migrations, PHPUnit ou son API.
+
+Le conteneur client applique la politique habituelle (lecture seule, utilisateur non privilégié, capacités supprimées, `no-new-privileges`, limites CPU/mémoire/processus et `tmpfs` borné). Le serveur MySQL conserve uniquement les écritures nécessaires à son initialisation dans ses deux `tmpfs` (`/var/lib/mysql` et `/var/run/mysqld`) : une racine en lecture seule ou les restrictions du client ne lui sont pas appliquées aveuglément lorsqu’elles empêchent le serveur officiel de démarrer. Le réseau `--internal` et l’absence de publication de ports limitent les communications à cette validation, sans constituer une garantie absolue contre un administrateur Docker privilégié.
 
 Le contrôle PDO SQLite de l’image Laravel est opt-in et ne valide pas une application Laravel :
 
@@ -157,6 +161,18 @@ $env:DEVLOOP_DOCKER_INTEGRATION = "1"
 $env:DEVLOOP_LARAVEL_API_IMAGE = "devloop-laravel-api:local"
 python -m unittest tests.test_laravel_sqlite_docker_integration -v
 ```
+
+Pour la capacité PDO MySQL, préparez explicitement l'image officielle sans la tirer automatiquement pendant un workflow, puis lancez l'intégration opt-in :
+
+```powershell
+docker pull mysql:8.4
+$env:DEVLOOP_DOCKER_INTEGRATION = "1"
+$env:DEVLOOP_LARAVEL_API_IMAGE = "devloop-laravel-api:local"
+$env:DEVLOOP_MYSQL_84_IMAGE = "mysql:8.4"
+python -m unittest tests.test_laravel_mysql_docker_integration -v
+```
+
+Le test ne publie pas de port et attend une connexion SQL active; il ne déduit jamais la disponibilité d'une simple temporisation. Il tente ensuite de supprimer exclusivement les deux conteneurs et le réseau étiquetés pour cette exécution. Un nettoyage non confirmé est un échec explicite.
 
 Préparez l’image explicitement, une seule fois, après examen humain du verrou de la toolchain. DevLoop ne réalise aucune de ces opérations automatiquement :
 
@@ -216,8 +232,8 @@ Le contexte partagé est un JSON versionné conservé hors du dépôt cible. Il 
 
 - Les profils disponibles sont `python-unittest` et `web-static`; ce dernier reste limité aux contrôles statiques HTML/CSS/JavaScript, sans navigateur ni dépendances applicatives.
 - `react-vite` compile uniquement en Docker avec une toolchain explicitement préparée ; TypeScript, Next.js, scripts npm applicatifs, navigateur, rendu et interactions React restent hors périmètre.
-- `laravel-api` n’est pour l’instant qu’un contrat et un préflight statique : aucune installation Composer, compilation PHP, migration, connexion SQLite/MySQL, test PHPUnit ou API REST n’est encore disponible.
-- SQLite fournit une capacité SQL isolée et transversale, pas encore une validation de base Laravel/Python ; MySQL, migrations, PHPUnit et tests API REST restent à implémenter.
+- `laravel-api` reste non sélectionnable comme preset applicatif : aucune migration, validation PHPUnit applicative ou test API REST n’est encore disponible. Les fixtures PDO SQLite/MySQL vérifient seulement les capacités des images et des services DevLoop.
+- SQLite et MySQL fournissent des capacités SQL isolées et transversales, pas encore une validation de base Laravel/Python. MySQL dépend d’images locales explicitement préparées et d’un administrateur Docker de confiance ; migrations, PHPUnit et tests API REST restent à implémenter.
 - Aucun parallélisme de tâches, dashboard, hébergement cloud ou support multi-fournisseurs IA n’est disponible.
 - La validation déterministe couvre structure, intégrité et tests ; la validation sémantique dépend du Global Reviewer et de ses preuves explicites.
 - Les reprises refusent volontairement les situations ambiguës plutôt que de rejouer un agent ou un checkpoint.
