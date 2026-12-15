@@ -32,7 +32,29 @@ Planification, tâches déterministes, orchestration multi-tâches, contexte par
 - Expérimentation réelle Laravel + React.
 - Préservation du support Python existant.
 
-Le découpage Laravel prévu est : 4.4.1 contrat Composer et préflight statique ; 4.4.2 image Docker PHP et dépendances contrôlées (Dockerfile, verrou réel et image validés) ; 4.4.3 SQL/SQLite (contrat transversal, base éphémère et fixture déterministe disponibles) ; 4.4.4 MySQL et orchestration minimale de services Docker (réseau interne, images locales vérifiées et fixture PDO) ; 4.4.5 PHPUnit et tests API REST (runner Docker, autoload contrôlé et preuve JUnit implémentés, intégrations réelles à confirmer) ; 4.4.6 expérimentation autonome Laravel avec base de données. Ces étapes ne remplacent pas une vérification cryptographique de la toolchain ; les tests applicatifs réels et l’expérimentation restent des validations indépendantes.
+### Avancement détaillé de la V0.4
+
+- [x] 4.1 — Architecture des profils techniques.
+- [x] 4.2 — Support HTML/CSS/JavaScript.
+- [x] 4.3 — Support React/Vite/Tailwind.
+- [x] 4.4.1 — Contrat Composer et préflight statique.
+- [x] 4.4.2 — Toolchain Docker PHP et dépendances contrôlées.
+- [x] 4.4.3 — Contrat SQL transversal et support SQLite.
+- [x] 4.4.4 — Support MySQL et orchestration minimale de services Docker.
+- [x] 4.4.5 — Validation applicative Laravel, PHPUnit et API REST.
+- [x] 4.4.6 — Expérimentation autonome Laravel et maintenance corrective.
+- [ ] 4.5 — Architecture multi-profils et orchestration fullstack.
+- [ ] 4.6 — Expérimentation autonome fullstack Laravel + React.
+
+Le support Laravel est validé. La campagne de non-régression du jalon 4.4.5 comprend 423 tests Python, dont 408 réussis et 15 ignorés, ainsi que huit intégrations Docker Laravel réussies.
+
+L'expérimentation TaskFlow API du jalon 4.4.6 a produit onze endpoints REST et cinq checkpoints autonomes. La suite finale de vingt-six tests PHPUnit a réussi indépendamment sur SQLite et MySQL, sans modification humaine du code métier.
+
+Les validations HTTP ont été réalisées via le kernel Laravel. Elles ne constituent pas une validation d'un serveur HTTP externe ni une certification exhaustive de la sécurité de la toolchain.
+
+Les prochaines étapes de la V0.4 concernent la composition des profils techniques et la réalisation d'une application fullstack Laravel + React.
+
+Le durcissement complémentaire des diagnostics, des preuves JUnit et des garanties d'isolation est reporté à la V0.8.
 
 ## V0.5 — Validation visuelle et qualité web
 

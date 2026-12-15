@@ -94,20 +94,20 @@ Les nouveaux `project-run` activent la validation finale intégrée. Un projet e
 
 Les options suivantes sont celles réellement exposées par `python -m devloop --help`. Les commandes consultatives ne lancent ni agent, ni test, ni mutation Git.
 
-| Groupe | Commande | Options principales |
-|---|---|---|
-| Diagnostic | `smoke-test --project PATH` | `--timeout`, `--model` ; invocation Codex réelle lecture seule. |
-| Diagnostic | `smoke-test-json --project PATH` | `--timeout`, `--model` ; vérifie une réponse JSON. |
-| Agent unitaire | `develop --project PATH --task PATH` | `--timeout`, `--model`. |
-| Agent unitaire | `review --project PATH --task PATH` | `--developer-report`, `--base-ref`, `--timeout`, `--test-preset`, `--test-timeout`, `--allow-local-test-execution`, `--model`. |
-| Workflow V0.2 | `run` | `--profile`, `--config`, `--project`, `--task`, `--mode develop\|repair`, `--workspace direct\|worktree`, `--checkpoint`/`--no-checkpoint`, preset/backend, limites Docker, autorisations, budgets, modèles, efforts et `--verbose`. |
-| Workflow V0.2 | `resume WORKFLOW_ID` | Autorisation locale ou Docker, plafonds cumulés `--max-agent-calls`, `--max-input-tokens`, `--max-output-tokens`, `--verbose`. |
-| Consultation V0.2 | `list`, `status WORKFLOW_ID`, `report WORKFLOW_ID` | `list` accepte `--status` et `--project` ; `report` accepte `--json`. |
-| Profils | `projects list\|show\|validate` | `--config PATH` avant la sous-commande ; `show` et `validate` prennent un nom. |
-| Planification | `plan --project PATH --spec PATH` | `--planner-model`, `--planner-effort`, `--timeout`, `--verbose`. |
-| Plans | `plans list\|show\|validate\|generate-tasks\|tasks` | Les sous-commandes sauf `list` prennent `PLAN_ID`. |
-| Projet V0.3 | `project-run --plan PLAN_ID --project PATH` | Preset, backend local/Docker, image Docker, autorisations, `--max-corrections`, timeouts, budgets et `--verbose`. |
-| Project Runs | `project-runs list\|show\|status\|resume\|validate\|review` | `resume` exige une autorisation test et accepte les hausses de budgets ; `validate` exige l’autorisation du backend ; `review` ajoute `--model`, `--effort`, `--timeout`, `--verbose`. |
+| Groupe            | Commande                                                    | Options principales                                                                                                                                                                                                                  |
+| ----------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Diagnostic        | `smoke-test --project PATH`                                 | `--timeout`, `--model` ; invocation Codex réelle lecture seule.                                                                                                                                                                      |
+| Diagnostic        | `smoke-test-json --project PATH`                            | `--timeout`, `--model` ; vérifie une réponse JSON.                                                                                                                                                                                   |
+| Agent unitaire    | `develop --project PATH --task PATH`                        | `--timeout`, `--model`.                                                                                                                                                                                                              |
+| Agent unitaire    | `review --project PATH --task PATH`                         | `--developer-report`, `--base-ref`, `--timeout`, `--test-preset`, `--test-timeout`, `--allow-local-test-execution`, `--model`.                                                                                                       |
+| Workflow V0.2     | `run`                                                       | `--profile`, `--config`, `--project`, `--task`, `--mode develop\|repair`, `--workspace direct\|worktree`, `--checkpoint`/`--no-checkpoint`, preset/backend, limites Docker, autorisations, budgets, modèles, efforts et `--verbose`. |
+| Workflow V0.2     | `resume WORKFLOW_ID`                                        | Autorisation locale ou Docker, plafonds cumulés `--max-agent-calls`, `--max-input-tokens`, `--max-output-tokens`, `--verbose`.                                                                                                       |
+| Consultation V0.2 | `list`, `status WORKFLOW_ID`, `report WORKFLOW_ID`          | `list` accepte `--status` et `--project` ; `report` accepte `--json`.                                                                                                                                                                |
+| Profils           | `projects list\|show\|validate`                             | `--config PATH` avant la sous-commande ; `show` et `validate` prennent un nom.                                                                                                                                                       |
+| Planification     | `plan --project PATH --spec PATH`                           | `--planner-model`, `--planner-effort`, `--timeout`, `--verbose`.                                                                                                                                                                     |
+| Plans             | `plans list\|show\|validate\|generate-tasks\|tasks`         | Les sous-commandes sauf `list` prennent `PLAN_ID`.                                                                                                                                                                                   |
+| Projet V0.3       | `project-run --plan PLAN_ID --project PATH`                 | Preset, backend local/Docker, image Docker, autorisations, `--max-corrections`, timeouts, budgets et `--verbose`.                                                                                                                    |
+| Project Runs      | `project-runs list\|show\|status\|resume\|validate\|review` | `resume` exige une autorisation test et accepte les hausses de budgets ; `validate` exige l’autorisation du backend ; `review` ajoute `--model`, `--effort`, `--timeout`, `--verbose`.                                               |
 
 ```powershell
 python -m devloop project-runs list
@@ -158,7 +158,47 @@ $env:DEVLOOP_MYSQL_84_IMAGE = "mysql:8.4"
 python -m unittest tests.test_laravel_phpunit_docker_integration -v
 ```
 
-Le lanceur prépare une base SQLite neuve ou une session MySQL DevLoop, vérifie la connexion effective, génère une clé de test temporaire et impose sa configuration PHPUnit. Les tests HTTP Laravel s'exécutent dans le kernel, sans serveur HTTP externe. La fixture applicative REST et ses scénarios Docker restent opt-in : ils ne sont pas déclarés validés tant que cette campagne indépendante n'a pas été exécutée. Le lanceur ne démontre pas une isolation absolue face à du code Laravel hostile ; les diagnostics et le JUnit sont bornés et expurgés.
+Le lanceur prépare une base SQLite neuve ou une session MySQL DevLoop, vérifie la connexion effective, génère une clé de test temporaire et impose sa configuration PHPUnit. Les tests HTTP Laravel s'exécutent dans le kernel, sans serveur HTTP externe. La campagne indépendante du jalon 4.4.5 a validé les cinq scénarios d'intégration applicative Docker ainsi que les trois intégrations historiques de la toolchain et des capacités PDO SQLite/MySQL. Ces intégrations restent opt-in. Le lanceur ne démontre pas une isolation absolue face à du code Laravel hostile ; les diagnostics et le JUnit sont bornés et expurgés.
+
+### Expérimentation autonome Laravel — 4.4.6
+
+Le 15 décembre 2026, DevLoop a réalisé avec succès une première application Laravel autonome, TaskFlow API, à partir d'un squelette technique préparé et d'un cahier des charges.
+
+L'application comporte deux entités relationnelles, onze endpoints REST, des migrations, des modèles Eloquent, des FormRequests, des API Resources, des factories, des seeders et une documentation.
+
+| Indicateur                                        | Résultat                 |
+| ------------------------------------------------- | ------------------------ |
+| Tâches initiales                                  | 4/4 réussies             |
+| Exigences approuvées par le Global Reviewer       | 15/15                    |
+| Durée du développement autonome                   | 19 min 28 s              |
+| Appels agents du développement                    | 11                       |
+| Corrections automatiques pendant le développement | 1                        |
+| Tests initiaux SQLite                             | 18/18                    |
+| Tests initiaux MySQL                              | 18/18                    |
+| Tâche corrective complémentaire                   | Réussie en une itération |
+| Durée de la tâche corrective                      | 4 min 51 s               |
+| Appels agents de la tâche corrective              | 2                        |
+| Tests finaux SQLite                               | 26/26                    |
+| Tests finaux MySQL                                | 26/26                    |
+| Appels agents totaux, planification incluse       | 14                       |
+| Checkpoints Git autonomes                         | 5                        |
+| Modifications humaines du code métier             | 0                        |
+
+La recette indépendante a identifié trois cas limites fonctionnels dans la livraison initiale. Une tâche corrective distincte a permis de traiter ces anomalies et d'ajouter huit tests de non-régression, sans modifier les dix-huit tests existants.
+
+Les validations indépendantes ont confirmé la compatibilité SQLite/MySQL, la préservation des dépendances Composer, l'intégrité des projets et le nettoyage des ressources Docker. Les cinq checkpoints ont ensuite été intégrés dans la branche principale du Playground par fast-forward.
+
+Références de l'expérimentation :
+
+- Plan : `plan-20261215T165027.016715Z-759c1e12`
+- Project run : `project-20261215T171952.767298Z-6a7eac3b`
+- Workflow correctif : `workflow-20261215T175212.336412Z-9caa4b1a`
+- Checkpoint initial : `da49b69`
+- Checkpoint final : `3fa0698`
+
+Cette expérimentation démontre le développement et la maintenance autonomes d'une API Laravel dans le cadre du profil technique supporté. Elle ne démontre pas l'installation autonome de Laravel depuis un dossier vide, le fonctionnement d'un serveur HTTP externe, une conformité fonctionnelle exhaustive ou une isolation absolue face à du code hostile.
+
+Les limites résiduelles concernant les diagnostics, la cohérence approfondie des preuves JUnit et les preuves de fraîcheur des données entre validations sont reportées à la stabilisation V0.8.
 
 Le contrat transversal SQLite est disponible pour les futurs profils : DevLoop crée une base neuve dans un répertoire temporaire contrôlé, force les clés étrangères et exécute une fixture fixe de création, lecture, mise à jour, contraintes, relation, transaction/rollback, suppression, persistance fichier et `integrity_check`. Une base mémoire est possible pour les contrôles sans persistance. Aucune base fournie par un projet n’est ouverte et aucun SQL du projet n’est exécuté.
 
@@ -242,10 +282,10 @@ Le contexte partagé est un JSON versionné conservé hors du dépôt cible. Il 
 
 ## Limites actuelles
 
-- Les profils disponibles sont `python-unittest` et `web-static`; ce dernier reste limité aux contrôles statiques HTML/CSS/JavaScript, sans navigateur ni dépendances applicatives.
+- Les profils disponibles sont `python-unittest`, `web-static`, `react-vite` et `laravel-api`. Le profil `web-static` reste limité aux contrôles statiques HTML/CSS/JavaScript, sans navigateur ni dépendances applicatives.
 - `react-vite` compile uniquement en Docker avec une toolchain explicitement préparée ; TypeScript, Next.js, scripts npm applicatifs, navigateur, rendu et interactions React restent hors périmètre.
 - `laravel-api` est Docker-only : il exécute PHPUnit dans un workspace temporaire et produit une preuve JUnit stricte. Les tests Laravel peuvent employer leurs mécanismes de migration éphémères, mais DevLoop ne lance ni installation Composer, ni script projet, ni serveur HTTP.
-- SQLite et MySQL fournissent des capacités SQL isolées et transversales. MySQL dépend d’images locales explicitement préparées et d’un administrateur Docker de confiance ; validation complète d’API REST en conditions réelles et expérimentation autonome restent à confirmer.
+- SQLite et MySQL fournissent des capacités SQL isolées et transversales. MySQL dépend d'images locales explicitement préparées et d'un administrateur Docker de confiance. L'expérimentation autonome Laravel du jalon 4.4.6 a utilisé SQLite, puis les validations applicatives indépendantes ont réussi sur SQLite et MySQL. La validation HTTP via un serveur externe et l'orchestration fullstack restent hors du périmètre actuellement validé.
 - Aucun parallélisme de tâches, dashboard, hébergement cloud ou support multi-fournisseurs IA n’est disponible.
 - La validation déterministe couvre structure, intégrité et tests ; la validation sémantique dépend du Global Reviewer et de ses preuves explicites.
 - Les reprises refusent volontairement les situations ambiguës plutôt que de rejouer un agent ou un checkpoint.
