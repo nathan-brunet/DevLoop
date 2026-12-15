@@ -144,7 +144,7 @@ def _diagnostic_lines(content: str) -> tuple[str, bool]:
 
 
 def _web_static_diagnostic(content: str) -> tuple[str, bool]:
-    """Expose failed, DevLoop-produced web controls as bounded untrusted data."""
+    """Expose failed DevLoop controls and compiler excerpts as untrusted data."""
     try:
         payload = json.loads(content)
     except json.JSONDecodeError:
@@ -153,9 +153,16 @@ def _web_static_diagnostic(content: str) -> tuple[str, bool]:
     if not isinstance(failures, list):
         return _diagnostic_lines(content)
     lines: list[str] = []
+    prefix = "Contrôle React" if payload.get("format") == "react-vite-build-v1" else "Contrôle web"
     for item in failures:
         if isinstance(item, dict) and isinstance(item.get("file"), str) and isinstance(item.get("message"), str):
-            lines.append(_sanitize_diagnostic_line(f"Contrôle web {item['file']}: {item['message']}"))
+            lines.append(_sanitize_diagnostic_line(f"{prefix} {item['file']}: {item['message']}"))
+    if payload.get("format") == "react-vite-build-v1":
+        for key, label in (("compiler_stderr_excerpt", "stderr compilateur"),
+                           ("compiler_stdout_excerpt", "stdout compilateur")):
+            excerpt = payload.get(key)
+            if isinstance(excerpt, str) and excerpt.strip():
+                lines.append(_sanitize_diagnostic_line(f"{label}: {excerpt}"))
     rendered = "\n".join(lines)
     return rendered, len(rendered) < len(content)
 

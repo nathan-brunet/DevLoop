@@ -37,7 +37,7 @@ class ReactViteDockerIntegrationTests(unittest.TestCase):
         (self.project / "src" / "index.css").write_text('@import "tailwindcss";', encoding="utf-8")
         (self.project / "src" / "main.jsx").write_text(
             "import React from 'react'; import { createRoot } from 'react-dom/client'; import './index.css'; "
-            "createRoot(document.getElementById('root')).render(<main className=\"p-2\">OK</main>);", encoding="utf-8")
+            "createRoot(document.getElementById('root')).render(<main className=\"p-2 sm:px-6 hover:bg-rose-50 bg-slate-950/40 placeholder:text-slate-400 last:border-b-0\">OK</main>);", encoding="utf-8")
         subprocess.run(["git", "init", str(self.project)], check=True, capture_output=True)
 
     def _run(self):
@@ -72,7 +72,10 @@ class ReactViteDockerIntegrationTests(unittest.TestCase):
         self.assertEqual(report.cleanup, "removed")
         self.assertFalse((self.project / "SHOULD_NOT_EXIST").exists())
         proof = json.loads(report.stdout_log.read_text(encoding="utf-8"))
-        self.assertIn("p-2", proof.get("tailwind_classes", []), proof)
+        self.assertTrue({"p-2", "sm:px-6", "hover:bg-rose-50", "bg-slate-950/40"}
+                        .issubset(set(proof.get("tailwind_classes", []))), proof)
+        self.assertTrue({"sm:px-6", "hover:bg-rose-50", "bg-slate-950/40"}
+                        .issubset(set(proof.get("tailwind_selectors_observed", []))), proof)
 
     def test_rejects_a_real_jsx_syntax_error(self) -> None:
         (self.project / "src" / "main.jsx").write_text("const = ;", encoding="utf-8")

@@ -89,6 +89,10 @@ _VERSION = re.compile(r"^[~^]?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
 _LOCKED_VERSION = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$")
 _SCRIPT = re.compile(r"<script\b[^>]*\bsrc\s*=\s*([\"'])(.*?)\1", re.IGNORECASE)
 _DANGEROUS_SPECIFIER = re.compile(r"^(?:file:|link:|git\+|git:|github:|https?:|ssh:|npm:|workspace:)", re.IGNORECASE)
+_SENSITIVE_DIAGNOSTIC = re.compile(
+    r"(?i)\b(?:api[_-]?key|authorization|password|secret|token)\b\s*[:=]\s*(?:bearer\s+)?[^\s,;]+"
+)
+MAX_COMPILER_DIAGNOSTIC_CHARS = 2_000
 
 
 class ReactVitePreflightValidator:
@@ -327,7 +331,8 @@ class ReactViteBuilder:
         preflight = ReactVitePreflightValidator().validate(project, trusted_lock=trusted_lock,
                                                             trusted_vite_config=trusted_vite_config)
         if not preflight.valid:
-            return ReactViteBuildExecution(1, _build_proof(preflight, trusted_lock, (), "", ""), "")
+            return ReactViteBuildExecution(1, _build_proof(preflight, trusted_lock, (), compiler_exit_code=None,
+                                                            compiler_stdout="", compiler_stderr=""), "")
         with tempfile.TemporaryDirectory(prefix="devloop-react-vite-") as directory:
             build_root = Path(directory) / "project"
             shutil.copytree(project, build_root, ignore=shutil.ignore_patterns("node_modules", "dist", ".git"))
@@ -341,13 +346,19 @@ class ReactViteBuilder:
                                            errors="replace", capture_output=True, timeout=timeout_seconds, check=False,
                                            shell=False, env=environment)
             except subprocess.TimeoutExpired as exc:
-                return ReactViteBuildExecution(1, _build_proof(preflight, trusted_lock, (), "", "timeout"), _as_text(exc.stderr))
+                return ReactViteBuildExecution(1, _build_proof(preflight, trusted_lock, (), compiler_exit_code=None,
+                                                                compiler_stdout=_as_text(exc.stdout),
+                                                                compiler_stderr="timeout"), _as_text(exc.stderr))
             artifacts = _compiled_artifacts(build_root / "dist")
             tailwind_classes = _tailwind_classes(project)
-            tailwind_ok = _tailwind_classes_are_emitted(build_root / "dist", tailwind_classes)
-            proof = _build_proof(preflight, trusted_lock, artifacts, completed.stdout or "", completed.stderr or "",
-                                 succeeded=completed.returncode == 0 and tailwind_ok, tailwind_classes=tailwind_classes)
-            return ReactViteBuildExecution(0 if completed.returncode == 0 and artifacts and tailwind_ok else 1, proof,
+            tailwind_ok, tailwind_message, observed_selectors = _tailwind_css_evidence(
+                build_root / "dist", tailwind_classes)
+            proof = _build_proof(preflight, trusted_lock, artifacts, compiler_exit_code=completed.returncode,
+                                 compiler_stdout=completed.stdout or "", compiler_stderr=completed.stderr or "",
+                                 tailwind_classes=tailwind_classes, tailwind_ok=tailwind_ok,
+                                 tailwind_message=tailwind_message, observed_selectors=observed_selectors)
+            succeeded = completed.returncode == 0 and bool(artifacts) and tailwind_ok
+            return ReactViteBuildExecution(0 if succeeded else 1, proof,
                                            completed.stderr or "")
 
 
@@ -469,37 +480,60 @@ def _compiled_artifacts(directory: Path) -> tuple[tuple[str, str, int], ...]:
     return tuple(values) if _compiled_index_references_exist(directory / "index.html", names) else ()
 
 
-def _build_proof(preflight: ReactVitePreflight, trusted_lock: Path, artifacts: tuple[tuple[str, str, int], ...], stdout: str, stderr: str,
-                 *, succeeded: bool = False, tailwind_classes: tuple[str, ...] = ()) -> str:
+def _build_proof(preflight: ReactVitePreflight, trusted_lock: Path, artifacts: tuple[tuple[str, str, int], ...], *,
+                 compiler_exit_code: int | None, compiler_stdout: str, compiler_stderr: str,
+                 tailwind_classes: tuple[str, ...] = (), tailwind_ok: bool = False,
+                 tailwind_message: str | None = None, observed_selectors: tuple[str, ...] = ()) -> str:
     lock = preflight.project / "package-lock.json"
     lock_sha = _safe_sha256(lock, preflight.project)
     toolchain_lock_sha = _safe_sha256(trusted_lock, trusted_lock.parent)
     passed = ["preflight:react-vite"] if preflight.valid else []
     failed: list[dict[str, str]] = [{"file": "preflight", "message": error} for error in preflight.errors]
-    if preflight.valid and not succeeded:
-        failed.append({"file": "vite", "message": "Compilation Vite échouée."})
-    if preflight.valid and succeeded and not artifacts:
-        failed.append({"file": "dist", "message": "Artefacts compilés HTML, JavaScript et CSS absents."})
-    if preflight.valid and succeeded and artifacts:
-        passed.extend(("vite:build", "artifacts:index-html-js-css"))
+    if preflight.valid and compiler_exit_code == 0:
+        passed.append("vite:build")
+    elif preflight.valid:
+        failed.append({"file": "vite", "message": _compiler_failure_message(compiler_exit_code, compiler_stdout, compiler_stderr)})
+    if preflight.valid and compiler_exit_code == 0 and artifacts:
+        passed.append("artifacts:index-html-js-css")
+    elif preflight.valid and compiler_exit_code == 0:
+        failed.append({"file": "artifacts", "message": "Validation post-compilation : artefacts HTML, JavaScript ou CSS absents ou incohérents."})
+    if preflight.valid and compiler_exit_code == 0 and artifacts and tailwind_ok:
+        passed.append("tailwind:css-generated")
+    elif preflight.valid and compiler_exit_code == 0 and artifacts:
+        failed.append({"file": "tailwind", "message": tailwind_message or "Validation post-compilation : CSS Tailwind non établi."})
     controls = len(passed) + len(failed)
     payload = {
         "format": REACT_VITE_BUILD_EVIDENCE,
         "toolchain_contract": REACT_VITE_TOOLCHAIN_CONTRACT,
         "toolchain_lock_sha256": toolchain_lock_sha,
         "project_lock_sha256": lock_sha,
-        "compiler_exit_code": 0 if succeeded else 1,
+        "compiler_exit_code": compiler_exit_code,
         "inspected_files": list(preflight.inspected_files),
         "controls_executed": controls,
         "controls_passed": passed,
         "controls_failed": failed,
         "artifacts": [{"path": name, "sha256": digest, "size": size} for name, digest, size in artifacts],
         "tailwind_classes": list(tailwind_classes),
-        "compiler_stdout_present": bool(stdout),
-        "compiler_stderr_present": bool(stderr),
+        "tailwind_selectors_observed": list(observed_selectors),
+        "compiler_stdout_present": bool(compiler_stdout),
+        "compiler_stderr_present": bool(compiler_stderr),
+        "compiler_stdout_excerpt": _compiler_excerpt(compiler_stdout),
+        "compiler_stderr_excerpt": _compiler_excerpt(compiler_stderr),
         "limitations": ["Compilation sans navigateur : ni rendu, ni interaction React ne sont testés."],
     }
     return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+
+def _compiler_failure_message(exit_code: int | None, stdout: str, stderr: str) -> str:
+    detail = _compiler_excerpt(stderr or stdout)
+    suffix = f" Extrait compilateur : {detail}" if detail else " Sortie compilateur indisponible."
+    return f"Compilation Vite échouée (code de retour réel : {exit_code!r}).{suffix}"
+
+
+def _compiler_excerpt(value: str) -> str:
+    clean = "".join(character if character == "\t" or ord(character) >= 32 else " " for character in value)
+    clean = _SENSITIVE_DIAGNOSTIC.sub("[REDACTED]", clean).strip()
+    return clean[-MAX_COMPILER_DIAGNOSTIC_CHARS:]
 
 
 def _safe_sha256(path: Path, root: Path) -> str:
@@ -544,12 +578,31 @@ def _tailwind_classes(project: Path) -> tuple[str, ...]:
     return tuple(sorted(values))
 
 
-def _tailwind_classes_are_emitted(directory: Path, classes: tuple[str, ...]) -> bool:
-    if not classes:
-        return True
+def _tailwind_css_evidence(directory: Path, classes: tuple[str, ...]) -> tuple[bool, str | None, tuple[str, ...]]:
+    """Establish Tailwind CSS generation without treating every class as a rule.
+
+    Tailwind variants and arbitrary values are escaped or folded into shared
+    declarations.  Their absence as a standalone selector is therefore
+    observation only, never a compilation failure.
+    """
     try:
-        css = "\n".join(path.read_text(encoding="utf-8") for path in directory.rglob("*.css")
-                        if path.is_file() and not _unsafe_path(path, directory))
+        css_files = [path for path in directory.rglob("*.css")
+                     if path.is_file() and not _unsafe_path(path, directory)]
+        css = "\n".join(path.read_text(encoding="utf-8") for path in css_files)
     except (OSError, UnicodeDecodeError):
-        return False
-    return all(f".{name}" in css for name in classes)
+        return False, "Validation post-compilation : CSS compilé illisible.", ()
+    if not css.strip():
+        return False, "Validation post-compilation : aucun CSS compilé non vide.", ()
+    # Tailwind 4 emits layer/custom-property markers in compiled output.  This
+    # verifies the pipeline, while the artifact hash preserves exact evidence.
+    if not any(marker in css for marker in ("--tw-", "@layer", "@property")):
+        return False, "Validation post-compilation : les marqueurs CSS Tailwind attendus sont absents.", ()
+    observed = tuple(sorted(name for name in classes if _tailwind_selector_present(css, name)))
+    return True, None, observed
+
+
+def _tailwind_selector_present(css: str, class_name: str) -> bool:
+    """Recognise Tailwind's escaped selector spelling for audit evidence."""
+    escaped = "".join(f"\\{character}" if character in ":/[]%().,#" else character
+                      for character in class_name)
+    return f".{escaped}" in css

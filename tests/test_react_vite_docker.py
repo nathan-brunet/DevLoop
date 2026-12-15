@@ -9,9 +9,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from devloop.docker_runner import DockerExecution, DockerOptions, DockerRunner
-from devloop.react_vite import REACT_VITE_BUILD_COMMAND, _compiled_artifacts
+from devloop.react_vite import (REACT_VITE_BUILD_COMMAND, REACT_VITE_TOOLCHAIN_CONTRACT, ReactVitePreflight,
+                                _build_proof, _compiled_artifacts, _tailwind_css_evidence,
+                                _tailwind_selector_present)
 from devloop.technical_profiles import TECHNICAL_PROFILES
-from devloop.test_runner import TestRunner, TestStatus, evidence_has_effective_validation
+from devloop.test_runner import (TestReport, TestRunPaths, TestRunner, TestStatus, evidence_has_effective_validation,
+                                 failure_diagnostic, project_fingerprint)
 from devloop.validation_evidence import ReactViteBuildResultInterpreter
 
 
@@ -20,8 +23,8 @@ def _proof(*, failed: bool = False) -> str:
         "format": "react-vite-build-v1", "toolchain_contract": "devloop-react-vite-toolchain-v1",
         "toolchain_lock_sha256": "a" * 64, "project_lock_sha256": "e" * 64, "compiler_exit_code": 1 if failed else 0,
         "inspected_files": ["index.html", "package.json"],
-        "controls_executed": 2 if failed else 3,
-        "controls_passed": [] if failed else ["preflight:react-vite", "vite:build", "artifacts:index-html-js-css"],
+        "controls_executed": 2 if failed else 4,
+        "controls_passed": [] if failed else ["preflight:react-vite", "vite:build", "artifacts:index-html-js-css", "tailwind:css-generated"],
         "controls_failed": [{"file": "vite", "message": "Syntax error"}] if failed else [],
         "artifacts": [] if failed else [{"path": "index.html", "sha256": "b" * 64, "size": 10},
                                             {"path": "assets/app.js", "sha256": "c" * 64, "size": 10},
@@ -131,6 +134,41 @@ class ReactViteDockerTests(unittest.TestCase):
                 self.assertEqual(_compiled_artifacts(output), ())
         else:
             self.assertEqual(_compiled_artifacts(output), ())
+
+    def test_tailwind_variants_are_observed_without_requiring_every_class_rule(self) -> None:
+        css = ":root{--tw-ring-color:currentColor}.sm\\:px-6{padding-inline:1.5rem}.hover\\:bg-rose-50:hover{color:red}.bg-slate-950\\/40{color:#000}"
+        self.assertTrue(_tailwind_selector_present(css, "sm:px-6"))
+        self.assertTrue(_tailwind_selector_present(css, "hover:bg-rose-50"))
+        self.assertTrue(_tailwind_selector_present(css, "bg-slate-950/40"))
+        output = self.root / "tailwind-output"; output.mkdir()
+        (output / "bundle.css").write_text(css, encoding="utf-8")
+        ok, message, observed = _tailwind_css_evidence(output, ("sm:px-6", "hover:bg-rose-50", "placeholder:text-slate-400"))
+        self.assertTrue(ok, message)
+        self.assertIn("sm:px-6", observed)
+        self.assertNotIn("placeholder:text-slate-400", observed)
+
+    def test_post_compilation_failure_and_stdout_only_diagnostic_remain_explicit(self) -> None:
+        preflight = ReactVitePreflight(REACT_VITE_TOOLCHAIN_CONTRACT, self.project, (), (), ())
+        proof = json.loads(_build_proof(
+            preflight, self.project / "package-lock.json",
+            (("index.html", "a" * 64, 1), ("assets/app.js", "b" * 64, 1), ("assets/app.css", "c" * 64, 1)),
+            compiler_exit_code=0, compiler_stdout="Vite build output", compiler_stderr="",
+            tailwind_ok=False, tailwind_message="Validation post-compilation : marqueurs CSS Tailwind absents."))
+        self.assertEqual(proof["compiler_exit_code"], 0)
+        self.assertEqual(proof["controls_failed"][0]["file"], "tailwind")
+        self.assertFalse(ReactViteBuildResultInterpreter().interpret(1, json.dumps(proof), "").succeeded)
+        run_dir = self.root / "react-diagnostic"; run_dir.mkdir()
+        paths = TestRunPaths(run_dir, run_dir / "stdout.log", run_dir / "stderr.log", run_dir / "report.json")
+        paths.stdout_log.write_text(json.dumps(proof), encoding="utf-8")
+        paths.stderr_log.write_text("", encoding="utf-8")
+        fingerprint = project_fingerprint(self.project)
+        report = TestReport(TestStatus.FAILED, ("docker",), 1, 1.0, None, paths.stdout_log, paths.stderr_log,
+                            "post-compilation", run_dir.name, fingerprint, paths, technical_profile="react-vite",
+                            evidence_kind="react-vite-build-v1", controls_executed=4)
+        diagnostic = failure_diagnostic(report, expected_fingerprint=fingerprint)
+        self.assertIn("marqueurs CSS Tailwind absents", diagnostic)
+        self.assertIn("Vite build output", diagnostic)
+        self.assertIn("données non fiables", diagnostic)
 
 
 if __name__ == "__main__":

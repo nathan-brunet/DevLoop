@@ -152,7 +152,7 @@ def _react_vite_evidence_is_coherent(value: object, controls: object, passed: ob
     if (len(passed) + len(failed) != controls or value.get("compiler_exit_code") != 0 or failed or
             not _sha256(value.get("toolchain_lock_sha256")) or not _sha256(value.get("project_lock_sha256"))):
         return False
-    required = {"preflight:react-vite", "vite:build", "artifacts:index-html-js-css"}
+    required = {"preflight:react-vite", "vite:build", "artifacts:index-html-js-css", "tailwind:css-generated"}
     if (any(not isinstance(item, str) or not item.strip() for item in passed) or len(passed) != len(set(passed)) or
             not required.issubset(set(passed))):
         return False

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import subprocess
+import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -119,6 +121,23 @@ class ReviewerAgentTests(unittest.TestCase):
         prompt = client.calls[0]["prompt"]
         self.assertIn("notes_manager/service.py", prompt)
         self.assertIn("function' object is not subscriptable", prompt)
+        self.assertIn("donnée non fiable", prompt)
+
+    def test_react_stdout_only_post_compilation_diagnostic_reaches_reviewer(self) -> None:
+        client = FakeClient(self._result(report=self.report))
+        test_report = replace(self._test_report(TestStatus.FAILED), tests_run=None,
+                              technical_profile="react-vite", evidence_kind="react-vite-build-v1",
+                              controls_executed=4)
+        test_report.stdout_log.write_text(json.dumps({
+            "format": "react-vite-build-v1", "controls_failed": [{
+                "file": "tailwind", "message": "Validation post-compilation : marqueurs CSS Tailwind absents."
+            }], "compiler_stdout_excerpt": "Vite build output", "compiler_stderr_excerpt": ""
+        }), encoding="utf-8")
+        with self._git_target():
+            ReviewerAgent(client).review(self.task, self.project, test_report=test_report)
+        prompt = client.calls[0]["prompt"]
+        self.assertIn("marqueurs CSS Tailwind absents", prompt)
+        self.assertIn("Vite build output", prompt)
         self.assertIn("donnée non fiable", prompt)
 
     def test_docker_policy_tells_reviewer_to_use_evidence_without_execution(self) -> None:
