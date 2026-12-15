@@ -46,6 +46,7 @@ COPY --from=dependencies /opt/devloop-laravel-toolchain/vendor ./vendor
 # The DevLoop package is copied outside every future target snapshot.  It is
 # reserved for the deterministic validator introduced by later milestones.
 COPY devloop /opt/devloop/devloop
+COPY docker/laravel-api/laravel_phpunit_runner.php /opt/devloop/laravel_phpunit_runner.php
 
 ENV COMPOSER_HOME=/tmp/composer \
     PATH=/opt/devloop-laravel-toolchain/vendor/bin:/usr/local/bin:/usr/bin:/bin

@@ -10,12 +10,14 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
 from types import MappingProxyType
 from typing import Iterable, Mapping
-from .validation_evidence import (ReactViteBuildResultInterpreter, UnittestResultInterpreter,
+from .validation_evidence import (LaravelPhpunitResultInterpreter, ReactViteBuildResultInterpreter, UnittestResultInterpreter,
                                   ValidationResultInterpreter, WebStaticResultInterpreter)
 from .validation_execution import LocalValidationExecutor
 from .web_static_validator import WebStaticValidator
 from .web_static_validator import WEB_STATIC_VALIDATOR_CONTRACT
 from .react_vite import REACT_VITE_BUILD_EVIDENCE, REACT_VITE_TOOLCHAIN_CONTRACT
+from .laravel import (LARAVEL_API_EVIDENCE, LARAVEL_API_IMAGE_CONTRACT_LABEL,
+                      LARAVEL_API_PROFILE_IDENTIFIER, LARAVEL_API_TOOLCHAIN_CONTRACT)
 
 
 def _is_safe_project_relative_path(value: str) -> bool:
@@ -80,9 +82,11 @@ class TechnicalProfile:
         validation = ("tests automatisés avec un compteur strictement positif"
                       if self.automated_tests else "contrôles déterministes sans compteur de tests inventé")
         roots = ", ".join(self.protected_test_roots) or "aucune racine de test protégée"
+        requirements = "; ".join(self.environment_requirements)
         return (f"Profil technique DevLoop : {self.identifier} ; technologie : {self.technology} ; "
                 f"preuve attendue : {self.evidence_kind} ({validation}) ; "
-                f"commande réservée au moteur : `{command}` ; racines protégées : {roots}.")
+                f"commande réservée au moteur : `{command}` ; prérequis : {requirements} ; "
+                f"racines protégées : {roots}.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,4 +167,26 @@ REACT_VITE_PROFILE = TechnicalProfile(
     container_tmpfs="/tmp:rw,noexec,nosuid,size=256m",
 )
 
-TECHNICAL_PROFILES = TechnicalProfileRegistry((PYTHON_UNITTEST_PROFILE, WEB_STATIC_PROFILE, REACT_VITE_PROFILE))
+LARAVEL_API_PROFILE = TechnicalProfile(
+    identifier=LARAVEL_API_PROFILE_IDENTIFIER,
+    technology="PHP/Laravel/API REST JSON",
+    command_template=("<validateur-phpunit-laravel-devloop>",),
+    container_entrypoint="php",
+    container_command=("/opt/devloop/laravel_phpunit_runner.php",),
+    environment_requirements=("image Docker Laravel DevLoop préparée explicitement", "SQLite ou MySQL DevLoop explicite"),
+    backends=frozenset({"docker"}),
+    protected_test_roots=("tests",),
+    snapshot_required_paths=("composer.json", "composer.lock", "artisan", "bootstrap/app.php", "public/index.php",
+                             "app", "routes", "database", "tests"),
+    snapshot_excluded_paths=("vendor", "node_modules", "storage/logs", ".env", ".env.*", "bootstrap/cache"),
+    evidence_kind=LARAVEL_API_EVIDENCE,
+    automated_tests=True,
+    result_interpreter=LaravelPhpunitResultInterpreter(),
+    container_contract=LARAVEL_API_TOOLCHAIN_CONTRACT,
+    container_contract_label=LARAVEL_API_IMAGE_CONTRACT_LABEL,
+    container_contract_environment="DEVLOOP_LARAVEL_API_CONTRACT",
+    container_tmpfs="/tmp:rw,noexec,nosuid,size=512m",
+)
+
+TECHNICAL_PROFILES = TechnicalProfileRegistry((PYTHON_UNITTEST_PROFILE, WEB_STATIC_PROFILE, REACT_VITE_PROFILE,
+                                               LARAVEL_API_PROFILE))

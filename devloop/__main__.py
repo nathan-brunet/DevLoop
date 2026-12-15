@@ -88,6 +88,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--docker-memory")
     run.add_argument("--docker-cpus")
     run.add_argument("--docker-pids-limit", type=int)
+    run.add_argument("--laravel-database-engine", choices=["sqlite","mysql"])
+    run.add_argument("--mysql-image")
     run.add_argument("--allow-docker-test-execution", action="store_true")
     run.add_argument("--allow-local-test-execution", action="store_true")
     run.add_argument("--max-corrections", type=int)
@@ -129,7 +131,7 @@ def build_parser() -> argparse.ArgumentParser:
     plans=subcommands.add_parser("plans",help="inspect persisted plans without launching an agent")
     psub=plans.add_subparsers(dest="plans_command",required=True); psub.add_parser("list"); pshow=psub.add_parser("show"); pshow.add_argument("plan_id"); pvalidate=psub.add_parser("validate"); pvalidate.add_argument("plan_id"); pgenerate=psub.add_parser("generate-tasks"); pgenerate.add_argument("plan_id"); ptasks=psub.add_parser("tasks"); ptasks.add_argument("plan_id")
     project_run=subcommands.add_parser("project-run",help="execute validated plan tasks sequentially in one worktree")
-    project_run.add_argument("--plan",required=True); project_run.add_argument("--project",type=Path,required=True); project_run.add_argument("--test-preset",default=PYTHON_UNITTEST_PROFILE.identifier,choices=TECHNICAL_PROFILES.identifiers()); project_run.add_argument("--test-backend",choices=["local","docker"],default="local"); project_run.add_argument("--docker-image"); project_run.add_argument("--allow-local-test-execution",action="store_true"); project_run.add_argument("--allow-docker-test-execution",action="store_true"); project_run.add_argument("--max-corrections",type=int,default=3); project_run.add_argument("--timeout",type=float,default=600.); project_run.add_argument("--test-timeout",type=float,default=300.); project_run.add_argument("--project-timeout",type=float,default=3600.); project_run.add_argument("--max-agent-calls",type=int); project_run.add_argument("--max-input-tokens",type=int); project_run.add_argument("--max-output-tokens",type=int); project_run.add_argument("--verbose",action="store_true")
+    project_run.add_argument("--plan",required=True); project_run.add_argument("--project",type=Path,required=True); project_run.add_argument("--test-preset",default=PYTHON_UNITTEST_PROFILE.identifier,choices=TECHNICAL_PROFILES.identifiers()); project_run.add_argument("--test-backend",choices=["local","docker"],default="local"); project_run.add_argument("--docker-image"); project_run.add_argument("--laravel-database-engine",choices=["sqlite","mysql"],default="sqlite"); project_run.add_argument("--mysql-image"); project_run.add_argument("--allow-local-test-execution",action="store_true"); project_run.add_argument("--allow-docker-test-execution",action="store_true"); project_run.add_argument("--max-corrections",type=int,default=3); project_run.add_argument("--timeout",type=float,default=600.); project_run.add_argument("--test-timeout",type=float,default=300.); project_run.add_argument("--project-timeout",type=float,default=3600.); project_run.add_argument("--max-agent-calls",type=int); project_run.add_argument("--max-input-tokens",type=int); project_run.add_argument("--max-output-tokens",type=int); project_run.add_argument("--verbose",action="store_true")
     project_runs=subcommands.add_parser("project-runs",help="inspect persisted project runs")
     prsub=project_runs.add_subparsers(dest="project_runs_command",required=True); prsub.add_parser("list"); prshow=prsub.add_parser("show"); prshow.add_argument("run_id")
     prstatus=prsub.add_parser("status",help="inspect a persisted Project Run without launching agents"); prstatus.add_argument("run_id")
@@ -146,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
         def factory(manager,runs): return Orchestrator(DeveloperAgent(CodexClient(event_sink=sink)),ReviewerAgent(CodexClient(event_sink=sink)),TestRunner(),workspace_manager=manager,runs_dir=runs)
         validator=ProjectValidator()
         final_validation=ProjectFinalValidationDependencies(validator,ProjectGlobalReviewer(GlobalReviewerAgent(CodexClient(event_sink=sink)),validator))
-        try: result=ProjectOrchestrator(factory,progress=_progress(args.verbose),final_validation=final_validation).run(ProjectRunConfig(args.plan,args.project,args.test_preset,args.allow_local_test_execution,args.test_backend,args.docker_image,args.allow_docker_test_execution,args.max_corrections,args.timeout,args.test_timeout,args.project_timeout,args.max_agent_calls,args.max_input_tokens,args.max_output_tokens,enable_final_validation=True))
+        try: result=ProjectOrchestrator(factory,progress=_progress(args.verbose),final_validation=final_validation).run(ProjectRunConfig(args.plan,args.project,args.test_preset,args.allow_local_test_execution,args.test_backend,args.docker_image,args.allow_docker_test_execution,args.max_corrections,args.timeout,args.test_timeout,args.project_timeout,args.max_agent_calls,args.max_input_tokens,args.max_output_tokens,enable_final_validation=True,laravel_database_engine=args.laravel_database_engine,mysql_image=args.mysql_image))
         except ValueError as exc: print(f"Exécution projet impossible : {exc}"); return 2
         print(f"Project run : {result.run_id}\nStatut : {result.status}\nTâches réussies : {', '.join(result.completed_tasks) or 'aucune'}\nArtefacts : {result.directory}"); return 0 if result.status=="succeeded" else 1
     if args.command=="project-runs":
@@ -333,6 +335,7 @@ def main(argv: list[str] | None = None) -> int:
                                     developer_effort=values.get("developer_effort"), reviewer_effort=values.get("reviewer_effort"),
                                     mode=values["mode"], workspace_mode=values["workspace"], checkpoint=values["checkpoint"],
                                     max_agent_calls=values.get("max_agent_calls"), max_input_tokens=values.get("max_input_tokens"), max_output_tokens=values.get("max_output_tokens"),
+                                    laravel_database_engine=values["laravel_database_engine"], mysql_image=values.get("mysql_image"),
                                     profile_name=args.profile, profile_source=str(args.config or default_path()) if args.profile else None)
         sink = _verbose_event if args.verbose else None
         orchestrator = Orchestrator(DeveloperAgent(CodexClient(event_sink=sink)), ReviewerAgent(CodexClient(event_sink=sink)), TestRunner(),
@@ -431,13 +434,13 @@ def _load_developer_report(path: Path) -> dict[str, object]:
 
 def _run_values(args: object) -> dict[str, object]:
     if args.profile and args.project: raise ValueError("--profile and --project cannot be combined")
-    base={"mode":"develop","workspace":"direct","checkpoint":False,"test_preset":PYTHON_UNITTEST_PROFILE.identifier,"test_backend":"local","docker_image":None,"docker_memory":"512m","docker_cpus":"1","docker_pids_limit":128,"max_corrections":3,"timeout":600.0,"test_timeout":300.0,"run_timeout":1800.0}
+    base={"mode":"develop","workspace":"direct","checkpoint":False,"test_preset":PYTHON_UNITTEST_PROFILE.identifier,"test_backend":"local","docker_image":None,"docker_memory":"512m","docker_cpus":"1","docker_pids_limit":128,"laravel_database_engine":"sqlite","mysql_image":None,"max_corrections":3,"timeout":600.0,"test_timeout":300.0,"run_timeout":1800.0}
     if args.profile:
         item=profile(args.profile,args.config or default_path()); base.update(item.values); base["project"]=item.project; base["task"]=item.task
     else:
         if not args.project or not args.task: raise ValueError("--project and --task are required without --profile")
         base.update({"project":args.project,"task":args.task})
-    for key in ("task","mode","workspace","checkpoint","test_preset","test_backend","docker_image","docker_memory","docker_cpus","docker_pids_limit","max_corrections","timeout","test_timeout","run_timeout","developer_model","reviewer_model","developer_effort","reviewer_effort","max_agent_calls","max_input_tokens","max_output_tokens"):
+    for key in ("task","mode","workspace","checkpoint","test_preset","test_backend","docker_image","docker_memory","docker_cpus","docker_pids_limit","laravel_database_engine","mysql_image","max_corrections","timeout","test_timeout","run_timeout","developer_model","reviewer_model","developer_effort","reviewer_effort","max_agent_calls","max_input_tokens","max_output_tokens"):
         value=getattr(args,key,None)
         if value is not None:
             base[key]=(base["project"] / value if key=="task" and args.profile and not value.is_absolute() else value)

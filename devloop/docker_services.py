@@ -128,6 +128,10 @@ class MySQLServiceSession:
                   "--memory", self.options.memory, "--cpus", self.options.cpus, "--pids-limit", str(self.options.pids_limit),
                   "--tmpfs", "/tmp:rw,noexec,nosuid,size=32m", "-e", "APP_ENV=testing", "-e", "DB_CONNECTION=mysql",
                   "-e", "DB_HOST=mysql", "-e", "DB_PORT=3306", "-e", "DB_URL=", "-e", "DATABASE_URL="]
+        # The Laravel launcher refuses to run without this image contract.  It
+        # must be passed on the MySQL path as well as by DockerRunner's
+        # single-container SQLite path.
+        prefix.extend(["-e", f"DEVLOOP_LARAVEL_API_CONTRACT={LARAVEL_API_TOOLCHAIN_CONTRACT}"])
         if remove:
             prefix.insert(1, "--rm")
         return tuple(prefix)
@@ -147,6 +151,22 @@ class MySQLServiceSession:
             "php", "/opt/devloop-fixtures/mysql_capability.php",
         )
 
+    def laravel_application_command(self, snapshot: Path) -> tuple[str, ...]:
+        """Return the sole allowed application command for the Laravel runner."""
+        if self._closed:
+            raise DockerServiceError("MySQL service session is closed.")
+        source = Path(snapshot)
+        if (not source.is_absolute() or not source.is_dir() or source.is_symlink() or
+                not source.name.startswith("devloop-docker-")):
+            raise ValueError("Laravel application snapshot is unavailable or unsafe.")
+        values = self.environment.variables
+        return (self._manager.executable,) + self._client_prefix(name=self.client_name, remove=False) + (
+            "--mount", f"type=bind,src={source},dst=/workspace,readonly",
+            "-e", f"DB_DATABASE={values['DB_DATABASE']}", "-e", f"DB_USERNAME={values['DB_USERNAME']}",
+            "-e", f"DB_PASSWORD={values['DB_PASSWORD']}", self.verification.client_image_id,
+            "php", "/opt/devloop/laravel_phpunit_runner.php",
+        )
+
     def run_client(self, fixture: Path | None = None, *, timeout_seconds: float) -> MySQLClientExecution:
         if self._closed:
             raise DockerServiceError("MySQL service session is closed.")
@@ -158,7 +178,20 @@ class MySQLServiceSession:
                                        env={"PATH": os.environ.get("PATH", "")})
         except subprocess.TimeoutExpired:
             raise DockerServiceError("MySQL capability client timed out.") from None
-        return MySQLClientExecution(completed.returncode, _redact(completed.stdout or ""), _redact(completed.stderr or ""))
+        secret = self.environment.variables["DB_PASSWORD"]
+        return MySQLClientExecution(completed.returncode, _redact(completed.stdout or "", secret), _redact(completed.stderr or "", secret))
+
+    def run_laravel_application(self, snapshot: Path, *, timeout_seconds: float) -> MySQLClientExecution:
+        if timeout_seconds <= 0:
+            raise ValueError("Laravel application timeout must be positive.")
+        try:
+            completed = subprocess.run(self.laravel_application_command(snapshot), text=True, encoding="utf-8",
+                                       errors="replace", capture_output=True, check=False, shell=False,
+                                       timeout=timeout_seconds, env={"PATH": os.environ.get("PATH", "")})
+        except subprocess.TimeoutExpired:
+            raise DockerServiceError("Laravel MySQL validation timed out.") from None
+        secret = self.environment.variables["DB_PASSWORD"]
+        return MySQLClientExecution(completed.returncode, _redact(completed.stdout or "", secret), _redact(completed.stderr or "", secret))
 
     def close(self) -> ServiceCleanup:
         if self._cleanup is not None:
@@ -311,7 +344,12 @@ def _not_found(stderr: str | None) -> bool:
     return "no such" in text or "not found" in text
 
 
-def _redact(value: str) -> str:
-    bounded = value[:8192]
+def _redact(value: str, *known_secrets: str) -> str:
+    # Keep an overlap before clipping so a known secret split at the visible
+    # boundary is replaced before any persisted excerpt is formed.
+    bounded = value[:9216]
+    for secret in known_secrets:
+        if secret:
+            bounded = bounded.replace(secret, "[redacted]")
     bounded = re.sub(r"(?i)(password|pwd|mysql_password|db_password)\s*(=|:)?\s*[^\s'\"]+", r"\1=[redacted]", bounded)
-    return "".join(char for char in bounded if char >= " " or char in "\n\t\r")
+    return "".join(char for char in bounded if char >= " " or char in "\n\t\r")[:8192]

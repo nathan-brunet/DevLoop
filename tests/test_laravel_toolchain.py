@@ -83,11 +83,10 @@ class LaravelToolchainTests(unittest.TestCase):
         self.assertIn("--no-scripts --no-plugins", readme)
         self.assertIn("pas une garantie absolue", readme)
 
-    def test_laravel_preset_remains_non_operational(self) -> None:
+    def test_laravel_preset_is_operational_only_in_docker(self) -> None:
         self.assertEqual(LARAVEL_API_COMPOSER_VERSION, "2.11.4")
-        self.assertNotIn(LARAVEL_API_PROFILE_IDENTIFIER, TECHNICAL_PROFILES.identifiers())
-        with self.assertRaisesRegex(ValueError, "unsupported test preset: laravel-api"):
-            TECHNICAL_PROFILES.resolve(LARAVEL_API_PROFILE_IDENTIFIER)
+        profile = TECHNICAL_PROFILES.resolve(LARAVEL_API_PROFILE_IDENTIFIER)
+        self.assertEqual(profile.backends, frozenset({"docker"}))
 
 
 if __name__ == "__main__":

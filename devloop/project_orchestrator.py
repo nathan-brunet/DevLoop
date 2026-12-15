@@ -84,11 +84,17 @@ class ProjectRunConfig:
     max_input_tokens: int | None = None
     max_output_tokens: int | None = None
     enable_final_validation: bool = False
+    laravel_database_engine: str = "sqlite"
+    mysql_image: str | None = None
 
     def __post_init__(self) -> None:
         technical_profile = TECHNICAL_PROFILES.resolve(self.test_preset)
         if self.test_backend not in technical_profile.backends:
             raise ValueError("unsupported test backend")
+        if self.test_preset == "laravel-api" and (self.test_backend != "docker" or not self.docker_image or
+                                                   self.laravel_database_engine not in {"sqlite", "mysql"} or
+                                                   (self.laravel_database_engine == "mysql" and not self.mysql_image)):
+            raise ValueError("laravel-api requires Docker, a Laravel image and an explicit supported database engine")
 
 
 @dataclass(frozen=True, slots=True)
@@ -954,6 +960,7 @@ class ProjectOrchestrator:
         worker.set_progress(lambda message: self._announce(f"tâche {task.stem} : {message}"))
         return worker.run(OrchestratorConfig(project, task, config.test_preset, config.allow_local_test_execution,
             test_backend=config.test_backend, docker_image=config.docker_image,
+            laravel_database_engine=config.laravel_database_engine, mysql_image=config.mysql_image,
             allow_docker_test_execution=config.allow_docker_test_execution, max_corrections=config.max_corrections,
             agent_timeout_seconds=min(config.agent_timeout_seconds, remaining_time),
             test_timeout_seconds=min(config.test_timeout_seconds, remaining_time), run_timeout_seconds=remaining_time,
@@ -975,6 +982,9 @@ class ProjectOrchestrator:
                 raise ValueError("Docker tests require --allow-docker-test-execution")
             from .docker_runner import DockerOptions, DockerRunner
             DockerRunner().verify(DockerOptions(config.docker_image or ""), profile=TECHNICAL_PROFILES.resolve(config.test_preset))
+            if config.test_preset == "laravel-api" and config.laravel_database_engine == "mysql":
+                from .docker_services import DockerServiceManager, MySQLServiceOptions
+                DockerServiceManager().verify(MySQLServiceOptions(config.mysql_image or "", config.docker_image or ""))
         elif config.test_backend == "local":
             if not config.allow_local_test_execution:
                 raise ValueError("local tests require --allow-local-test-execution")
@@ -1175,7 +1185,9 @@ def _resume_config(saved: dict[str, object], allow_local: bool, allow_docker: bo
             test_timeout_seconds=float(saved.get("test_timeout_seconds", 300.0)),
             project_timeout_seconds=float(saved.get("project_timeout_seconds", 3600.0)),
             max_agent_calls=increase("max_agent_calls", calls), max_input_tokens=increase("max_input_tokens", inputs),
-            max_output_tokens=increase("max_output_tokens", outputs), enable_final_validation=enabled)
+            max_output_tokens=increase("max_output_tokens", outputs), enable_final_validation=enabled,
+            laravel_database_engine=str(saved.get("laravel_database_engine", "sqlite")),
+            mysql_image=saved.get("mysql_image") if isinstance(saved.get("mysql_image"), str) else None)
     except (KeyError, TypeError, ValueError) as exc:
         if isinstance(exc, ValueError) and "increase" in str(exc):
             raise

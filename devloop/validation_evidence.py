@@ -167,3 +167,48 @@ def _react_vite_evidence_is_coherent(value: object, controls: object, passed: ob
 
 def _sha256(value: object) -> bool:
     return isinstance(value, str) and len(value) == 64 and all(character in string.hexdigits for character in value)
+
+
+@dataclass(frozen=True, slots=True)
+class LaravelPhpunitResultInterpreter:
+    """Interpret the machine-readable proof emitted by DevLoop's PHP launcher."""
+
+    evidence_kind: str = "laravel-api-phpunit-v1"
+
+    def interpret(self, exit_code: int | None, stdout: str, stderr: str) -> ValidationInterpretation:
+        try:
+            proof = json.loads(stdout)
+        except (TypeError, json.JSONDecodeError):
+            proof = None
+        tests = proof.get("tests") if isinstance(proof, dict) else None
+        controls = proof.get("controls_executed") if isinstance(proof, dict) else None
+        if _laravel_phpunit_proof(proof) and exit_code == 0:
+            return ValidationInterpretation(True, self.evidence_kind, controls, tests)
+        return ValidationInterpretation(False, self.evidence_kind,
+                                        controls if isinstance(controls, int) and not isinstance(controls, bool) else None,
+                                        tests if isinstance(tests, int) and not isinstance(tests, bool) else None,
+                                        "La preuve PHPUnit Laravel est absente, invalide ou en échec.")
+
+
+def _laravel_phpunit_proof(value: object) -> bool:
+    if not isinstance(value, dict) or value.get("format") != "laravel-api-phpunit-v1":
+        return False
+    required = {"preflight:laravel-api", "workspace:prepared", "database:connected", "phpunit:junit"}
+    controls, passed, failed, tests = (value.get("controls_executed"), value.get("controls_passed"),
+                                       value.get("controls_failed"), value.get("tests"))
+    if (not isinstance(controls, int) or isinstance(controls, bool) or controls < len(required) or
+            not isinstance(tests, int) or isinstance(tests, bool) or tests <= 0 or
+            not isinstance(passed, list) or not isinstance(failed, list) or failed or
+            any(not isinstance(item, str) or not item.strip() for item in passed) or
+            len(passed) + len(failed) != controls or len(passed) != len(set(passed)) or
+            not required.issubset(set(passed)) or value.get("phpunit_exit_code") != 0 or
+            value.get("database_engine") not in {"sqlite", "mysql"} or
+            value.get("database_connection_verified") is not True or
+            not isinstance(value.get("junit_report_bytes"), int) or value["junit_report_bytes"] <= 0 or
+            not _sha256(value.get("junit_report_sha256"))):
+        return False
+    for key in ("failures", "errors", "skipped", "incomplete"):
+        item = value.get(key)
+        if not isinstance(item, int) or isinstance(item, bool) or item < 0:
+            return False
+    return value["failures"] == value["errors"] == value["skipped"] == value["incomplete"] == 0

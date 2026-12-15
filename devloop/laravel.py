@@ -9,6 +9,7 @@ complete dependency-graph verification.
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import stat
@@ -24,6 +25,7 @@ LARAVEL_API_TOOLCHAIN_CONTRACT = "devloop-laravel-api-toolchain-v1"
 LARAVEL_API_EVIDENCE = "laravel-api-phpunit-v1"
 LARAVEL_API_COMPOSER_VERSION = "2.11.4"
 LARAVEL_API_IMAGE_CONTRACT_LABEL = "io.devloop.laravel-api-contract"
+LARAVEL_API_TOOLCHAIN_LOCK_SHA256 = "52e60d5bccab58784eb1753ed4ff92c05649d4a34c38672b3f50f723350457d3"
 
 _VERSION = re.compile(r"^(?:v)?(\d+)\.(\d+)(?:\.(\d+))?$")
 _VERSION_CONSTRAINT = re.compile(r"^(\^|~|>=)?\s*(?:v)?(\d+)\.(\d+)(?:\.(\d+))?$")
@@ -95,7 +97,7 @@ class LaravelPreflight:
 class LaravelPreflightValidator:
     """Fail-closed structural validation for a future Laravel API project."""
 
-    def validate(self, project: Path) -> LaravelPreflight:
+    def validate(self, project: Path, *, trusted_lock: Path | None = None) -> LaravelPreflight:
         supplied_root = Path(project)
         root = supplied_root.resolve(strict=False)
         inspected: list[str] = []
@@ -118,6 +120,8 @@ class LaravelPreflightValidator:
             required, required_dev = self._validate_manifest(root, manifest, errors, warnings)
         if lock is not None and manifest is not None:
             self._validate_lock(lock, required, required_dev, errors)
+            if trusted_lock is not None:
+                self._validate_trusted_lock(lock, trusted_lock, errors)
 
         project_kind = "application" if self._safe_optional_file(root, "routes/api.php", inspected, errors) else "skeleton"
         if project_kind == "skeleton":
@@ -126,6 +130,31 @@ class LaravelPreflightValidator:
         warnings.append("Les scripts Composer sont inspectés comme métadonnées et ne sont jamais exécutés implicitement.")
         return LaravelPreflight(LARAVEL_API_TOOLCHAIN_CONTRACT, root, project_kind,
                                 tuple(sorted(set(inspected))), tuple(errors), tuple(warnings))
+
+    def _validate_trusted_lock(self, lock: dict[str, object], trusted_lock: Path, errors: list[str]) -> None:
+        """Require the target's installed graph to match the reviewed DevLoop graph."""
+        try:
+            raw = trusted_lock.read_bytes()
+            trusted = json.loads(raw.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            errors.append(f"Verrou Composer DevLoop indisponible ou invalide : {exc}.")
+            return
+        if hashlib.sha256(raw).hexdigest() != LARAVEL_API_TOOLCHAIN_LOCK_SHA256:
+            errors.append("Empreinte du verrou Composer DevLoop inattendue.")
+            return
+        if not isinstance(trusted, dict):
+            errors.append("Verrou Composer DevLoop invalide.")
+            return
+        fields = ("packages", "packages-dev")
+        if any(not isinstance(lock.get(field), list) or not isinstance(trusted.get(field), list) for field in fields):
+            errors.append("Comparaison du graphe Composer impossible.")
+            return
+        target_graph = {str(item.get("name")): item for field in fields for item in lock[field]
+                        if isinstance(item, dict) and isinstance(item.get("name"), str)}
+        trusted_graph = {str(item.get("name")): item for field in fields for item in trusted[field]
+                         if isinstance(item, dict) and isinstance(item.get("name"), str)}
+        if _canonical_json(target_graph) != _canonical_json(trusted_graph):
+            errors.append("Le graphe Composer verrouillé du projet ne correspond pas à la toolchain DevLoop.")
 
     def _read_json(self, root: Path, relative: str, inspected: list[str], errors: list[str]) -> object | None:
         path = self._safe_file(root, relative, inspected, errors)
@@ -372,6 +401,10 @@ def _allowed_composer_source_url(value: object) -> bool:
         return False
     return (parsed.scheme == "https" and parsed.hostname in _ALLOWED_COMPOSER_SOURCE_HOSTS and
             parsed.username is None and parsed.password is None and port in (None, 443) and bool(parsed.path))
+
+
+def _canonical_json(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def _safe_relative(value: str) -> bool:

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 from .technical_profiles import TECHNICAL_PROFILES
 
-_KEYS={"project","task","mode","workspace","checkpoint","test_preset","test_backend","docker_image","docker_memory","docker_cpus","docker_pids_limit","max_corrections","timeout","test_timeout","run_timeout","developer_model","reviewer_model","developer_effort","reviewer_effort","max_agent_calls","max_input_tokens","max_output_tokens","verbose"}
+_KEYS={"project","task","mode","workspace","checkpoint","test_preset","test_backend","docker_image","docker_memory","docker_cpus","docker_pids_limit","laravel_database_engine","mysql_image","max_corrections","timeout","test_timeout","run_timeout","developer_model","reviewer_model","developer_effort","reviewer_effort","max_agent_calls","max_input_tokens","max_output_tokens","verbose"}
 
 @dataclass(frozen=True, slots=True)
 class ProjectProfile:
@@ -45,7 +45,9 @@ def _validate(name:str,v:dict[str,object])->None:
  except ValueError as exc: raise ValueError(str(exc)) from exc
  if "test_backend" in v and v["test_backend"] not in {"local","docker"}: raise ValueError(f"invalid test_backend for {name}")
  if "test_backend" in v and v["test_backend"] not in technical.backends: raise ValueError(f"invalid test_backend for {name}")
- for key in ("docker_image","docker_memory","docker_cpus"):
+ if "laravel_database_engine" in v and v["laravel_database_engine"] not in {"sqlite","mysql"}: raise ValueError(f"invalid laravel_database_engine for {name}")
+ if v.get("laravel_database_engine")=="mysql" and not isinstance(v.get("mysql_image"),str): raise ValueError(f"mysql_image is required for {name}")
+ for key in ("docker_image","docker_memory","docker_cpus","mysql_image"):
   if key in v and (not isinstance(v[key],str) or not v[key]): raise ValueError(f"{key} must be a non-empty string for {name}")
  if "docker_pids_limit" in v and (not isinstance(v["docker_pids_limit"],int) or isinstance(v["docker_pids_limit"],bool) or v["docker_pids_limit"]<=0): raise ValueError(f"docker_pids_limit must be positive integer for {name}")
  for key in ("checkpoint","verbose"):

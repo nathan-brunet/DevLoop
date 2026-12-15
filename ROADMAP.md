@@ -25,14 +25,14 @@ Planification, tâches déterministes, orchestration multi-tâches, contexte par
 - Profils techniques extensibles et environnements de validation adaptés.
 - HTML, CSS et JavaScript.
 - React et Tailwind CSS : contrat de dépendances, compilation Docker isolée et preuves déterministes disponibles ; TypeScript, navigateur et validation visuelle restent à venir.
-- PHP, Laravel et API REST : le contrat technique préparatoire `laravel-api` couvre PHP 8.4, Laravel 13.x, Composer 2.x et PHPUnit 12.x ; la toolchain Docker et les capacités SQL isolées sont disponibles, mais la validation applicative reste à réaliser.
+- PHP, Laravel et API REST : le preset Docker `laravel-api` couvre PHP 8.4, Laravel 13.x, Composer 2.x, PHPUnit 12.x, une preuve JUnit stricte et des bases SQLite/MySQL éphémères ; les intégrations applicatives réelles restent à valider indépendamment.
 - SQLite et MySQL lorsque nécessaires : sélection explicite du moteur, bases temporaires isolées et aucune connexion implicite à une base utilisateur ou de production. SQLite est disponible par fixture déterministe ; MySQL 8.4 dispose d’une orchestration Docker interne opt-in pour une fixture PDO de confiance.
 - Validation de projets fullstack.
 - Gestion sécurisée des dépendances.
 - Expérimentation réelle Laravel + React.
 - Préservation du support Python existant.
 
-Le découpage Laravel prévu est : 4.4.1 contrat Composer et préflight statique ; 4.4.2 image Docker PHP et dépendances contrôlées (Dockerfile, verrou réel et image validés) ; 4.4.3 SQL/SQLite (contrat transversal, base éphémère et fixture déterministe disponibles) ; 4.4.4 MySQL et orchestration minimale de services Docker (réseau interne, images locales vérifiées et fixture PDO) ; 4.4.5 PHPUnit et tests API REST ; 4.4.6 expérimentation autonome Laravel avec base de données. Les fixtures SQLite/MySQL ne valident encore ni une application, ni ses migrations ; ces étapes ne remplacent pas une vérification cryptographique de la toolchain ni des tests applicatifs.
+Le découpage Laravel prévu est : 4.4.1 contrat Composer et préflight statique ; 4.4.2 image Docker PHP et dépendances contrôlées (Dockerfile, verrou réel et image validés) ; 4.4.3 SQL/SQLite (contrat transversal, base éphémère et fixture déterministe disponibles) ; 4.4.4 MySQL et orchestration minimale de services Docker (réseau interne, images locales vérifiées et fixture PDO) ; 4.4.5 PHPUnit et tests API REST (runner Docker, autoload contrôlé et preuve JUnit implémentés, intégrations réelles à confirmer) ; 4.4.6 expérimentation autonome Laravel avec base de données. Ces étapes ne remplacent pas une vérification cryptographique de la toolchain ; les tests applicatifs réels et l’expérimentation restent des validations indépendantes.
 
 ## V0.5 — Validation visuelle et qualité web
 

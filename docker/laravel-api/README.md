@@ -73,21 +73,29 @@ contre le manifeste et le verrou DevLoop, avec scripts et plugins désactivés :
 docker build --pull=false -f docker/laravel-api/Dockerfile -t devloop-laravel-api:local .
 ```
 
-La future validation copiera un snapshot cible vers un espace temporaire et y
+La validation PHPUnit Laravel copie un snapshot cible vers un espace temporaire et y
 produira son autoload contre `vendor` de confiance : elle ne fera pas de lien
 symbolique de `vendor` vers le projet, afin de préserver la résolution PSR-4
 des classes applicatives. Elle n’exécutera ni script Composer, ni manifest du
 projet cible. Cette stratégie sera implémentée avec le validateur PHPUnit/API
-dans les jalons 4.4.5 et 4.4.6.
+par le lanceur DevLoop. Elle prépare soit un fichier SQLite neuf, soit les
+paramètres de la session MySQL isolée, vérifie la connexion attendue et impose
+une configuration PHPUnit DevLoop : `phpunit.xml` et `.dist` de la cible ne
+sont jamais chargés. Les sorties et le JUnit sont bornés et expurgés ; ce sont
+des preuves d'exécution, pas une garantie contre un code applicatif hostile.
 
 ## Limites actuelles
 
-Cette image prépare uniquement la toolchain. Elle ne rend pas `laravel-api`
-sélectionnable dans DevLoop et ne valide encore ni application Laravel, ni
-migration, ni PHPUnit/API REST. Les fixtures PDO SQLite et MySQL de confiance
-vérifient les capacités SQL de l'image, pas le code d'un projet. La fixture
+Cette image prépare la toolchain et le preset `laravel-api` reste utilisable
+uniquement avec Docker explicite : le runner PHPUnit embarqué crée un workspace
+temporaire, un autoload contrôlé et un rapport JUnit, sans exécuter Composer,
+un script projet ou une configuration PHPUnit fournie par la cible. Les
+fixtures PDO SQLite et MySQL de confiance vérifient les capacités SQL de
+l'image, pas le code d'un projet. La fixture
 MySQL utilise un réseau Docker interne, une base et des identifiants éphémères;
 elle exige une image locale `mysql:8.4` explicitement préparée. Son intégration
 réelle a réussi avec MySQL 8.4.13. Le build d’image
 reste une opération de confiance explicite ; les validations futures
-fonctionneront sans réseau avec snapshots et toolchain en lecture seule.
+fonctionneront sans réseau avec snapshots et toolchain en lecture seule. Les
+intégrations applicatives Laravel/HTTP restent opt-in et doivent être validées
+indépendamment avant la clôture du jalon.

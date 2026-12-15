@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import Mapping
 from .targets import validate_git_target_project
 from .technical_profiles import TECHNICAL_PROFILES
+from .laravel import LARAVEL_API_PROFILE_IDENTIFIER, LaravelPreflightValidator
+from .docker_services import DockerServiceError
 
 
 class TestStatus(StrEnum):
@@ -63,6 +65,7 @@ class TestReport:
     technical_profile: str | None = None
     evidence_kind: str | None = None
     controls_executed: int | None = None
+    database_engine: str | None = None
 
     @property
     def has_effective_validation(self) -> bool:
@@ -91,6 +94,7 @@ class TestReport:
             "technical_profile": self.technical_profile,
             "evidence_kind": self.evidence_kind,
             "controls_executed": self.controls_executed,
+            "database_engine": self.database_engine,
         }
 
 
@@ -121,7 +125,7 @@ def failure_diagnostic(report: TestReport, *, expected_fingerprint: str) -> str:
             sections.append(f"[{label} indisponible]")
             continue
         selected, reduced = (_web_static_diagnostic(content) if label == "stdout" and
-                             report.evidence_kind in {"web-static-controls-v1", "react-vite-build-v1"}
+                             report.evidence_kind in {"web-static-controls-v1", "react-vite-build-v1", "laravel-api-phpunit-v1"}
                              else _diagnostic_lines(content))
         truncated = truncated or reduced
         sections.append(f"[{label}]\n{selected}" if selected else f"[{label} vide]")
@@ -153,13 +157,20 @@ def _web_static_diagnostic(content: str) -> tuple[str, bool]:
     if not isinstance(failures, list):
         return _diagnostic_lines(content)
     lines: list[str] = []
-    prefix = "Contrôle React" if payload.get("format") == "react-vite-build-v1" else "Contrôle web"
+    prefix = ("Contrôle React" if payload.get("format") == "react-vite-build-v1" else
+              "Contrôle Laravel" if payload.get("format") == "laravel-api-phpunit-v1" else "Contrôle web")
     for item in failures:
         if isinstance(item, dict) and isinstance(item.get("file"), str) and isinstance(item.get("message"), str):
             lines.append(_sanitize_diagnostic_line(f"{prefix} {item['file']}: {item['message']}"))
     if payload.get("format") == "react-vite-build-v1":
         for key, label in (("compiler_stderr_excerpt", "stderr compilateur"),
                            ("compiler_stdout_excerpt", "stdout compilateur")):
+            excerpt = payload.get(key)
+            if isinstance(excerpt, str) and excerpt.strip():
+                lines.append(_sanitize_diagnostic_line(f"{label}: {excerpt}"))
+    if payload.get("format") == "laravel-api-phpunit-v1":
+        for key, label in (("phpunit_stderr_excerpt", "stderr PHPUnit"),
+                           ("phpunit_stdout_excerpt", "stdout PHPUnit")):
             excerpt = payload.get(key)
             if isinstance(excerpt, str) and excerpt.strip():
                 lines.append(_sanitize_diagnostic_line(f"{label}: {excerpt}"))
@@ -205,6 +216,8 @@ class TestRunner:
         backend: str = "local",
         docker_options: object | None = None,
         allow_docker_execution: bool = False,
+        laravel_database_engine: str = "sqlite",
+        mysql_image: str | None = None,
     ) -> TestReport:
         project = validate_git_target_project(project_dir, require_clean=False)
         technical_profile = TECHNICAL_PROFILES.resolve(preset)
@@ -218,7 +231,9 @@ class TestRunner:
             return self._report(status, selected_command, exit_code, duration, tests_run, stdout, stderr, message,
                                 run_id, fingerprint, paths, technical_profile=technical_profile.identifier,
                                 evidence_kind=technical_profile.evidence_kind,
-                                controls_executed=details.pop("controls_executed", None), **details)
+                                controls_executed=details.pop("controls_executed", None),
+                                database_engine=(laravel_database_engine if technical_profile.identifier == LARAVEL_API_PROFILE_IDENTIFIER else None),
+                                **details)
         if backend not in technical_profile.backends:
             raise ValueError("unsupported test backend")
         if backend == "docker":
@@ -235,22 +250,58 @@ class TestRunner:
             snapshot_duration = None
             verification = None
             try:
+                if technical_profile.identifier == LARAVEL_API_PROFILE_IDENTIFIER:
+                    if laravel_database_engine not in {"sqlite", "mysql"}:
+                        raise ValueError("Laravel database engine must be sqlite or mysql")
+                    trusted = Path(__file__).resolve().parents[1] / "docker" / "laravel-api" / "toolchain" / "composer.lock"
+                    preflight = LaravelPreflightValidator().validate(project, trusted_lock=trusted)
+                    if not preflight.valid:
+                        raise ValueError("Laravel preflight failed: " + " | ".join(preflight.errors))
                 runner = DockerRunner(); verification = runner.verify(options, profile=technical_profile)
                 snapshot_started = time.monotonic(); snapshot = build_snapshot(
                     project, required_paths=technical_profile.snapshot_required_paths,
                     excluded_paths=technical_profile.snapshot_excluded_paths,
                 )
                 snapshot_duration = time.monotonic() - snapshot_started
-                execution = runner.run(snapshot, options, verification, profile=technical_profile,
-                                       timeout_seconds=timeout_seconds)
+                if technical_profile.identifier == LARAVEL_API_PROFILE_IDENTIFIER and laravel_database_engine == "mysql":
+                    if not mysql_image:
+                        raise ValueError("Laravel MySQL validation requires an explicit local MySQL image")
+                    from .docker_services import DockerServiceManager, MySQLServiceOptions
+                    service = DockerServiceManager().start(MySQLServiceOptions(mysql_image, options.image))
+                    try:
+                        mysql_execution = service.run_laravel_application(snapshot.directory, timeout_seconds=timeout_seconds)
+                    finally:
+                        service_cleanup = service.close()
+                    execution = type("LaravelMySQLExecution", (), {
+                        "command": ("docker", "run", "<laravel-api-mysql>"), "exit_code": mysql_execution.exit_code,
+                        "stdout": mysql_execution.stdout, "stderr": mysql_execution.stderr,
+                        "cleanup": "removed" if service_cleanup.complete else "unconfirmed",
+                        "execution_duration_seconds": 0.0, "cleanup_duration_seconds": 0.0,
+                    })()
+                    image_identity = service.verification.client_image_id
+                    isolation = {"network": "internal", "database": "mysql", "cleanup": service_cleanup.complete}
+                else:
+                    execution = runner.run(snapshot, options, verification, profile=technical_profile,
+                                           timeout_seconds=timeout_seconds)
+                    image_identity = verification.image_id
+                    isolation = _docker_isolation(options, verification.endpoint, technical_profile.container_tmpfs)
                 stdout, stderr = execution.stdout, execution.stderr
                 interpretation = technical_profile.result_interpreter.interpret(execution.exit_code, stdout, stderr)
+                if technical_profile.identifier == LARAVEL_API_PROFILE_IDENTIFIER and interpretation.succeeded:
+                    try:
+                        laravel_proof = json.loads(stdout)
+                    except (TypeError, json.JSONDecodeError):
+                        laravel_proof = None
+                    if not isinstance(laravel_proof, dict) or laravel_proof.get("database_engine") != laravel_database_engine:
+                        interpretation = type(interpretation)(False, interpretation.evidence_kind,
+                            interpretation.controls_executed, interpretation.automated_tests_run,
+                            "La preuve PHPUnit ne correspond pas au moteur de base demandé.")
                 report = create_report(TestStatus.PASSED if interpretation.succeeded else TestStatus.FAILED,
                     execution.command, execution.exit_code, time.monotonic() - started,
                     interpretation.automated_tests_run, stdout, stderr, interpretation.message,
                     controls_executed=interpretation.controls_executed,
-                    backend="docker", image_identity=verification.image_id, snapshot_fingerprint=snapshot.fingerprint,
-                    isolation=_docker_isolation(options, verification.endpoint, technical_profile.container_tmpfs), cleanup=execution.cleanup,
+                    backend="docker", image_identity=image_identity, snapshot_fingerprint=snapshot.fingerprint,
+                    isolation=isolation, cleanup=execution.cleanup,
                     snapshot_duration_seconds=snapshot_duration, container_duration_seconds=execution.execution_duration_seconds,
                     cleanup_duration_seconds=execution.cleanup_duration_seconds)
                 self._persist(report, stdout, stderr); return report
@@ -273,7 +324,7 @@ class TestRunner:
                     container_duration_seconds=getattr(exc, "execution_duration_seconds", None), cleanup_duration_seconds=getattr(exc, "cleanup_duration_seconds", None))
                 self._persist(report, "", "")
                 raise
-            except (ValueError, OSError) as exc:
+            except (ValueError, OSError, DockerServiceError) as exc:
                 report = create_report(TestStatus.ERROR, command, None, time.monotonic() - started, None, "", str(exc), str(exc),
                     backend="docker", image_identity=verification.image_id if verification else None,
                     snapshot_fingerprint=snapshot.fingerprint if snapshot else None, snapshot_duration_seconds=snapshot_duration,
@@ -347,6 +398,7 @@ class TestRunner:
             "technical_profile": report.technical_profile,
             "evidence_kind": report.evidence_kind,
             "controls_executed": report.controls_executed,
+            "database_engine": report.database_engine,
         }
         report.paths.report.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
@@ -393,6 +445,10 @@ def evidence_has_effective_validation(evidence: Mapping[str, object], *, expecte
         return False
     tests_run = evidence.get("tests_run")
     if technical_profile.automated_tests:
+        if technical_profile.identifier == LARAVEL_API_PROFILE_IDENTIFIER:
+            # PHPUnit tests and DevLoop preparation controls are intentionally
+            # distinct; migrations/preflight never inflate the test count.
+            return isinstance(tests_run, int) and not isinstance(tests_run, bool) and tests_run > 0
         return (isinstance(tests_run, int) and not isinstance(tests_run, bool) and tests_run > 0 and
                 tests_run == controls)
     return tests_run is None

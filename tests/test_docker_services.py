@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -188,6 +189,20 @@ class DockerServiceTests(unittest.TestCase):
         with self.assertRaisesRegex(DockerServiceError, "closed"):
             session.client_command()
 
+    def test_mysql_session_has_a_fixed_laravel_application_path(self) -> None:
+        manager = _FakeServices(); session = manager.start(self.options)
+        with tempfile.TemporaryDirectory(prefix="devloop-docker-") as directory:
+            command = session.laravel_application_command(Path(directory))
+        self.assertEqual(tuple(command[:2]), ("docker", "run"))
+        self.assertIn("/opt/devloop/laravel_phpunit_runner.php", command)
+        self.assertIn("--network", command)
+        self.assertIn("--read-only", command)
+        self.assertIn("DEVLOOP_LARAVEL_API_CONTRACT=devloop-laravel-api-toolchain-v1", command)
+        self.assertIn(session.verification.client_image_id, command)
+        self.assertLess(command.index("--pull"), command.index(session.verification.client_image_id))
+        self.assertNotIn("artisan", command)
+        session.close()
+
     def test_timeouts_and_representations_do_not_expose_passwords(self) -> None:
         manager = _FakeServices(); session = manager.start(self.options)
         password = session.environment.variables["DB_PASSWORD"]
@@ -197,6 +212,18 @@ class DockerServiceTests(unittest.TestCase):
             with self.assertRaisesRegex(DockerServiceError, "timed out") as captured:
                 session.run_client(timeout_seconds=1)
         self.assertNotIn(password, str(captured.exception))
+        session.close()
+
+    def test_application_diagnostics_redact_known_secret_before_the_visible_boundary(self) -> None:
+        manager = _FakeServices(); session = manager.start(self.options)
+        password = session.environment.variables["DB_PASSWORD"]
+        completed = subprocess.CompletedProcess([], 1, stdout=("x" * 8180) + password + " trailing", stderr=password)
+        with tempfile.TemporaryDirectory(prefix="devloop-docker-") as directory:
+            with patch("devloop.docker_services.subprocess.run", return_value=completed):
+                result = session.run_laravel_application(Path(directory), timeout_seconds=1)
+        self.assertNotIn(password, result.stdout)
+        self.assertNotIn(password, result.stderr)
+        self.assertIn("[redacted]", result.stderr)
         session.close()
 
     def test_mysql_evidence_rejects_incomplete_duplicate_invalid_or_secret_bearing_data(self) -> None:

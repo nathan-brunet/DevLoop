@@ -88,6 +88,8 @@ class OrchestratorConfig:
     on_workflow_created: Callable[[str], None] | None = None
     parent_lock: "ProjectLock | None" = None
     lock_is_inherited: bool = False
+    laravel_database_engine: str = "sqlite"
+    mysql_image: str | None = None
 
     def __post_init__(self) -> None:
         if self.max_corrections < 0 or self.agent_timeout_seconds <= 0 or self.test_timeout_seconds <= 0 or self.run_timeout_seconds <= 0:
@@ -101,6 +103,11 @@ class OrchestratorConfig:
             raise ValueError("test_backend must be local or docker")
         if self.test_backend == "docker" and not self.docker_image:
             raise ValueError("docker test backend requires an explicit image")
+        if self.test_preset == "laravel-api":
+            if self.test_backend != "docker" or self.laravel_database_engine not in {"sqlite", "mysql"}:
+                raise ValueError("laravel-api requires Docker and an explicit sqlite or mysql engine")
+            if self.laravel_database_engine == "mysql" and not self.mysql_image:
+                raise ValueError("laravel-api MySQL requires an explicit local MySQL image")
         BudgetLimits(self.max_agent_calls, self.max_input_tokens, self.max_output_tokens)
 
 
@@ -772,6 +779,9 @@ class Orchestrator:
         from .docker_runner import DockerOptions, DockerRunner
         verified = DockerRunner().verify(DockerOptions(config.docker_image or "", config.docker_memory, config.docker_cpus, config.docker_pids_limit),
                                          profile=TECHNICAL_PROFILES.resolve(config.test_preset))
+        if config.test_preset == "laravel-api" and config.laravel_database_engine == "mysql":
+            from .docker_services import DockerServiceManager, MySQLServiceOptions
+            DockerServiceManager().verify(MySQLServiceOptions(config.mysql_image or "", config.docker_image or ""))
         expected = config.docker_image_identity
         if expected is not None and expected != verified.image_id:
             raise ValueError("persisted Docker image identity no longer matches the local image")
@@ -786,7 +796,8 @@ class Orchestrator:
         return self._test_runner.run_preset(project, config.test_preset, allow_local_execution=False,
             timeout_seconds=timeout, backend="docker",
             docker_options=DockerOptions(config.docker_image or "", config.docker_memory, config.docker_cpus, config.docker_pids_limit),
-            allow_docker_execution=config.allow_docker_test_execution)
+            allow_docker_execution=config.allow_docker_test_execution,
+            laravel_database_engine=config.laravel_database_engine, mysql_image=config.mysql_image)
 
     def _checkpoint(self, config: OrchestratorConfig, workspace: WorkspaceInfo | None, task: DevelopmentTask,
                     expected_head: str, fingerprint: str, corrections: int, tests: TestReport, reviewer_status: str,
@@ -983,6 +994,7 @@ def _config_json(config: OrchestratorConfig, original_project: Path, workspace: 
             "docker_image_identity": config.docker_image_identity,
             "docker_memory": config.docker_memory, "docker_cpus": config.docker_cpus,
             "docker_pids_limit": config.docker_pids_limit,
+            "laravel_database_engine": config.laravel_database_engine, "mysql_image": config.mysql_image,
             "max_corrections": config.max_corrections, "agent_timeout_seconds": config.agent_timeout_seconds,
             "test_timeout_seconds": config.test_timeout_seconds, "run_timeout_seconds": config.run_timeout_seconds,
             "developer_model": config.developer_model, "reviewer_model": config.reviewer_model, "mode": config.mode,
@@ -1011,7 +1023,9 @@ def _config_from_persistence(value: dict[str, object], allow_local_test_executio
             mode=str(value["mode"]), workspace_mode="worktree", checkpoint=bool(value.get("checkpoint", False)),
             max_agent_calls=value.get("max_agent_calls") if isinstance(value.get("max_agent_calls"), int) else None,
             max_input_tokens=value.get("max_input_tokens") if isinstance(value.get("max_input_tokens"), int) else None,
-            max_output_tokens=value.get("max_output_tokens") if isinstance(value.get("max_output_tokens"), int) else None)
+            max_output_tokens=value.get("max_output_tokens") if isinstance(value.get("max_output_tokens"), int) else None,
+            laravel_database_engine=str(value.get("laravel_database_engine", "sqlite")),
+            mysql_image=value.get("mysql_image") if isinstance(value.get("mysql_image"), str) else None)
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError("workflow configuration is incomplete or invalid") from exc
 
@@ -1035,7 +1049,8 @@ def _test_from_event(value: object) -> TestReport | None:
                           cleanup_duration_seconds=float(value["cleanup_duration_seconds"]) if isinstance(value.get("cleanup_duration_seconds"),(int,float)) else None,
                           technical_profile=value.get("technical_profile") if isinstance(value.get("technical_profile"),str) else None,
                           evidence_kind=value.get("evidence_kind") if isinstance(value.get("evidence_kind"),str) else None,
-                          controls_executed=value.get("controls_executed") if isinstance(value.get("controls_executed"),int) and not isinstance(value.get("controls_executed"),bool) else None)
+                          controls_executed=value.get("controls_executed") if isinstance(value.get("controls_executed"),int) and not isinstance(value.get("controls_executed"),bool) else None,
+                          database_engine=value.get("database_engine") if isinstance(value.get("database_engine"), str) else None)
     except (KeyError, TypeError, ValueError):
         return None
 

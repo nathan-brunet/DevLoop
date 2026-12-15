@@ -57,10 +57,9 @@ class LaravelPreflightTests(unittest.TestCase):
         self.assertTrue(any("n'exécute ni PHP" in warning for warning in result.warnings))
         run.assert_not_called()
 
-    def test_profile_is_not_prematurely_registered_as_an_operational_preset(self) -> None:
-        self.assertNotIn(LARAVEL_API_PROFILE_IDENTIFIER, TECHNICAL_PROFILES.identifiers())
-        with self.assertRaisesRegex(ValueError, "unsupported test preset: laravel-api"):
-            TECHNICAL_PROFILES.resolve(LARAVEL_API_PROFILE_IDENTIFIER)
+    def test_profile_is_registered_only_with_its_docker_backend(self) -> None:
+        profile = TECHNICAL_PROFILES.resolve(LARAVEL_API_PROFILE_IDENTIFIER)
+        self.assertEqual(profile.backends, frozenset({"docker"}))
 
     def test_missing_invalid_and_incompatible_manifests_are_refused(self) -> None:
         missing = self._validate()
