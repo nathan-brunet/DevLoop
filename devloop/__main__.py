@@ -127,7 +127,8 @@ def build_parser() -> argparse.ArgumentParser:
     ps=projects.add_subparsers(dest="projects_command", required=True)
     ps.add_parser("list"); show=ps.add_parser("show"); show.add_argument("name"); validate=ps.add_parser("validate"); validate.add_argument("name")
     plan=subcommands.add_parser("plan",help="create a read-only, non-executable project development plan")
-    plan.add_argument("--project",type=Path,required=True); plan.add_argument("--spec",type=Path,required=True); plan.add_argument("--test-preset",default=PYTHON_UNITTEST_PROFILE.identifier,choices=TECHNICAL_PROFILES.identifiers()); plan.add_argument("--planner-model"); plan.add_argument("--planner-effort"); plan.add_argument("--timeout",type=float,default=300.0); plan.add_argument("--verbose",action="store_true")
+    plan_target=plan.add_mutually_exclusive_group(required=True); plan_target.add_argument("--project",type=Path); plan_target.add_argument("--profile")
+    plan.add_argument("--config",type=Path); plan.add_argument("--spec",type=Path,required=True); plan.add_argument("--test-preset",choices=TECHNICAL_PROFILES.identifiers()); plan.add_argument("--planner-model"); plan.add_argument("--planner-effort"); plan.add_argument("--timeout",type=float,default=300.0); plan.add_argument("--verbose",action="store_true")
     plans=subcommands.add_parser("plans",help="inspect persisted plans without launching an agent")
     psub=plans.add_subparsers(dest="plans_command",required=True); psub.add_parser("list"); pshow=psub.add_parser("show"); pshow.add_argument("plan_id"); pvalidate=psub.add_parser("validate"); pvalidate.add_argument("plan_id"); pgenerate=psub.add_parser("generate-tasks"); pgenerate.add_argument("plan_id"); ptasks=psub.add_parser("tasks"); ptasks.add_argument("plan_id")
     project_run=subcommands.add_parser("project-run",help="execute validated plan tasks sequentially in one worktree")
@@ -193,7 +194,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report,ensure_ascii=False,indent=2)); return 0
     if args.command == "plan":
         try:
-            result=ProjectPlanner(PlannerAgent(CodexClient(event_sink=_verbose_event if args.verbose else None))).create(args.project,args.spec,test_preset=args.test_preset,model=args.planner_model,reasoning_effort=args.planner_effort,timeout_seconds=args.timeout)
+            selected=profile(args.profile,args.config) if args.profile else None
+            if args.config is not None and selected is None: raise ValueError("--config requires --profile")
+            if selected and selected.is_multi_component and args.test_preset is not None: raise ValueError("--test-preset is incompatible with a multi-component profile")
+            preset=None if selected and selected.is_multi_component else (args.test_preset or (str(selected.values.get("test_preset")) if selected and "test_preset" in selected.values else PYTHON_UNITTEST_PROFILE.identifier))
+            result=ProjectPlanner(PlannerAgent(CodexClient(event_sink=_verbose_event if args.verbose else None))).create(selected.project if selected else args.project,args.spec,test_preset=preset,project_profile=selected,model=args.planner_model,reasoning_effort=args.planner_effort,timeout_seconds=args.timeout)
         except ValueError as exc: print(f"Planification impossible : {exc}"); return 2
         print(f"Plan : {result.paths.directory.name}"); print(f"Statut : {result.status}"); print(f"Artefacts : {result.paths.directory}")
         return 0 if result.status in {"valid","blocked"} else 1
@@ -201,7 +206,9 @@ def main(argv: list[str] | None = None) -> int:
         store=PlanStore()
         if args.plans_command=="list":
             for ident in store.list():
-                row=store.summary(ident); print(f"{ident} | {row.get('project_name') or '-'} | {row.get('status') or '-'} | tâches={row.get('task_count') if row.get('task_count') is not None else '-'}")
+                try: row=store.summary(ident)
+                except (ValueError,OSError,json.JSONDecodeError) as exc: print(f"{ident} | métadonnées incohérentes : {exc}"); continue
+                kind="multi-composants" if row.get("multi_component") else "mono-profil"; print(f"{ident} | {row.get('project_name') or '-'} | {row.get('status') or '-'} | {kind} | tâches={row.get('task_count') if row.get('task_count') is not None else '-'}")
             return 0
         try: paths=store.open(args.plan_id)
         except ValueError as exc: print(f"Plan introuvable : {exc}"); return 2
@@ -216,8 +223,10 @@ def main(argv: list[str] | None = None) -> int:
             for task_id,path in zip(generated.task_order,generated.task_paths): print(f"{task_id} | {path.name}")
             return 0
         if args.plans_command=="show":
-            if not paths.plan.is_file(): print(paths.report.read_text(encoding="utf-8") if paths.report.is_file() else paths.config.read_text(encoding="utf-8")); return 0
-            plan=json.loads(paths.plan.read_text(encoding="utf-8")); validation=load_json(paths.validation) or {}; print(json.dumps({"summary":store.summary(args.plan_id),"decisions":plan.get("decisions",[]),"assumptions":plan.get("assumptions",[]),"blocking_questions":plan.get("blocking_questions",[]),"tasks":[{"id":x.get("id"),"title":x.get("title"),"dependencies":x.get("dependencies",[]),"acceptance_criteria":x.get("acceptance_criteria",[]),"test_strategy":x.get("test_strategy")} for x in plan.get("tasks",[])],"validation":validation},ensure_ascii=False,indent=2)); return 0
+            try:
+                if not paths.plan.is_file(): print(paths.report.read_text(encoding="utf-8") if paths.report.is_file() else paths.config.read_text(encoding="utf-8")); return 0
+                plan=json.loads(paths.plan.read_text(encoding="utf-8")); validation=load_json(paths.validation) or {}; summary=store.summary(args.plan_id); print(json.dumps({"summary":summary,"components":summary.get("components",[]),"decisions":plan.get("decisions",[]),"assumptions":plan.get("assumptions",[]),"blocking_questions":plan.get("blocking_questions",[]),"tasks":[{"id":x.get("id"),"title":x.get("title"),"scope_kind":x.get("scope_kind"),"component_ids":x.get("component_ids",[]),"dependencies":x.get("dependencies",[]),"acceptance_criteria":x.get("acceptance_criteria",[]),"test_strategy":x.get("test_strategy")} for x in plan.get("tasks",[])],"validation":validation},ensure_ascii=False,indent=2)); return 0
+            except (ValueError,OSError,json.JSONDecodeError) as exc: print(f"Consultation impossible : {exc}"); return 2
         try: validation=ProjectPlanner(PlannerAgent(CodexClient()),plans_dir=store.root).validate(args.plan_id)
         except (ValueError,OSError,json.JSONDecodeError) as exc: print(f"Validation impossible : {exc}"); return 2
         print(json.dumps({"status":validation.status,"errors":validation.errors,"task_order":validation.task_order},ensure_ascii=False)); return 0 if validation.status in {"valid","blocked"} else 1

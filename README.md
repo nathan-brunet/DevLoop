@@ -104,7 +104,7 @@ Les options suivantes sont celles réellement exposées par `python -m devloop -
 | Workflow V0.2     | `resume WORKFLOW_ID`                                        | Autorisation locale ou Docker, plafonds cumulés `--max-agent-calls`, `--max-input-tokens`, `--max-output-tokens`, `--verbose`.                                                                                                       |
 | Consultation V0.2 | `list`, `status WORKFLOW_ID`, `report WORKFLOW_ID`          | `list` accepte `--status` et `--project` ; `report` accepte `--json`.                                                                                                                                                                |
 | Profils           | `projects list\|show\|validate`                             | `--config PATH` avant la sous-commande ; `show` et `validate` prennent un nom.                                                                                                                                                       |
-| Planification     | `plan --project PATH --spec PATH`                           | `--planner-model`, `--planner-effort`, `--timeout`, `--verbose`.                                                                                                                                                                     |
+| Planification     | `plan (--project PATH \| --profile NOM --config FICHIER) --spec PATH` | `--test-preset` (mono-profil), `--planner-model`, `--planner-effort`, `--timeout`, `--verbose`.                                                                                                                                     |
 | Plans             | `plans list\|show\|validate\|generate-tasks\|tasks`         | Les sous-commandes sauf `list` prennent `PLAN_ID`.                                                                                                                                                                                   |
 | Projet V0.3       | `project-run --plan PLAN_ID --project PATH`                 | Preset, backend local/Docker, image Docker, autorisations, `--max-corrections`, timeouts, budgets et `--verbose`.                                                                                                                    |
 | Project Runs      | `project-runs list\|show\|status\|resume\|validate\|review` | `resume` exige une autorisation test et accepte les hausses de budgets ; `validate` exige l’autorisation du backend ; `review` ajoute `--model`, `--effort`, `--timeout`, `--verbose`.                                               |
@@ -308,10 +308,28 @@ depends_on = ["backend"]
 ```
 
 `python -m devloop projects list|show|validate` charge et affiche ce contrat sans lancer d’agent, de test ou de
-Docker. Les profils mono-profil restent compatibles. L’exécution, la planification et la validation multi-composants
-ne sont pas encore implémentées : `run --profile` refuse explicitement un profil contenant `components`, sans créer
-de worktree ni effectuer de mutation Git. Aucun champ de profil n’accorde une autorisation d’exécution locale ou
-Docker.
+Docker. Les profils mono-profil restent compatibles.
+
+### Planification multi-composants (4.5.2)
+
+Un unique Planner lecture seule peut maintenant produire un graphe global :
+
+```powershell
+python -m devloop plan --profile fullstack --config devloop.toml `
+  --spec ..\mon-depot\PROJECT.md --timeout 600 --verbose
+```
+
+`--project` et `--profile` sont exclusifs. Pour un profil multi-composants, `--test-preset` est refusé : aucun preset
+Python implicite ne peut être choisi. Chaque tâche du plan v2 porte une attribution structurée : `scope_kind` vaut
+`components` avec une liste non vide de `component_ids`, ou `project` avec une liste vide pour un travail transversal.
+Les dépendances TOML ordonnent logiquement les composants ; les dépendances entre tâches restent un graphe séparé
+proposé par le Planner. La configuration technique est persistée avec une empreinte et revalidée lors de la
+consultation et de la génération Markdown ; modifier ensuite le TOML ne modifie pas un plan existant.
+
+`plans list|show|validate|generate-tasks|tasks` peut consulter, revalider et générer ces artefacts sans agent ni test.
+La génération conserve les attributions et le contexte technique par tâche. L’exécution et la validation globale
+multi-composants restent hors périmètre : `run --profile` et le `ProjectOrchestrator` refusent un plan v2 avant de créer
+des tâches, un worktree ou un Project Run. Aucun champ de profil n’accorde une autorisation d’exécution locale ou Docker.
 
 ## Rapports et preuves
 

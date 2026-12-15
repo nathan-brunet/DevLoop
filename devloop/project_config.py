@@ -168,6 +168,27 @@ def resolve_component_path(project_root: Path | str, relative_path: str) -> Path
     return current
 
 
+def components_from_json(project_root: Path | str, value: object) -> tuple[ProjectComponent, ...]:
+    """Rebuild persisted component data through the same strict TOML validator.
+
+    Plan metadata is data produced by DevLoop, not a second permissive component
+    format.  Keeping this adapter here prevents a later plan reader from
+    silently accepting a shape that the TOML loader would reject.
+    """
+    if not isinstance(value, list) or not value:
+        raise ValueError("persisted components must be a non-empty list")
+    tables: dict[str, object] = {}
+    for row in value:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+            raise ValueError("invalid persisted component")
+        identifier = row["id"]
+        table = {key: item for key, item in row.items() if key != "id"}
+        tables[identifier] = table
+    if len(tables) != len(value):
+        raise ValueError("duplicate persisted component identifier")
+    return _components("persisted-plan", tables, Path(project_root))
+
+
 def _components(name: str, raw: object, project: Path) -> tuple[ProjectComponent, ...]:
     if raw is None:
         return ()

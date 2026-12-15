@@ -14,6 +14,10 @@ Le moteur DevLoop valide chaque tâche séparément avec un TestRunner indépend
 
 {technical_profile}
 
+## Composants déclarés
+
+{components}
+
 ## Cahier des charges
 
 {specification}

@@ -657,6 +657,9 @@ class ProjectOrchestrator:
     def _run_locked(self, config: ProjectRunConfig, lock: ProjectLock) -> ProjectRunResult:
         self._validate_authorization(config)
         project = validate_git_target_project(config.project_dir, require_clean=True)
+        # Fail before TaskGenerator can create Markdown artefacts: 4.5.2 plans
+        # are declarative only and must never enter the legacy execution path.
+        self._verify_plan_profile(config.plan_id, config.test_preset)
         generated = TaskGenerator(plans_dir=self._plans.root).generate(config.plan_id)
         self._verify_plan_target(config.plan_id, project, config.test_preset)
         protected_artifacts = self._project_artifacts(config.plan_id, project, generated)
@@ -1001,6 +1004,13 @@ class ProjectOrchestrator:
 
     def _verify_plan_profile(self, plan_id: str, test_preset: str, metadata: dict[str, object] | None = None) -> None:
         value = metadata if metadata is not None else _load_json(self._plans.open(plan_id).config)
+        if value.get("multi_component") is True:
+            # 4.5.2 persists and consults a global task graph only.  Running it
+            # through the legacy single-worktree loop would silently select one
+            # preset and violate its declarative component contract.
+            raise ValueError("multi-component plans are not executable before milestone 4.5.3")
+        if value.get("format_version") not in {1}:
+            raise ValueError("unsupported plan format for project execution")
         plan_preset = str(value.get("test_preset", PYTHON_UNITTEST_PROFILE.identifier))
         TECHNICAL_PROFILES.resolve(plan_preset)
         TECHNICAL_PROFILES.resolve(test_preset)
