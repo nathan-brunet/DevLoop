@@ -14,6 +14,7 @@ import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from types import MappingProxyType
 from typing import Mapping
 from urllib.parse import urlsplit
 
@@ -21,6 +22,8 @@ from urllib.parse import urlsplit
 LARAVEL_API_PROFILE_IDENTIFIER = "laravel-api"
 LARAVEL_API_TOOLCHAIN_CONTRACT = "devloop-laravel-api-toolchain-v1"
 LARAVEL_API_EVIDENCE = "laravel-api-phpunit-v1"
+LARAVEL_API_COMPOSER_VERSION = "2.11.4"
+LARAVEL_API_IMAGE_CONTRACT_LABEL = "io.devloop.laravel-api-contract"
 
 _VERSION = re.compile(r"^(?:v)?(\d+)\.(\d+)(?:\.(\d+))?$")
 _VERSION_CONSTRAINT = re.compile(r"^(\^|~|>=)?\s*(?:v)?(\d+)\.(\d+)(?:\.(\d+))?$")
@@ -50,6 +53,7 @@ class LaravelToolchainContract:
     future_database_engines: frozenset[str]
     protected_test_roots: tuple[str, ...]
     snapshot_excluded_paths: tuple[str, ...]
+    direct_dependencies: Mapping[str, str]
 
 
 LARAVEL_API_TOOLCHAIN = LaravelToolchainContract(
@@ -63,6 +67,12 @@ LARAVEL_API_TOOLCHAIN = LaravelToolchainContract(
     future_database_engines=frozenset({"sqlite", "mysql"}),
     protected_test_roots=("tests",),
     snapshot_excluded_paths=("vendor", "node_modules", "storage/logs", ".env", ".env.*"),
+    direct_dependencies=MappingProxyType({
+        "laravel/framework": "^13.0",
+        "phpunit/phpunit": "^12.0",
+        "mockery/mockery": "^1.6",
+        "fakerphp/faker": "^1.24",
+    }),
 )
 
 
