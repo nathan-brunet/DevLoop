@@ -25,12 +25,14 @@ Planification, tâches déterministes, orchestration multi-tâches, contexte par
 - Profils techniques extensibles et environnements de validation adaptés.
 - HTML, CSS et JavaScript.
 - React et Tailwind CSS : contrat de dépendances, compilation Docker isolée et preuves déterministes disponibles ; TypeScript, navigateur et validation visuelle restent à venir.
-- PHP, Laravel et API REST.
-- MySQL et SQLite lorsque nécessaires.
+- PHP, Laravel et API REST : le contrat technique préparatoire `laravel-api` couvre PHP 8.4, Laravel 13.x, Composer 2.x et PHPUnit 12.x, sans environnement d’exécution encore disponible.
+- SQLite et MySQL lorsque nécessaires : sélection explicite du moteur, bases temporaires isolées et aucune connexion implicite à une base utilisateur ou de production.
 - Validation de projets fullstack.
 - Gestion sécurisée des dépendances.
 - Expérimentation réelle Laravel + React.
 - Préservation du support Python existant.
+
+Le découpage Laravel prévu est : 4.4.1 contrat Composer et préflight statique ; 4.4.2 image Docker PHP et dépendances contrôlées ; 4.4.3 SQL/SQLite ; 4.4.4 MySQL et orchestration de services ; 4.4.5 PHPUnit et tests API REST ; 4.4.6 expérimentation autonome Laravel avec base de données. Le préflight 4.4.1 ne remplace ni la résolution Composer réelle, ni une vérification cryptographique de la toolchain, ni des tests applicatifs.
 
 ## V0.5 — Validation visuelle et qualité web
 

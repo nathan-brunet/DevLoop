@@ -144,6 +144,8 @@ Le validateur embarqué est lancé par une commande fixe avec `python -I`; le pr
 
 Le profil `react-vite` est exclusivement Docker. Il vérifie un manifeste `package.json`, un verrou npm v2/v3, `index.html`, l’entrée JavaScript/JSX, la configuration Vite et l’intégration Tailwind, puis compile avec l’exécutable Vite fixe de la toolchain DevLoop. Il n’exécute jamais `npm run`, `npm exec`, `npx`, `npm install` ni un script fourni par le projet. La compilation est un contrôle déterministe (`react-vite-build-v1`), pas un test fonctionnel : `tests_run` reste donc absent. Les dépendances directes hors liste DevLoop, les substitutions, les références `file:`, `link:`, Git, URL ou chemins externes sont refusées. Un verrou npm reste une donnée à vérifier et non une preuve de confiance autonome.
 
+Le contrat préparatoire `laravel-api` décrit PHP 8.4, Laravel 13.x, Composer 2.x, PHPUnit 12.x et une API REST JSON. Il reste **non opérationnel** : il n’est pas encore sélectionnable comme preset et n’exécute ni PHP, ni Composer, ni Artisan, ni base de données. Son préflight statique vérifie uniquement la structure Laravel minimale, `composer.json`, `composer.lock`, les dépendances directes attendues, les sources locales ou dépôts non autorisés, les chemins dangereux et certaines configurations Composer susceptibles de contourner la future toolchain. Les sources de verrou sont limitées à HTTPS sur Packagist et les hôtes GitHub nécessaires aux dépendances Laravel officielles ; cette politique ne remplace pas la vérification de provenance réelle prévue en 4.4.2. Les scripts Composer standards peuvent être présents, mais ne seront jamais exécutés implicitement. Les versions exactes, le verrou de confiance, l’image Docker, SQLite, MySQL et PHPUnit réel relèvent des jalons 4.4.2 à 4.4.5.
+
 Préparez l’image explicitement, une seule fois, après examen humain du verrou de la toolchain. DevLoop ne réalise aucune de ces opérations automatiquement :
 
 ```powershell
@@ -202,6 +204,7 @@ Le contexte partagé est un JSON versionné conservé hors du dépôt cible. Il 
 
 - Les profils disponibles sont `python-unittest` et `web-static`; ce dernier reste limité aux contrôles statiques HTML/CSS/JavaScript, sans navigateur ni dépendances applicatives.
 - `react-vite` compile uniquement en Docker avec une toolchain explicitement préparée ; TypeScript, Next.js, scripts npm applicatifs, navigateur, rendu et interactions React restent hors périmètre.
+- `laravel-api` n’est pour l’instant qu’un contrat et un préflight statique : aucune installation Composer, compilation PHP, migration, connexion SQLite/MySQL, test PHPUnit ou API REST n’est encore disponible.
 - Aucun parallélisme de tâches, dashboard, hébergement cloud ou support multi-fournisseurs IA n’est disponible.
 - La validation déterministe couvre structure, intégrité et tests ; la validation sémantique dépend du Global Reviewer et de ses preuves explicites.
 - Les reprises refusent volontairement les situations ambiguës plutôt que de rejouer un agent ou un checkpoint.
