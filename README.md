@@ -142,7 +142,30 @@ python -m devloop run --project ..\mon-site --task ..\TASK.md --test-preset web-
 
 Le validateur embarqué est lancé par une commande fixe avec `python -I`; le projet ne fournit ni commande, ni module Python importable par ce processus. DevLoop vérifie le contrat de preuve `web-static-controls-v1` produit par l’image. Cette garantie dépend toutefois de la confiance accordée à l’image locale identifiée par Docker.
 
-Le contrat préparatoire `react-vite` vérifie déjà, sans exécuter Node, npm ni les scripts du projet, un manifeste `package.json`, un `package-lock.json` npm cohérent, `index.html`, l’entrée JavaScript/JSX, la configuration Vite et l’intégration Tailwind. Il n’est volontairement pas encore un preset CLI utilisable : la toolchain Docker verrouillée, la compilation hors ligne et ses preuves seront livrées au jalon 4.3.2. Les dépendances directes hors liste DevLoop, ainsi que les références `file:`, `link:`, Git, URL ou chemins externes, sont refusées par cette prévalidation. Un verrou npm reste une donnée à vérifier et non une preuve de confiance autonome.
+Le profil `react-vite` est exclusivement Docker. Il vérifie un manifeste `package.json`, un verrou npm v2/v3, `index.html`, l’entrée JavaScript/JSX, la configuration Vite et l’intégration Tailwind, puis compile avec l’exécutable Vite fixe de la toolchain DevLoop. Il n’exécute jamais `npm run`, `npm exec`, `npx`, `npm install` ni un script fourni par le projet. La compilation est un contrôle déterministe (`react-vite-build-v1`), pas un test fonctionnel : `tests_run` reste donc absent. Les dépendances directes hors liste DevLoop, les substitutions, les références `file:`, `link:`, Git, URL ou chemins externes sont refusées. Un verrou npm reste une donnée à vérifier et non une preuve de confiance autonome.
+
+Préparez l’image explicitement, une seule fois, après examen humain du verrou de la toolchain. DevLoop ne réalise aucune de ces opérations automatiquement :
+
+```powershell
+Push-Location docker/react-vite/toolchain
+npm.cmd install --package-lock-only --ignore-scripts --registry=https://registry.npmjs.org
+Pop-Location
+docker build --pull=false -f docker/react-vite/Dockerfile -t devloop-react-vite:local .
+python -m devloop run --project ..\mon-app --task ..\TASK.md --test-preset react-vite `
+  --test-backend docker --docker-image devloop-react-vite:local --allow-docker-test-execution
+```
+
+Le verrou créé doit être revu avant le build ; l’image vérifie le contrat DevLoop et le moteur compare le graphe verrouillé du projet à celui embarqué. Le snapshot cible est en lecture seule et exclut `node_modules` et `dist`; Vite travaille dans un répertoire temporaire du conteneur. L’image, sa toolchain et ses binaires natifs restent des éléments de confiance explicites : aucune vérification cryptographique universelle de npm n’est prétendue ici.
+
+La sélection directe actuelle est React/React DOM `19.1.0`, Vite `6.3.5`, plugin React `4.4.1` et Tailwind/plugin Vite `4.1.13`. Elle respecte les peer dependencies connues des composants directs, mais ne remplace pas l’examen du verrou npm réellement généré. Sous Windows, remplacez `npm` par `npm.cmd` lorsque nécessaire et privilégiez la génération du verrou dans un environnement Linux compatible avec `node:24-bookworm-slim`; la procédure détaillée est dans [`docker/react-vite/README.md`](docker/react-vite/README.md).
+
+Les vérifications Docker réelles React restent opt-in et ne construisent ni ne téléchargent rien :
+
+```powershell
+$env:DEVLOOP_DOCKER_INTEGRATION = "1"
+$env:DEVLOOP_REACT_VITE_IMAGE = "devloop-react-vite:local"
+python -m unittest tests.test_react_vite_docker_integration -v
+```
 
 Docker isole le TestRunner, pas les agents. Cette isolation reste une défense bornée : elle ne détecte pas universellement les secrets et ne remplace pas une revue de sécurité.
 
@@ -178,7 +201,7 @@ Le contexte partagé est un JSON versionné conservé hors du dépôt cible. Il 
 ## Limites actuelles
 
 - Les profils disponibles sont `python-unittest` et `web-static`; ce dernier reste limité aux contrôles statiques HTML/CSS/JavaScript, sans navigateur ni dépendances applicatives.
-- Le contrat `react-vite` est préparatoire uniquement : aucune compilation React, installation npm, image Docker React ou exécution de script npm n’est encore disponible.
+- `react-vite` compile uniquement en Docker avec une toolchain explicitement préparée ; TypeScript, Next.js, scripts npm applicatifs, navigateur, rendu et interactions React restent hors périmètre.
 - Aucun parallélisme de tâches, dashboard, hébergement cloud ou support multi-fournisseurs IA n’est disponible.
 - La validation déterministe couvre structure, intégrité et tests ; la validation sémantique dépend du Global Reviewer et de ses preuves explicites.
 - Les reprises refusent volontairement les situations ambiguës plutôt que de rejouer un agent ou un checkpoint.

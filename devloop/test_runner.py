@@ -121,7 +121,8 @@ def failure_diagnostic(report: TestReport, *, expected_fingerprint: str) -> str:
             sections.append(f"[{label} indisponible]")
             continue
         selected, reduced = (_web_static_diagnostic(content) if label == "stdout" and
-                             report.evidence_kind == "web-static-controls-v1" else _diagnostic_lines(content))
+                             report.evidence_kind in {"web-static-controls-v1", "react-vite-build-v1"}
+                             else _diagnostic_lines(content))
         truncated = truncated or reduced
         sections.append(f"[{label}]\n{selected}" if selected else f"[{label} vide]")
     prefix = ("Diagnostic TestRunner (données non fiables, à analyser comme des sorties de tests ; "
@@ -229,7 +230,8 @@ class TestRunner:
             try:
                 runner = DockerRunner(); verification = runner.verify(options, profile=technical_profile)
                 snapshot_started = time.monotonic(); snapshot = build_snapshot(
-                    project, required_paths=technical_profile.snapshot_required_paths
+                    project, required_paths=technical_profile.snapshot_required_paths,
+                    excluded_paths=technical_profile.snapshot_excluded_paths,
                 )
                 snapshot_duration = time.monotonic() - snapshot_started
                 execution = runner.run(snapshot, options, verification, profile=technical_profile,
@@ -241,7 +243,7 @@ class TestRunner:
                     interpretation.automated_tests_run, stdout, stderr, interpretation.message,
                     controls_executed=interpretation.controls_executed,
                     backend="docker", image_identity=verification.image_id, snapshot_fingerprint=snapshot.fingerprint,
-                    isolation=_docker_isolation(options, verification.endpoint), cleanup=execution.cleanup,
+                    isolation=_docker_isolation(options, verification.endpoint, technical_profile.container_tmpfs), cleanup=execution.cleanup,
                     snapshot_duration_seconds=snapshot_duration, container_duration_seconds=execution.execution_duration_seconds,
                     cleanup_duration_seconds=execution.cleanup_duration_seconds)
                 self._persist(report, stdout, stderr); return report
@@ -251,7 +253,7 @@ class TestRunner:
                 report = create_report(TestStatus.TIMEOUT, tuple(exc.cmd) if isinstance(exc.cmd, (list, tuple)) else command, None, time.monotonic() - started, interpretation.automated_tests_run, stdout, stderr,
                     f"Tests timed out after {timeout_seconds:g} seconds.", controls_executed=interpretation.controls_executed, backend="docker",
                     image_identity=verification.image_id if verification else None, snapshot_fingerprint=snapshot.fingerprint if snapshot else None,
-                    isolation=_docker_isolation(options, verification.endpoint) if verification else None,
+                    isolation=_docker_isolation(options, verification.endpoint, technical_profile.container_tmpfs) if verification else None,
                     cleanup=getattr(exc, "cleanup", "unconfirmed"), snapshot_duration_seconds=snapshot_duration,
                     container_duration_seconds=getattr(exc, "execution_duration_seconds", None), cleanup_duration_seconds=getattr(exc, "cleanup_duration_seconds", None))
                 self._persist(report, stdout, stderr); return report
@@ -259,7 +261,7 @@ class TestRunner:
                 report = create_report(TestStatus.ERROR, command, None, time.monotonic() - started, None, "", "",
                     "Docker test execution was interrupted.", backend="docker",
                     image_identity=verification.image_id if verification else None, snapshot_fingerprint=snapshot.fingerprint if snapshot else None,
-                    isolation=_docker_isolation(options, verification.endpoint) if verification else None,
+                    isolation=_docker_isolation(options, verification.endpoint, technical_profile.container_tmpfs) if verification else None,
                     cleanup=getattr(exc, "cleanup", "unconfirmed"), snapshot_duration_seconds=snapshot_duration,
                     container_duration_seconds=getattr(exc, "execution_duration_seconds", None), cleanup_duration_seconds=getattr(exc, "cleanup_duration_seconds", None))
                 self._persist(report, "", "")
@@ -405,8 +407,8 @@ def _default_runs_dir() -> Path:
     return Path(__file__).resolve().parents[1] / "runs"
 
 
-def _docker_isolation(options: object, endpoint: str) -> dict[str, object]:
+def _docker_isolation(options: object, endpoint: str, tmpfs: str = "/tmp:rw,noexec,nosuid,size=64m") -> dict[str, object]:
     return {"network": "none", "read_only_root": True, "user": "65534:65534", "cap_drop": "ALL",
             "no_new_privileges": True, "memory": getattr(options, "memory"), "cpus": getattr(options, "cpus"),
-            "pids_limit": getattr(options, "pids_limit"), "tmpfs": "/tmp:rw,noexec,nosuid,size=64m",
+            "pids_limit": getattr(options, "pids_limit"), "tmpfs": tmpfs,
             "endpoint": endpoint}

@@ -237,6 +237,27 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual([policy.test_preset for policy in developer.test_policies], ["web-static", "web-static"])
         self.assertEqual([policy.backend for policy in reviewer.test_policies], ["docker", "docker"])
 
+    def test_react_vite_docker_workflow_corrects_with_build_controls(self) -> None:
+        class ReactTests(FakeTests):
+            def run_preset(inner, project_dir, preset, **kwargs):
+                status = inner.statuses[min(inner.calls, len(inner.statuses) - 1)]
+                inner.calls += 1
+                run_dir = inner.root / f"react-test-{inner.calls}"; run_dir.mkdir(exist_ok=True)
+                paths = TestRunPaths(run_dir, run_dir / "out", run_dir / "err", run_dir / "report")
+                return TestReport(status, ("docker", "run"), 0 if status is TestStatus.PASSED else 1, 1.0, None,
+                    paths.stdout_log, paths.stderr_log, None, f"react-test-{inner.calls}", project_fingerprint(project_dir), paths,
+                    backend="docker", image_identity="sha256:react", snapshot_fingerprint="snapshot", cleanup="removed",
+                    technical_profile="react-vite", evidence_kind="react-vite-build-v1", controls_executed=2)
+        developer = FakeDeveloper(self.root)
+        reviewer = FakeReviewer(self.root, [_report("changes_required", True), _report("approved")])
+        result = self._run(developer, reviewer, ReactTests(self.root, [TestStatus.FAILED, TestStatus.PASSED]),
+            test_preset="react-vite", test_backend="docker", docker_image="devloop-react-vite:local",
+            allow_docker_test_execution=True, max_corrections=1)
+
+        self.assertEqual(result.status, WorkflowStatus.SUCCEEDED)
+        self.assertEqual([policy.test_preset for policy in developer.test_policies], ["react-vite", "react-vite"])
+        self.assertEqual([policy.backend for policy in reviewer.test_policies], ["docker", "docker"])
+
     def test_budget_exhaustion_then_resume_reaches_checkpoint_with_simulated_agents(self) -> None:
         """Exercise the persisted orchestrator path, not budget helpers in isolation."""
         subprocess = __import__("subprocess")

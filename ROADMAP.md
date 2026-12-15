@@ -24,7 +24,7 @@ Planification, tâches déterministes, orchestration multi-tâches, contexte par
 
 - Profils techniques extensibles et environnements de validation adaptés.
 - HTML, CSS et JavaScript.
-- React et Tailwind CSS : contrat de prévalidation déterministe en cours ; compilation Docker isolée à venir.
+- React et Tailwind CSS : contrat de dépendances, compilation Docker isolée et preuves déterministes disponibles ; TypeScript, navigateur et validation visuelle restent à venir.
 - PHP, Laravel et API REST.
 - MySQL et SQLite lorsque nécessaires.
 - Validation de projets fullstack.

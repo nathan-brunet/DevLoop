@@ -10,10 +10,12 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
 from types import MappingProxyType
 from typing import Iterable, Mapping
-from .validation_evidence import UnittestResultInterpreter, ValidationResultInterpreter, WebStaticResultInterpreter
+from .validation_evidence import (ReactViteBuildResultInterpreter, UnittestResultInterpreter,
+                                  ValidationResultInterpreter, WebStaticResultInterpreter)
 from .validation_execution import LocalValidationExecutor
 from .web_static_validator import WebStaticValidator
 from .web_static_validator import WEB_STATIC_VALIDATOR_CONTRACT
+from .react_vite import REACT_VITE_BUILD_EVIDENCE, REACT_VITE_TOOLCHAIN_CONTRACT
 
 
 def _is_safe_project_relative_path(value: str) -> bool:
@@ -42,6 +44,10 @@ class TechnicalProfile:
     result_interpreter: ValidationResultInterpreter
     local_executor: LocalValidationExecutor | None = None
     container_contract: str | None = None
+    container_contract_label: str | None = None
+    container_contract_environment: str | None = None
+    snapshot_excluded_paths: tuple[str, ...] = ()
+    container_tmpfs: str = "/tmp:rw,noexec,nosuid,size=64m"
 
     def __post_init__(self) -> None:
         if (not self.identifier or not self.technology or not self.command_template or
@@ -57,6 +63,12 @@ class TechnicalProfile:
             raise ValueError("technical profile has an invalid protected test root")
         if any(not _is_safe_project_relative_path(path) for path in self.snapshot_required_paths):
             raise ValueError("technical profile has an invalid snapshot required path")
+        if any(not _is_safe_project_relative_path(path) for path in self.snapshot_excluded_paths):
+            raise ValueError("technical profile has an invalid snapshot excluded path")
+        if self.container_contract and (not self.container_contract_label or not self.container_contract_environment):
+            raise ValueError("Docker technical profile contract metadata is incomplete")
+        if not self.container_tmpfs.startswith("/tmp:rw,noexec,nosuid,size="):
+            raise ValueError("technical profile has an invalid temporary filesystem policy")
 
     def command(self, python_executable: str) -> tuple[str, ...]:
         """Return the fixed command; no user or agent text is interpolated."""
@@ -127,6 +139,28 @@ WEB_STATIC_PROFILE = TechnicalProfile(
     result_interpreter=WebStaticResultInterpreter(),
     local_executor=WebStaticValidator(),
     container_contract=WEB_STATIC_VALIDATOR_CONTRACT,
+    container_contract_label="io.devloop.web-static-contract",
+    container_contract_environment="DEVLOOP_WEB_STATIC_CONTRACT",
 )
 
-TECHNICAL_PROFILES = TechnicalProfileRegistry((PYTHON_UNITTEST_PROFILE, WEB_STATIC_PROFILE))
+REACT_VITE_PROFILE = TechnicalProfile(
+    identifier="react-vite",
+    technology="React/JavaScript/JSX/Vite/Tailwind CSS",
+    command_template=("<compilateur-react-vite-devloop>",),
+    container_entrypoint="python3",
+    container_command=("-I", "-B", "-c", "import sys; sys.path.insert(0, '/opt/devloop'); from devloop.react_vite_container import main; raise SystemExit(main())"),
+    environment_requirements=("image Docker React/Vite DevLoop préparée explicitement",),
+    backends=frozenset({"docker"}),
+    protected_test_roots=(),
+    snapshot_required_paths=("package.json", "package-lock.json", "index.html"),
+    snapshot_excluded_paths=("node_modules", "dist"),
+    evidence_kind=REACT_VITE_BUILD_EVIDENCE,
+    automated_tests=False,
+    result_interpreter=ReactViteBuildResultInterpreter(),
+    container_contract=REACT_VITE_TOOLCHAIN_CONTRACT,
+    container_contract_label="io.devloop.react-vite-contract",
+    container_contract_environment="DEVLOOP_REACT_VITE_CONTRACT",
+    container_tmpfs="/tmp:rw,noexec,nosuid,size=256m",
+)
+
+TECHNICAL_PROFILES = TechnicalProfileRegistry((PYTHON_UNITTEST_PROFILE, WEB_STATIC_PROFILE, REACT_VITE_PROFILE))

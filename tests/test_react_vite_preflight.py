@@ -11,6 +11,7 @@ from devloop.react_vite import (
     REACT_VITE_TOOLCHAIN,
     REACT_VITE_TOOLCHAIN_CONTRACT,
     ReactVitePreflightValidator,
+    _locked_version_compatible,
 )
 from devloop.technical_profiles import TECHNICAL_PROFILES
 
@@ -183,9 +184,33 @@ class ReactVitePreflightTests(unittest.TestCase):
             linked = self._validate()
         self.assertTrue(any("non sûr" in error for error in linked.errors))
 
-    def test_react_vite_is_not_yet_an_operational_registered_preset(self) -> None:
-        with self.assertRaisesRegex(ValueError, "unsupported test preset: react-vite"):
-            TECHNICAL_PROFILES.resolve("react-vite")
+    def test_react_vite_is_a_docker_only_operational_preset(self) -> None:
+        profile = TECHNICAL_PROFILES.resolve("react-vite")
+        self.assertEqual(profile.backends, frozenset({"docker"}))
+        self.assertFalse(profile.automated_tests)
+
+    def test_lock_version_ranges_do_not_over_accept_zero_or_prerelease_versions(self) -> None:
+        self.assertTrue(_locked_version_compatible("^0.2.3", "0.2.4"))
+        self.assertFalse(_locked_version_compatible("^0.2.3", "0.3.0"))
+        self.assertFalse(_locked_version_compatible("^0.0.3", "0.0.4"))
+        self.assertFalse(_locked_version_compatible("^1.2.3", "1.2.4-beta.1"))
+        self.assertTrue(_locked_version_compatible("1.2.3-beta.1", "1.2.3-beta.1"))
+
+    def test_project_lock_and_vite_configuration_must_match_trusted_toolchain(self) -> None:
+        self._write_project()
+        trusted_lock = self.project.parent / "trusted-lock.json"
+        trusted_config = self.project.parent / "trusted-vite.config.js"
+        trusted_lock.write_bytes((self.project / "package-lock.json").read_bytes())
+        trusted_config.write_bytes((self.project / "vite.config.js").read_bytes())
+        verified = ReactVitePreflightValidator().validate(
+            self.project, trusted_lock=trusted_lock, trusted_vite_config=trusted_config)
+        self.assertTrue(verified.valid, verified.errors)
+        (self.project / "vite.config.js").write_text("export default { plugins: [] }", encoding="utf-8")
+        (self.project / "package-lock.json").write_text('{"lockfileVersion":3,"packages":{}}', encoding="utf-8")
+        rejected = ReactVitePreflightValidator().validate(
+            self.project, trusted_lock=trusted_lock, trusted_vite_config=trusted_config)
+        self.assertTrue(any("graphe verrouillé" in error or "verrouille" in error for error in rejected.errors))
+        self.assertTrue(any("Configuration Vite non conforme" in error for error in rejected.errors))
 
 
 if __name__ == "__main__":
