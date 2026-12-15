@@ -17,3 +17,31 @@ test_timeout = 300
 run_timeout = 1800
 max_agent_calls = 3
 verbose = false
+
+# Contrat déclaratif multi-composants (consultation uniquement à ce stade).
+# Les paramètres d'orchestration restent au niveau du projet ; les paramètres
+# techniques sont portés par chaque composant. Décommentez et adaptez les
+# chemins uniquement dans un dépôt contenant réellement ces répertoires.
+#
+# [projects.fullstack]
+# project = "../mon-depot"
+# task = "TASK.md"
+# workspace = "worktree"
+# checkpoint = true
+# max_corrections = 2
+# timeout = 600
+# test_timeout = 300
+#
+# [projects.fullstack.components.backend]
+# path = "backend"
+# test_preset = "laravel-api"
+# test_backend = "docker"
+# docker_image = "devloop-laravel-api:local"
+# laravel_database_engine = "sqlite"
+#
+# [projects.fullstack.components.frontend]
+# path = "frontend"
+# test_preset = "react-vite"
+# test_backend = "docker"
+# docker_image = "devloop-react-vite:local"
+# depends_on = ["backend"]

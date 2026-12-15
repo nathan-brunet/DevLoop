@@ -413,11 +413,14 @@ def main(argv: list[str] | None = None) -> int:
         try:
             profiles=load_profiles(args.config or default_path())
             if args.projects_command=="list":
-                for name,item in profiles.items(): print(f"{name} | {item.project} | {item.task}")
+                for name,item in profiles.items():
+                    suffix = (" | composants=" + ",".join(component.identifier for component in item.topological_components())
+                              if item.is_multi_component else "")
+                    print(f"{name} | {item.project} | {item.task}{suffix}")
             else:
                 item=profiles.get(args.name)
                 if item is None: raise ValueError(f"unknown project profile: {args.name}")
-                print(json.dumps({"name":item.name,"project":str(item.project),"task":str(item.task),**item.values},ensure_ascii=False,indent=2))
+                print(json.dumps(item.as_json(),ensure_ascii=False,indent=2))
             return 0
         except ValueError as exc: print(f"Configuration projet invalide : {exc}"); return 1
     return 2
@@ -436,7 +439,10 @@ def _run_values(args: object) -> dict[str, object]:
     if args.profile and args.project: raise ValueError("--profile and --project cannot be combined")
     base={"mode":"develop","workspace":"direct","checkpoint":False,"test_preset":PYTHON_UNITTEST_PROFILE.identifier,"test_backend":"local","docker_image":None,"docker_memory":"512m","docker_cpus":"1","docker_pids_limit":128,"laravel_database_engine":"sqlite","mysql_image":None,"max_corrections":3,"timeout":600.0,"test_timeout":300.0,"run_timeout":1800.0}
     if args.profile:
-        item=profile(args.profile,args.config or default_path()); base.update(item.values); base["project"]=item.project; base["task"]=item.task
+        item=profile(args.profile,args.config or default_path())
+        if item.is_multi_component:
+            raise ValueError("a multi-component project profile is consultative only; multi-component execution is not implemented")
+        base.update(item.values); base["project"]=item.project; base["task"]=item.task
     else:
         if not args.project or not args.task: raise ValueError("--project and --task are required without --profile")
         base.update({"project":args.project,"task":args.task})

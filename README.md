@@ -272,6 +272,47 @@ python -m devloop run --profile playground --allow-local-test-execution
 
 Les arguments CLI explicites priment sur le profil. Le profil ne remplace jamais `--allow-local-test-execution` ni `--allow-docker-test-execution`.
 
+### Déclaration multi-composants (4.5.1)
+
+Un profil peut désormais décrire plusieurs composants d’un même dépôt Git. Les limites, budgets, worktree et
+checkpoints restent globaux ; chaque composant porte uniquement son profil technique, son backend et ses paramètres
+Docker/SQL. Les chemins sont relatifs au dépôt, normalisés avec des séparateurs POSIX, doivent désigner des
+répertoires existants distincts et ne peuvent pas être des liens, jonctions, racines, chemins absolus, `.git` ou des
+chemins imbriqués. La syntaxe rejette aussi les segments ambigus sous Windows (espace ou point final, `:`, caractères
+réservés et périphériques tels que `CON` ou `COM1.txt`). Les dépendances `depends_on` sont des identifiants locaux et sont ordonnées de manière
+topologique stable.
+
+```toml
+[projects.fullstack]
+project = "../mon-depot"
+task = "TASK.md"
+workspace = "worktree"
+checkpoint = true
+max_corrections = 2
+timeout = 600
+test_timeout = 300
+
+[projects.fullstack.components.backend]
+path = "backend"
+test_preset = "laravel-api"
+test_backend = "docker"
+docker_image = "devloop-laravel-api:local"
+laravel_database_engine = "sqlite"
+
+[projects.fullstack.components.frontend]
+path = "frontend"
+test_preset = "react-vite"
+test_backend = "docker"
+docker_image = "devloop-react-vite:local"
+depends_on = ["backend"]
+```
+
+`python -m devloop projects list|show|validate` charge et affiche ce contrat sans lancer d’agent, de test ou de
+Docker. Les profils mono-profil restent compatibles. L’exécution, la planification et la validation multi-composants
+ne sont pas encore implémentées : `run --profile` refuse explicitement un profil contenant `components`, sans créer
+de worktree ni effectuer de mutation Git. Aucun champ de profil n’accorde une autorisation d’exécution locale ou
+Docker.
+
 ## Rapports et preuves
 
 Les appels Codex sont conservés hors cible dans `runs/<id>/` : prompt, événements JSONL bruts, stderr, réponse finale, métadonnées et schéma JSON éventuel. Aucun secret, jeton ou variable d’environnement ne doit y être enregistré.
