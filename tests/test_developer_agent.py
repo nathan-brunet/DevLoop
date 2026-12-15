@@ -118,6 +118,14 @@ class DeveloperAgentTests(unittest.TestCase):
             self.assertIn("ne lance pas Docker", prompt)
             self.assertNotIn("exécute les vérifications disponibles", prompt)
 
+    def test_utf8_instruction_is_present_for_implementation_and_correction(self) -> None:
+        initial = DeveloperAgent._build_prompt(self.task, "developer.md", ())
+        correction = DeveloperAgent._build_prompt(self.task, "correction.md", ("Bug.",))
+        for prompt in (initial, correction):
+            self.assertIn("Get-Content -Encoding UTF8", prompt)
+            self.assertIn("octets ou points de code", prompt)
+            self.assertIn("terminal potentiellement mal", prompt)
+
     def test_profile_is_transmitted_to_initial_and_correction_prompts(self) -> None:
         policy = AgentTestPolicy("local", "python-unittest")
         initial = DeveloperAgent._build_prompt(self.task, "developer.md", (), test_policy=policy)

@@ -15,6 +15,7 @@ from ..models import CodexRunResult, RunStatus
 from ..tasks import DevelopmentTask
 from ..test_runner import project_fingerprint
 from ..test_policy import AgentTestPolicy
+from ..agent_instructions import UTF8_FILE_HANDLING_INSTRUCTIONS
 
 
 class CodexRunner(Protocol):
@@ -110,7 +111,8 @@ class DeveloperAgent:
                              acceptance_criteria=criteria, constraints=constraints, problems=issue_text,
                              protected_paths=protected_text, shared_context=shared_context or "- Aucun contexte historique.",
                              test_diagnostic=test_diagnostic or "Aucun diagnostic TestRunner supplémentaire fourni.",
-                             test_execution_instructions=test_policy.developer_instructions())
+                             test_execution_instructions=test_policy.developer_instructions(),
+                             utf8_file_handling=UTF8_FILE_HANDLING_INSTRUCTIONS)
 
 
 def developer_schema() -> dict[str, JsonValue]:

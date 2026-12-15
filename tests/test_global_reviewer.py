@@ -1,8 +1,10 @@
 from __future__ import annotations
-import tempfile, unittest, subprocess
+import json, tempfile, unittest, subprocess
 from pathlib import Path
+from unittest.mock import patch
 from devloop.agents.global_reviewer import GlobalReviewerAgent, global_reviewer_schema
 from devloop.models import CodexRunResult, CodexUsage, RunPaths, RunStatus
+from devloop.project_global_review import _agent_command_observations, _historical_blocking, _historical_problem_provenance
 
 class Client:
  def __init__(self,value): self.value=value; self.calls=0
@@ -27,6 +29,10 @@ class GlobalReviewerTests(unittest.TestCase):
   client=Client(payload()); GlobalReviewerAgent(client,runs_dir=self.root/'runs').review(self.root,{'technical_profile':{'identifier':'python-unittest','evidence_kind':'unittest-text'}},('REQ-1','REQ-2'))
   self.assertIn('"identifier": "python-unittest"',client.prompt)
   self.assertIn('technical_profile',client.prompt)
+ def test_global_prompt_has_utf8_and_observation_limits(self):
+  client=Client(payload()); GlobalReviewerAgent(client,runs_dir=self.root/'runs').review(self.root,{'agent_command_observations':{'complete':True}},('REQ-1','REQ-2'))
+  self.assertIn('Get-Content -Encoding UTF8',client.prompt)
+  self.assertIn('absence d’infraction observée n’est pas une garantie technique absolue',client.prompt)
  def test_global_unmet_requirement_requires_changes(self):
   value=payload(('failed','passed'),'changes_required'); value['blocking_problems']=['missing']; run=GlobalReviewerAgent(Client(value),runs_dir=self.root/'runs').review(self.root,{},('REQ-1','REQ-2'))
   self.assertEqual(run.report.requirements[0].status,'failed')
@@ -46,3 +52,53 @@ class GlobalReviewerTests(unittest.TestCase):
     value=payload(); value['historical_reassessment']=rows; value['omitted_requirements']=[]
     run=GlobalReviewerAgent(Client(value),runs_dir=self.root/'runs').review(self.root,{},('REQ-1','REQ-2'),historical_ids=(('TASK-01','DL-ISSUE-001'),))
     self.assertIsNone(run.report); self.assertIn('exactly once',run.validation_error)
+ def test_command_observations_are_bounded_and_do_not_claim_absence(self):
+  runs=self.root/'runs'; planner=runs/'planner'; developer=runs/'developer'
+  planner.mkdir(parents=True); developer.mkdir(parents=True)
+  planner.joinpath('events.jsonl').write_text(json.dumps({'type':'item.completed','item':{'id':'one','type':'command_execution','command':'powershell Get-Content -Encoding UTF8 PROJECT.md'}})+'\n',encoding='utf-8')
+  developer.joinpath('events.jsonl').write_text(json.dumps({'type':'item.started','item':{'id':'pending','type':'command_execution','command':'docker.exe run ignored'}})+'\n'+json.dumps({'type':'item.completed','item':{'id':'two','type':'command_execution','command':'npm install unexpected'}})+'\n',encoding='utf-8')
+  summary=_agent_command_observations({'planner_logs':str(planner)},[{'steps':[{'stage':'implementation','logs':str(developer)}]}],runs)
+  self.assertEqual(summary['command_events_observed'],2); self.assertEqual(summary['restricted_host_tool_commands_observed'],['npm'])
+  self.assertTrue(summary['complete']); self.assertIn('ne constitue pas une garantie technique absolue',summary['limitation'])
+ def test_missing_log_is_explicitly_incomplete(self):
+  runs=self.root/'runs'; runs.mkdir()
+  summary=_agent_command_observations({'planner_logs':str(runs/'missing')},[],runs)
+  self.assertFalse(summary['complete']); self.assertEqual(summary['logs_read'],0)
+  self.assertEqual(summary['log_issues'],[{'run_id':'missing','reason':'journal_manquant'}])
+ def test_command_after_256_kib_is_observed_without_raw_command_exposure(self):
+  runs=self.root/'runs'; planner=runs/'planner'; planner.mkdir(parents=True)
+  filler=json.dumps({'type':'item.completed','item':{'id':'ignored','type':'agent_message'}})+'\n'
+  command=json.dumps({'type':'item.completed','item':{'id':'late','type':'command_execution','command':'C:/trusted/npm.ps1 install'}})+'\n'
+  planner.joinpath('events.jsonl').write_text(filler*3500+command,encoding='utf-8')
+  summary=_agent_command_observations({'planner_logs':str(planner)},[],runs)
+  self.assertGreater((planner/'events.jsonl').stat().st_size,262144)
+  self.assertEqual(summary['command_events_observed'],1); self.assertEqual(summary['restricted_host_tool_commands_observed'],['npm'])
+  self.assertTrue(summary['complete']); self.assertNotIn('C:/trusted',json.dumps(summary))
+ def test_truncated_or_malformed_log_is_never_complete(self):
+  runs=self.root/'runs'; planner=runs/'planner'; planner.mkdir(parents=True)
+  planner.joinpath('events.jsonl').write_text('{not-json}\n'+json.dumps({'type':'item.completed','item':{'id':'later','type':'command_execution','command':'npm.cmd install'}})+'\n',encoding='utf-8')
+  with patch('devloop.project_global_review._MAX_COMMAND_LOG_BYTES',8):
+   summary=_agent_command_observations({'planner_logs':str(planner)},[],runs)
+  self.assertFalse(summary['complete'])
+  self.assertTrue(any(item['reason'] in {'evenement_json_malforme','journal_tronque'} for item in summary['log_issues']))
+ def test_duplicate_event_ids_are_deduplicated_per_session(self):
+  runs=self.root/'runs'; first=runs/'first'; second=runs/'second'; first.mkdir(parents=True); second.mkdir(parents=True)
+  event=lambda command: json.dumps({'type':'item.completed','item':{'id':'same','type':'command_execution','command':command}})+'\n'
+  first.joinpath('events.jsonl').write_text(event('npm.cmd install'),encoding='utf-8')
+  second.joinpath('events.jsonl').write_text(event('docker.exe build'),encoding='utf-8')
+  summary=_agent_command_observations({'planner_logs':str(first)},[{'steps':[{'stage':'review','logs':str(second)}]}],runs)
+  self.assertEqual(summary['command_events_observed'],2)
+  self.assertEqual(summary['restricted_host_tool_commands_observed'],['docker','npm'])
+ def test_resolution_uncertain_non_blocking_history_stays_non_blocking(self):
+  context={'open_problems':[{'task':'T3','problem':{'id':'DL-ISSUE-001','status':'resolution_uncertain','history':[{'blocking':False}]}}]}
+  self.assertFalse(_historical_blocking(context,'T3','DL-ISSUE-001'))
+  self.assertEqual(_historical_problem_provenance(context),[{'task_id':'T3','problem_id':'DL-ISSUE-001','status':'resolution_uncertain','blocking':False,'latest_review_blocking':False}])
+ def test_verified_utf8_is_not_confused_with_a_terminal_misdecode(self):
+  source=self.root/'source.txt'; source.write_bytes('Dépense française'.encode('utf-8'))
+  self.assertEqual(source.read_text(encoding='utf-8'),'Dépense française')
+  self.assertNotEqual(source.read_bytes().decode('cp1252'),'Dépense française')
+  source.write_bytes(b'\xff')
+  with self.assertRaises(UnicodeDecodeError): source.read_text(encoding='utf-8')
+ def test_genuine_blocking_historical_problem_remains_blocking(self):
+  context={'open_problems':[{'task':'T3','problem':{'id':'DL-ISSUE-002','status':'open','history':[{'blocking':True}]}}]}
+  self.assertTrue(_historical_blocking(context,'T3','DL-ISSUE-002'))

@@ -1,6 +1,6 @@
 """Independent semantic review after deterministic project validation."""
 from __future__ import annotations
-import json, os
+import json, os, re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from .agents.global_reviewer import GlobalReviewerAgent, validate_historical_reassessment
@@ -48,7 +48,9 @@ class ProjectGlobalReviewer:
             return self._persist(directory,run_id,"blocked",validation.reason,payload)
         if not _validation_evidence_is_coherent(validation,directory,state,project,saved):
             return self._persist(directory,run_id,"blocked","deterministic validation evidence is incoherent",payload)
-        context=_load_json(directory/"context.json"); plan=_load_json(self._validator._plans.open(str(saved["plan_id"])).plan)
+        context=_load_json(directory/"context.json")
+        plan_paths=self._validator._plans.open(str(saved["plan_id"]))
+        plan=_load_json(plan_paths.plan)
         requirements=tuple(item["id"] for item in plan.get("requirements",[]) if isinstance(item,dict) and isinstance(item.get("id"),str))
         children=[]
         for task in state.get("completed",[]):
@@ -58,6 +60,9 @@ class ProjectGlobalReviewer:
         tests=validation.report.get("global_tests") if isinstance(validation.report,dict) else {}
         profile=TECHNICAL_PROFILES.resolve(str(saved.get("test_preset",PYTHON_UNITTEST_PROFILE.identifier)))
         evidence={**payload,"specification":_specification(self._validator, saved),"plan":plan,"context":context,"task_reports":children,"historical_problem_ids":historical,
+                  "historical_problems":_historical_problem_provenance(context),
+                  "agent_command_observations":_agent_command_observations(
+                      _load_json(plan_paths.report), children, self._runs.parent / "runs"),
                   "technical_profile":{"identifier":profile.identifier,"technology":profile.technology,"evidence_kind":profile.evidence_kind,"automated_tests":profile.automated_tests,"protected_test_roots":list(profile.protected_test_roots)},
                   "deterministic_controls":{"verified_by":"DevLoop","validation_report_verified":True,
                   "project_run_id":run_id,"expected_head":state.get("expected_head"),"global_tests_status":tests.get("status") if isinstance(tests,dict) else None,
@@ -113,6 +118,134 @@ def _historical_blocking(context:dict[str,object],task_id:object,problem_id:obje
                 return problem.get("status")=="open" and isinstance(latest,dict) and latest.get("blocking") is True
             return problem.get("blocking") is True or problem.get("severity")=="blocking"
     return False
+def _historical_problem_provenance(context:dict[str,object])->list[dict[str,object]]:
+    """Expose persisted issue severity without turning a limitation into a defect."""
+    rows=[]
+    for item in context.get("open_problems",[]) if isinstance(context.get("open_problems"),list) else []:
+        problem=item.get("problem") if isinstance(item,dict) else None
+        task_id=item.get("task") if isinstance(item,dict) else None
+        problem_id=problem.get("id") if isinstance(problem,dict) else None
+        if not isinstance(task_id,str) or not isinstance(problem_id,str):
+            continue
+        history=problem.get("history") if isinstance(problem.get("history"),list) else []
+        latest=history[-1] if history and isinstance(history[-1],dict) else {}
+        rows.append({"task_id":task_id,"problem_id":problem_id,"status":problem.get("status"),
+                     "blocking":_historical_blocking(context,task_id,problem_id),
+                     "latest_review_blocking":latest.get("blocking") if isinstance(latest.get("blocking"),bool) else None})
+    return rows
+
+_RESTRICTED_HOST_TOOL = re.compile(r"(?i)(?<![\w.-])(npm|npx|pnpm|yarn|pip(?:3)?|docker|corepack)(?:\.(?:cmd|exe|ps1))?(?![\w.-])")
+_MAX_COMMAND_LOG_BYTES = 1024 * 1024
+_MAX_COMMAND_LOG_LINES = 4096
+_MAX_COMMAND_LOG_LINE_BYTES = 64 * 1024
+_MAX_COMMAND_LOGS = 32
+_MAX_COMMAND_LOG_ISSUES = 32
+
+def _agent_command_observations(plan_report:dict[str,object], children:list[dict[str,object]], runs_dir:Path)->dict[str,object]:
+    """Summarise known Codex command events without exposing their raw contents.
+
+    Paths come solely from persisted DevLoop reports and must resolve below the
+    configured runs directory. Missing or malformed logs make the scope
+    incomplete; an empty restricted-tool list never becomes a proof of absence.
+    """
+    candidates=[]
+    planner_log=plan_report.get("planner_logs") if isinstance(plan_report,dict) else None
+    if isinstance(planner_log,str): candidates.append(planner_log)
+    for child in children:
+        steps=child.get("steps") if isinstance(child,dict) else None
+        for step in steps if isinstance(steps,list) else []:
+            if not isinstance(step,dict) or step.get("stage") not in {"implementation","correction","review"}:
+                continue
+            logs=step.get("logs")
+            if isinstance(logs,str): candidates.append(logs)
+    root=runs_dir.resolve(); paths=[]; issues=[]
+    for raw in candidates:
+        path,reason=_safe_command_log_directory(raw,root)
+        if reason is not None:
+            _append_command_log_issue(issues,Path(raw).name if raw else "unknown",reason)
+        elif path not in paths:
+            if len(paths)>=_MAX_COMMAND_LOGS:
+                _append_command_log_issue(issues,path.name,"trop_de_journaux")
+            else:
+                paths.append(path)
+    read=0; commands=0; restricted=set()
+    for path in paths:
+        events=path/"events.jsonl"
+        if _unsafe_path(events):
+            _append_command_log_issue(issues,path.name,"lien_ou_point_de_reanalyse")
+            continue
+        if not events.is_file():
+            _append_command_log_issue(issues,path.name,"events_manquant")
+            continue
+        count,tools,log_issues=_read_command_events(events)
+        read+=1; commands+=count; restricted.update(tools)
+        for reason in log_issues:
+            _append_command_log_issue(issues,path.name,reason)
+    return {"source":"persisted DevLoop Codex event logs","logs_referenced":len(candidates),"logs_read":read,
+            "complete":not issues and read==len(candidates)==len(paths),"agent_run_ids":[path.name for path in paths][:16],
+            "command_events_observed":commands,"restricted_host_tool_commands_observed":sorted(restricted),
+            "log_issues":issues,
+            "limitation":"Les journaux disponibles décrivent seulement les commandes observées ; leur absence ne constitue pas une garantie technique absolue."}
+
+def _safe_command_log_directory(raw:str, root:Path)->tuple[Path|None,str|None]:
+    try:
+        candidate=Path(raw)
+        if not candidate.is_absolute(): return None,"chemin_non_absolu"
+        lexical=candidate.absolute(); relative=lexical.relative_to(root)
+    except (OSError,ValueError):
+        return None,"chemin_hors_repertoire_autorise"
+    current=root
+    for part in relative.parts:
+        current=current/part
+        if _unsafe_path(current): return None,"lien_ou_point_de_reanalyse"
+    if not lexical.is_dir(): return None,"journal_manquant"
+    try:
+        if lexical.resolve().parent!=root: return None,"chemin_hors_repertoire_autorise"
+    except OSError:
+        return None,"journal_illisible"
+    return lexical,None
+
+def _unsafe_path(path:Path)->bool:
+    try:
+        details=os.lstat(path)
+    except OSError:
+        return False
+    return path.is_symlink() or bool(getattr(details,"st_file_attributes",0)&0x400)
+
+def _read_command_events(events:Path)->tuple[int,set[str],list[str]]:
+    """Read a bounded UTF-8 JSONL event stream without retaining raw commands."""
+    commands=0; tools=set(); issues=[]; seen=set(); consumed=0; lines=0
+    try:
+        with events.open("rb") as handle:
+            while lines<_MAX_COMMAND_LOG_LINES and consumed<_MAX_COMMAND_LOG_BYTES:
+                limit=min(_MAX_COMMAND_LOG_LINE_BYTES+1,_MAX_COMMAND_LOG_BYTES-consumed)
+                raw=handle.readline(limit)
+                if not raw: break
+                consumed+=len(raw); lines+=1
+                if len(raw)>_MAX_COMMAND_LOG_LINE_BYTES:
+                    issues.append("ligne_trop_longue"); break
+                try: event=json.loads(raw.decode("utf-8"))
+                except UnicodeDecodeError:
+                    issues.append("journal_utf8_illisible"); continue
+                except json.JSONDecodeError:
+                    issues.append("evenement_json_malforme"); continue
+                item=event.get("item") if isinstance(event,dict) else None
+                if not isinstance(item,dict) or event.get("type")!="item.completed" or item.get("type")!="command_execution": continue
+                identity=item.get("id"); command=item.get("command")
+                if not isinstance(identity,str) or not isinstance(command,str):
+                    issues.append("evenement_commande_malforme"); continue
+                if identity in seen: continue
+                seen.add(identity); commands+=1
+                tools.update(match.group(1).lower() for match in _RESTRICTED_HOST_TOOL.finditer(command))
+            if (lines>=_MAX_COMMAND_LOG_LINES or consumed>=_MAX_COMMAND_LOG_BYTES) and handle.read(1):
+                issues.append("journal_tronque")
+    except OSError:
+        issues.append("journal_illisible")
+    return commands,tools,issues
+
+def _append_command_log_issue(issues:list[dict[str,str]], run_id:str, reason:str)->None:
+    if len(issues)<_MAX_COMMAND_LOG_ISSUES:
+        issues.append({"run_id":run_id,"reason":reason})
 def _checkpoint_provenance(state:dict[str,object])->list[dict[str,object]]:
     """Expose only checkpoint facts verified by the deterministic validator.
 

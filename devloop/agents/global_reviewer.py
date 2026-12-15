@@ -7,6 +7,7 @@ from importlib.resources import files
 from pathlib import Path
 from ..config import JsonValue
 from ..models import CodexRunResult, RunStatus
+from ..agent_instructions import UTF8_FILE_HANDLING_INSTRUCTIONS
 from .developer import CodexRunner, validate_git_target_project
 
 @dataclass(frozen=True, slots=True)
@@ -28,7 +29,8 @@ class GlobalReviewerAgent:
                model: str | None=None, reasoning_effort: str | None=None, timeout_seconds: float=600., historical_ids: tuple[tuple[str,str],...]=()) -> GlobalReviewerRun:
         project=validate_git_target_project(project_dir, require_clean=False)
         prompt=files("devloop").joinpath("prompts","global_reviewer.md").read_text(encoding="utf-8").format(
-            requirement_ids="\n".join(f"- {item}" for item in requirement_ids), evidence=json.dumps(evidence,ensure_ascii=False,indent=2))
+            requirement_ids="\n".join(f"- {item}" for item in requirement_ids), evidence=json.dumps(evidence,ensure_ascii=False,indent=2),
+            utf8_file_handling=UTF8_FILE_HANDLING_INSTRUCTIONS)
         result=self._client.run(prompt,project,sandbox="read-only",timeout_seconds=timeout_seconds,model=model,
             runs_dir=self._runs_dir,output_schema=global_reviewer_schema(),reasoning_effort=reasoning_effort)
         if result.status is not RunStatus.SUCCEEDED: return GlobalReviewerRun(result,None)

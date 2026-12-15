@@ -13,6 +13,7 @@ from ..models import CodexRunResult, RunStatus
 from ..tasks import DevelopmentTask
 from ..test_runner import TestReport, TestStatus, failure_diagnostic, project_fingerprint
 from ..test_policy import AgentTestPolicy
+from ..agent_instructions import UTF8_FILE_HANDLING_INSTRUCTIONS
 from .developer import CodexRunner, validate_git_target_project
 
 
@@ -132,6 +133,7 @@ class ReviewerAgent:
             test_report=test_evidence,
             shared_context=shared_context or "- Aucun contexte historique.",
             test_execution_instructions=test_policy.reviewer_instructions(),
+            utf8_file_handling=UTF8_FILE_HANDLING_INSTRUCTIONS,
         )
 
 

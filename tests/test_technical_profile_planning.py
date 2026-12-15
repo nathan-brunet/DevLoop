@@ -78,6 +78,16 @@ class TechnicalProfilePlanningTests(unittest.TestCase):
             self._planner().create(self.project, self.specification, test_preset="unknown")
         self.assertEqual(self.client.calls, [])
 
+    def test_planner_receives_utf8_and_transversal_constraint_instructions(self) -> None:
+        with patch("devloop.project_planner.validate_git_target_project", return_value=self.project), \
+             patch("devloop.project_planner.git_head", return_value="head"), \
+             patch("devloop.project_planner.project_fingerprint", return_value="fingerprint"):
+            self._planner().create(self.project, self.specification)
+
+        prompt = self.client.calls[0]["prompt"]
+        self.assertIn("Get-Content -Encoding UTF8", prompt)
+        self.assertIn("contraintes transversales", prompt)
+
     def test_legacy_plan_defaults_to_python_profile_for_tasks_and_project_run(self) -> None:
         store = PlanStore(self.plans)
         specification = load_specification(self.specification)

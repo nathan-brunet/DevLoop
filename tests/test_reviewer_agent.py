@@ -159,6 +159,13 @@ class ReviewerAgentTests(unittest.TestCase):
         self.assertIn("preuve attendue : unittest-text", prompt)
         self.assertIn("ne lance pas Docker", prompt)
 
+    def test_utf8_instruction_is_transmitted_to_reviewer(self) -> None:
+        client = FakeClient(self._result(report=self.report))
+        with self._git_target():
+            ReviewerAgent(client).review(self.task, self.project)
+        self.assertIn("Get-Content -Encoding UTF8", client.calls[0]["prompt"])
+        self.assertIn("Ne corrige jamais", client.calls[0]["prompt"])
+
     def test_schema_accepts_statuses_and_rejects_extra_property(self) -> None:
         validator = validator_for(reviewer_schema())(reviewer_schema())
         for status in ("approved", "changes_required", "blocked"):
