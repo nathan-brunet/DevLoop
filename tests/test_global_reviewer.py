@@ -32,7 +32,17 @@ class GlobalReviewerTests(unittest.TestCase):
  def test_global_prompt_has_utf8_and_observation_limits(self):
   client=Client(payload()); GlobalReviewerAgent(client,runs_dir=self.root/'runs').review(self.root,{'agent_command_observations':{'complete':True}},('REQ-1','REQ-2'))
   self.assertIn('Get-Content -Encoding UTF8',client.prompt)
-  self.assertIn('absence d’infraction observée n’est pas une garantie technique absolue',client.prompt)
+  self.assertIn('sans garantir',client.prompt)
+  self.assertIn('sans certification exhaustive',client.prompt)
+  self.assertIn('certification exhaustive ne suffit pas',client.prompt)
+ def test_global_prompt_distinguishes_scoped_procedural_evidence_from_a_violation(self):
+  evidence={'agent_command_observations':{'complete':True,'restricted_host_tool_commands_observed':[]},
+            'deterministic_controls':{'checkpoints':[{'created_by':'DevLoop deterministic checkpoint manager','verified':True}]}}
+  client=Client(payload()); GlobalReviewerAgent(client,runs_dir=self.root/'runs').review(self.root,evidence,('REQ-1','REQ-2'))
+  self.assertIn('preuves pertinentes',client.prompt)
+  self.assertIn('violation',client.prompt)
+  self.assertIn('journaux sont incomplets, manquants, contradictoires',client.prompt)
+  self.assertIn('trace Git ou un journal établissant un commit manuel reste une violation',client.prompt)
  def test_global_unmet_requirement_requires_changes(self):
   value=payload(('failed','passed'),'changes_required'); value['blocking_problems']=['missing']; run=GlobalReviewerAgent(Client(value),runs_dir=self.root/'runs').review(self.root,{},('REQ-1','REQ-2'))
   self.assertEqual(run.report.requirements[0].status,'failed')
