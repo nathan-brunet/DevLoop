@@ -107,6 +107,19 @@ depends_on = []
         data = _payload(); data["tasks"][2]["component_ids"] = ["client"]
         self.assertEqual(self._create(data).status, "invalid")
 
+    def test_v2_schema_omits_unique_items_but_python_rejects_duplicate_attribution(self) -> None:
+        self._create()
+        schema = self.client.calls[0][2]["output_schema"]
+        component_ids = schema["properties"]["tasks"]["items"]["properties"]["component_ids"]
+        self.assertNotIn("uniqueItems", component_ids)
+        self.assertEqual(component_ids["items"]["enum"], ["client", "service"])
+
+        duplicate = _payload()
+        duplicate["tasks"][0]["component_ids"] = ["service", "service"]
+        result = self._create(duplicate)
+        self.assertEqual(result.status, "invalid")
+        self.assertIn("task TASK-001 has duplicate component attribution", result.validation.errors)
+
     def test_v2_task_generation_is_idempotent_and_preserves_component_context(self) -> None:
         result = self._create(); generated = TaskGenerator(plans_dir=self.plans).generate(result.paths.directory.name)
         again = TaskGenerator(plans_dir=self.plans).generate(result.paths.directory.name)

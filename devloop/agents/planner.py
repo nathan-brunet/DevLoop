@@ -40,5 +40,5 @@ def planner_schema(component_ids:tuple[str,...]=())->dict[str,JsonValue]:
   task=schema["properties"]["tasks"]["items"]
   task["required"].extend(["scope_kind","component_ids"])
   task["properties"]["scope_kind"]={"type":"string","enum":["components","project"]}
-  task["properties"]["component_ids"]={"type":"array","items":{"type":"string","enum":list(component_ids)},"uniqueItems":True}
+  task["properties"]["component_ids"]={"type":"array","items":{"type":"string","enum":list(component_ids)}}
  return schema
