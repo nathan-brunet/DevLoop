@@ -321,6 +321,20 @@ class MultiComponentGlobalValidationTests(unittest.TestCase):
         self.assertNotEqual(state["status"], "succeeded")
         self.assertEqual(global_reviewer_calls, 0)
 
+    def test_global_validation_stops_between_components_after_worktree_mutation(self) -> None:
+        def mutate_after_first_global_component(number: int, component: Path, preset: str) -> bool:
+            if number == 9:
+                (component.parent / "ui" / "index.html").write_text("<main>mutated</main>\n", encoding="utf-8")
+            return False
+
+        result, state, global_reviewer_calls, technical_validations = self._run_nominal_scenario(
+            test_runner_failure=mutate_after_first_global_component,
+        )
+
+        self.assertEqual((result.status, global_reviewer_calls, technical_validations), ("failed", 0, 9))
+        self.assertEqual(state["status"], "failed")
+        self.assertIn("modified validated project content", result.reason)
+
     def test_global_review_refuses_missing_requirement(self) -> None:
         incomplete_report = GlobalReviewerReport("approved", "ok", (), (), (), (), (), ())
         result, state, global_reviewer_calls, technical_validations = self._run_nominal_scenario(
@@ -363,6 +377,108 @@ class MultiComponentGlobalValidationTests(unittest.TestCase):
                              official_registry)
 
         self._run_nominal_scenario(post_execution=validate_independently)
+
+    def test_independent_validation_after_tasks_only_uses_fresh_evidence(self) -> None:
+        def validate_independently(validator, result, test_calls) -> None:
+            state_path = result.directory / "project-state.json"
+            official_state = state_path.read_text(encoding="utf-8")
+            registry = json.loads(official_state)["validation_evidence_registry"]
+            self.assertFalse((result.directory / "global-validation.json").exists())
+            independent = validator.validate(result.directory.name, allow_local_test_execution=True)
+            self.assertEqual(independent.status, "succeeded", independent.reason)
+            evidence = json.loads(independent.report_path.read_text(encoding="utf-8"))["global_tests"]
+            runs = {item["report"]["run_id"] for item in evidence["results"]}
+            paths = {item["report_path"] for item in evidence["results"]}
+            self.assertTrue(runs.isdisjoint({item["run_id"] for item in registry}))
+            self.assertTrue(paths.isdisjoint({item["report_path"] for item in registry}))
+            self.assertEqual(state_path.read_text(encoding="utf-8"), official_state)
+            self.assertEqual(len(test_calls), 10)
+
+        self._run_nominal_scenario(tasks_only=True, post_execution=validate_independently)
+
+    def test_independent_global_review_after_succeeded_preserves_official_evidence(self) -> None:
+        def review_independently(validator, result, test_calls) -> None:
+            directory = result.directory
+            state_path = directory / "project-state.json"
+            official_paths = (directory / "global-validation.json", directory / "global-review.json")
+            before_state = state_path.read_bytes()
+            before_official = tuple(path.read_bytes() for path in official_paths)
+
+            class Agent:
+                def review(self, worktree, evidence, requirement_ids, **kwargs):
+                    requirements = tuple(RequirementAssessment(item, "passed", "evidence") for item in requirement_ids)
+                    run = directory.parent.parent / "independent-review-agent"; run.mkdir()
+                    paths = RunPaths(run, run / "prompt", run / "events", run / "stderr", run / "response", run / "metadata")
+                    return GlobalReviewerRun(CodexRunResult(RunStatus.SUCCEEDED, None, 0, 0.0, paths,
+                        usage=CodexUsage(input_tokens=1, output_tokens=1)),
+                        GlobalReviewerReport("approved", "ok", requirements, (), (), (), (), ()))
+
+            reviewer = ProjectGlobalReviewer(Agent(), validator, project_runs_dir=directory.parent,
+                                             locks_dir=directory.parent.parent / "locks")
+            independent = reviewer.review(result.run_id, allow_local_test_execution=True)
+            self.assertEqual(independent.status, "approved", independent.reason)
+            self.assertEqual(independent.report_path.name, "global-review-independent.json")
+            self.assertEqual(len(test_calls), 12)
+            self.assertEqual(state_path.read_bytes(), before_state)
+            self.assertEqual(tuple(path.read_bytes() for path in official_paths), before_official)
+
+        self._run_nominal_scenario(post_execution=review_independently)
+
+    def test_independent_global_review_after_tasks_completed_preserves_state(self) -> None:
+        def review_independently(validator, result, test_calls) -> None:
+            directory = result.directory; state_path = directory / "project-state.json"
+            before_state = state_path.read_bytes()
+            self.assertFalse((directory / "global-validation.json").exists())
+
+            class Agent:
+                def review(self, worktree, evidence, requirement_ids, **kwargs):
+                    requirements = tuple(RequirementAssessment(item, "passed", "evidence") for item in requirement_ids)
+                    run = directory.parent.parent / "independent-tasks-agent"; run.mkdir()
+                    paths = RunPaths(run, run / "prompt", run / "events", run / "stderr", run / "response", run / "metadata")
+                    return GlobalReviewerRun(CodexRunResult(RunStatus.SUCCEEDED, None, 0, 0.0, paths,
+                        usage=CodexUsage(input_tokens=1, output_tokens=1)),
+                        GlobalReviewerReport("approved", "ok", requirements, (), (), (), (), ()))
+
+            reviewer = ProjectGlobalReviewer(Agent(), validator, project_runs_dir=directory.parent,
+                                             locks_dir=directory.parent.parent / "locks")
+            independent = reviewer.review(result.run_id, allow_local_test_execution=True)
+            self.assertEqual(independent.status, "approved", independent.reason)
+            self.assertTrue((directory / "global-validation-independent.json").is_file())
+            self.assertTrue((directory / "global-review-independent.json").is_file())
+            self.assertEqual(len(test_calls), 10)
+            self.assertEqual(state_path.read_bytes(), before_state)
+
+        self._run_nominal_scenario(tasks_only=True, post_execution=review_independently)
+
+    def test_independent_global_review_refuses_changed_official_digest(self) -> None:
+        def review_with_changed_official_digest(validator, result, test_calls) -> None:
+            directory = result.directory; state_path = directory / "project-state.json"
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            state["final_validation"]["deterministic"]["sha256"] = "0" * 64
+            state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            before_registry = state["validation_evidence_registry"]
+            before_budget = state["budget"]
+            official_reports = tuple((directory / name).read_bytes()
+                                     for name in ("global-validation.json", "global-review.json"))
+
+            class Agent:
+                def review(self, *args, **kwargs):
+                    raise AssertionError("the semantic reviewer must not run")
+
+            reviewer = ProjectGlobalReviewer(Agent(), validator, project_runs_dir=directory.parent,
+                                             locks_dir=directory.parent.parent / "locks")
+            independent = reviewer.review(result.run_id, allow_local_test_execution=True)
+            self.assertEqual(independent.status, "blocked")
+            self.assertIn("incoherent", independent.reason)
+            after = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(after["validation_evidence_registry"], before_registry)
+            self.assertEqual(after["status"], "succeeded")
+            self.assertEqual(after["budget"], before_budget)
+            self.assertEqual(tuple((directory / name).read_bytes()
+                                   for name in ("global-validation.json", "global-review.json")), official_reports)
+            self.assertEqual(len(test_calls), 12)
+
+        self._run_nominal_scenario(post_execution=review_with_changed_official_digest)
 
     def test_global_validation_refuses_tampered_historical_evidence(self) -> None:
         def tamper_historical_evidence(directory: Path, test_calls: list[tuple[str, str]]) -> None:
@@ -628,6 +744,22 @@ class MultiComponentGlobalValidationTests(unittest.TestCase):
         result, _, calls, validations = self._run_nominal_scenario(
             interrupt_after_task="TASK-2", initial_max_agent_calls=10, resume_max_agent_calls=20,
             before_resume=tamper_child_report, expected_resume_error="validation evidence",
+        )
+        self.assertEqual((result.status, calls, validations), ("interrupted", 0, 2))
+
+    def test_multicomponent_reconciliation_refuses_last_batch_content_mismatch(self) -> None:
+        def tamper_last_batch(stopped, state: dict[str, object], runner: ProjectOrchestrator) -> None:
+            workflow_id = state["active_workflow_id"]
+            report_path = stopped.directory.parent / "workflows" / workflow_id / "report.json"
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            batch = next(step["multi_component_batch"] for step in report["steps"] if "multi_component_batch" in step)
+            batch["worktree_fingerprint"] = "0" * 64
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            self.assertFalse(runner.status(stopped.run_id)["checkpoint_reconciliation_eligible"])
+
+        result, _, calls, validations = self._run_nominal_scenario(
+            interrupt_after_task="TASK-2", initial_max_agent_calls=10, resume_max_agent_calls=20,
+            before_resume=tamper_last_batch, expected_resume_error="validation evidence",
         )
         self.assertEqual((result.status, calls, validations), ("interrupted", 0, 2))
 

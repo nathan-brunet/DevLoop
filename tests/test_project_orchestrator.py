@@ -23,6 +23,7 @@ from devloop.project_validation import ProjectValidationResult
 from devloop.project_global_review import GlobalReviewResult, ProjectGlobalReviewer
 from devloop.agents.global_reviewer import GlobalReviewerReport, GlobalReviewerRun, RequirementAssessment
 from devloop.project_context import save as save_context
+from devloop.project_config import ProjectComponent
 from devloop.task_generator import TaskGenerator
 from devloop.test_runner import TestReport, TestRunPaths, TestStatus, project_fingerprint
 from devloop.workspace import WorkspaceManager
@@ -160,6 +161,47 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
         return ProjectOrchestrator(factory, plans_dir=store.root, project_runs_dir=self.root / "project-runs",
             workspace_manager=WorkspaceManager(workspaces_dir=self.root / "workspaces"), locks_dir=self.locks,
             final_validation=final_validation)
+
+    def _multi_component_metadata(self, database_engine: str) -> SimpleNamespace:
+        backend = ProjectComponent("backend", "backend", "laravel-api", "docker", "laravel:local",
+            "640m", "0.75", 96, database_engine, "mysql:8.4" if database_engine == "mysql" else None, ())
+        frontend = ProjectComponent("frontend", "frontend", "react-vite", "docker", "react:local",
+            "512m", "1", 128, None, None, ("backend",))
+        return SimpleNamespace(multi_component=True, components=(backend, frontend))
+
+    def _multi_component_preflight(self, database_engine: str):
+        runner = ProjectOrchestrator(lambda manager, runs: None)
+        config = ProjectRunConfig("plan", self.project, "multi-component", allow_docker_test_execution=True,
+                                  enable_final_validation=True)
+        images = {"laravel:local": "sha256:laravel", "react:local": "sha256:react"}
+        verification = lambda options, profile: SimpleNamespace(image_id=images[options.image])
+        return runner, config, verification
+
+    def test_multicomponent_preflight_accepts_laravel_sqlite_and_react(self) -> None:
+        runner, config, verification = self._multi_component_preflight("sqlite")
+        with patch("devloop.docker_runner.DockerRunner.verify", side_effect=verification) as verify:
+            images, mysql = runner._validate_authorization(config, self._multi_component_metadata("sqlite"))
+        self.assertEqual(images, {"backend": "sha256:laravel", "frontend": "sha256:react"})
+        self.assertEqual(mysql, {})
+        self.assertEqual(verify.call_count, 2)
+
+    def test_multicomponent_preflight_accepts_laravel_mysql_and_react_distinct_identities(self) -> None:
+        runner, config, verification = self._multi_component_preflight("mysql")
+        service = SimpleNamespace(mysql_image_id="sha256:mysql", client_image_id="sha256:laravel")
+        with (patch("devloop.docker_runner.DockerRunner.verify", side_effect=verification) as verify,
+              patch("devloop.docker_services.DockerServiceManager.verify", return_value=service) as service_verify):
+            images, mysql = runner._validate_authorization(config, self._multi_component_metadata("mysql"))
+        self.assertEqual(images, {"backend": "sha256:laravel", "frontend": "sha256:react"})
+        self.assertEqual(mysql, {"backend": ("sha256:mysql", "sha256:laravel")})
+        self.assertEqual((verify.call_count, service_verify.call_count), (2, 1))
+
+    def test_multicomponent_preflight_rejects_mysql_client_identity_divergence(self) -> None:
+        runner, config, verification = self._multi_component_preflight("mysql")
+        service = SimpleNamespace(mysql_image_id="sha256:mysql", client_image_id="sha256:other")
+        with (patch("devloop.docker_runner.DockerRunner.verify", side_effect=verification),
+              patch("devloop.docker_services.DockerServiceManager.verify", return_value=service)):
+            with self.assertRaisesRegex(ValueError, "client image identity"):
+                runner._validate_authorization(config, self._multi_component_metadata("mysql"))
 
     def test_project_budget_is_shared_across_tasks(self) -> None:
         result, developer = self.execute(["TASK-001", "TASK-002", "TASK-003"], config_kwargs={"max_agent_calls": 4})

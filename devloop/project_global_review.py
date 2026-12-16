@@ -297,7 +297,31 @@ def _validation_evidence_is_coherent(validation:ProjectValidationResult,director
     if isinstance(reference,dict) and Path(str(reference.get("path",""))).resolve()==validation.report_path.resolve() and reference.get("sha256")!=_sha256(validation.report_path): return False
     checks=persisted.get("checks"); tests=persisted.get("global_tests")
     multi = saved.get("test_preset") == "multi-component"
-    technical = _multi_component_global_evidence_is_coherent(tests, state, saved, work)
+    official_path = directory / "global-validation.json"
+    if validation.report_path.name == "global-validation-independent.json" and official_path.is_file():
+        # The final Project Run state is the durable owner of an official
+        # report, regardless of the technical profile being reviewed.
+        if (not isinstance(reference, dict) or
+                Path(str(reference.get("path", ""))).resolve() != official_path.resolve() or
+                reference.get("sha256") != _sha256(official_path)):
+            return False
+    if multi and validation.report_path.name == "global-validation-independent.json":
+        if official_path.is_file():
+            try:
+                official = _load_json(official_path)
+            except ValueError:
+                return False
+            official_tests = official.get("global_tests") if isinstance(official, dict) else None
+            technical = (isinstance(official, dict) and official.get("status") == "succeeded" and
+                         _multi_component_global_evidence_is_coherent(official_tests, state, saved, work) and
+                         _multi_component_global_evidence_is_coherent(tests, state, saved, work,
+                                                                      independent=True))
+        else:
+            technical = (state.get("status") == "tasks_completed" and
+                         _multi_component_global_evidence_is_coherent(tests, state, saved, work,
+                                                                      independent=True))
+    else:
+        technical = _multi_component_global_evidence_is_coherent(tests, state, saved, work)
     mono = (isinstance(tests,dict) and tests.get("backend")==saved.get("test_backend","local") and tests.get("exit_code")==0 and
             evidence_has_effective_validation(tests, expected_profile=str(saved.get("test_preset", ""))) and tests.get("project_fingerprint")==project_fingerprint(work))
     return (persisted==validation.report and persisted.get("run_id")==state.get("run_id") and persisted.get("status")=="succeeded" and
@@ -307,7 +331,8 @@ def _validation_evidence_is_coherent(validation:ProjectValidationResult,director
 
 
 def _multi_component_global_evidence_is_coherent(tests: object, state: dict[str, object],
-                                                  saved: dict[str, object], worktree: Path) -> bool:
+                                                  saved: dict[str, object], worktree: Path, *,
+                                                  independent: bool = False) -> bool:
     """Validate persisted batch fields before a read-only global review.
 
     The JSON report is re-read rather than trusting its summary.  This is the
@@ -331,6 +356,8 @@ def _multi_component_global_evidence_is_coherent(tests: object, state: dict[str,
             len(tests["results"]) != len(expected)):
         return False
     identities = state.get("component_image_identities") if isinstance(state.get("component_image_identities"), dict) else {}
+    mysql_identities = (state.get("component_mysql_image_identities")
+                        if isinstance(state.get("component_mysql_image_identities"), dict) else {})
     seen_runs: set[str] = set(); seen_reports: set[Path] = set()
     for identifier, component, row in zip(expected, scope.validations, tests["results"]):
         if not isinstance(row, dict) or row.get("component_id") != identifier or row.get("path") != component.path:
@@ -366,12 +393,22 @@ def _multi_component_global_evidence_is_coherent(tests: object, state: dict[str,
             return False
         if component.laravel_database_engine is not None and report.get("database_engine") != component.laravel_database_engine:
             return False
+        expected_mysql = mysql_identities.get(identifier)
+        if component.laravel_database_engine == "mysql" and mysql_identities:
+            if (not isinstance(expected_mysql, (list, tuple)) or len(expected_mysql) != 2 or
+                    not all(isinstance(item, str) and item for item in expected_mysql) or
+                    report.get("mysql_image_identity") != expected_mysql[0] or
+                    report.get("image_identity") != expected_mysql[1]):
+                return False
         if component.test_backend == "docker" and (report.get("image_identity") != identities.get(identifier) or
                                                      not report.get("snapshot_fingerprint") or report.get("cleanup") != "removed"):
             return False
         seen_runs.add(run_id); seen_reports.add(report_path)
     registry = state.get("validation_evidence_registry")
-    if registry is None: return True
+    if registry is None:
+        # Legacy evidence predates the durable registry; new Project Runs
+        # always persist it and therefore never use this compatibility path.
+        return not independent
     if not isinstance(registry, list): return False
     expected_registry = {(str(row["report"]["run_id"]), str(Path(str(row["report_path"])).resolve()), str(row["report_sha256"])) for row in tests["results"]}
     observed_registry: set[tuple[str, str, str]] = set()
@@ -382,6 +419,13 @@ def _multi_component_global_evidence_is_coherent(tests: object, state: dict[str,
         key = (run_id, str(Path(report_path).resolve()), digest)
         if key in observed_registry: return False
         observed_registry.add(key)
+    if independent:
+        registered_runs = {str(item.get("run_id")) for item in registry if isinstance(item, dict)}
+        registered_paths = {str(Path(str(item.get("report_path"))).resolve()) for item in registry if isinstance(item, dict)}
+        current_runs = {str(row["report"]["run_id"]) for row in tests["results"]}
+        current_paths = {str(Path(str(row["report_path"])).resolve()) for row in tests["results"]}
+        return (len(current_runs) == len(tests["results"]) and len(current_paths) == len(tests["results"]) and
+                current_runs.isdisjoint(registered_runs) and current_paths.isdisjoint(registered_paths))
     return observed_registry == expected_registry
 def _snapshot(directory:Path,state:dict[str,object],project:Path)->dict[str,object]:
     workspace=state.get("workspace",{}); work=Path(str(workspace.get("directory"))) if isinstance(workspace,dict) else project

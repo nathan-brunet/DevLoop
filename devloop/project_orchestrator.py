@@ -18,7 +18,7 @@ from .orchestrator import Orchestrator, OrchestratorConfig, OrchestratorResult, 
 from .planning import PlanStore, git_head, load_persisted_plan_metadata, plan_from_json, validate_plan
 from .task_generator import GeneratedTaskSet, TaskGenerator
 from .targets import validate_git_target_project
-from .test_runner import project_fingerprint
+from .test_runner import evidence_has_effective_validation, project_fingerprint
 from .technical_profiles import PYTHON_UNITTEST_PROFILE, TECHNICAL_PROFILES
 from .multicomponent_execution import MultiComponentTaskScope, scope_from_persisted
 from .project_config import ProjectComponent, resolve_component_path
@@ -591,6 +591,7 @@ class ProjectOrchestrator:
             from .project_validation import ProjectValidator
             batches = [item.get("multi_component_batch") for item in report.get("steps", [])
                        if isinstance(item, dict) and isinstance(item.get("multi_component_batch"), dict)]
+            self._validate_reconciliation_last_batch(saved, state, task_id, batches, workspace, report)
             additions = _validation_registry_from_batches(batches)
             checked = copy.deepcopy(state)
             checked_task = checked["tasks"].get(task_id)
@@ -622,6 +623,42 @@ class ProjectOrchestrator:
                                               completed, task_id, checkpoint, report)
         self._validate_reconciliation_budget(state, limits)
         return project, task_order, task_paths, completed, workspace, expected_head, context, artifacts
+
+    def _validate_reconciliation_last_batch(self, saved: dict[str, object], state: dict[str, object], task_id: str,
+                                            batches: list[object], workspace: WorkspaceInfo,
+                                            report: dict[str, object]) -> None:
+        """Check only the checkpoint-approved iteration, never stale corrections."""
+        metadata = self._plan_metadata(str(saved.get("plan_id", "")))
+        scope = self._task_scope(str(saved.get("plan_id", "")), task_id, metadata)
+        batch = batches[-1] if batches else None
+        checkpoint = report.get("checkpoint") if isinstance(report.get("checkpoint"), dict) else {}
+        approved = checkpoint.get("approved_fingerprint") if isinstance(checkpoint, dict) else None
+        expected = tuple(item.identifier for item in scope.validations)
+        if (not isinstance(batch, dict) or batch.get("task_id") != task_id or
+                batch.get("expected_components") != list(expected) or batch.get("status") != "passed" or
+                batch.get("unexecuted") not in ([], ()) or batch.get("worktree_fingerprint") != approved or
+                not isinstance(batch.get("results"), list) or len(batch["results"]) != len(expected)):
+            raise ValueError("active child validation evidence is incoherent")
+        images = state.get("component_image_identities") if isinstance(state.get("component_image_identities"), dict) else {}
+        mysql = state.get("component_mysql_image_identities") if isinstance(state.get("component_mysql_image_identities"), dict) else {}
+        for identifier, component, evidence in zip(expected, scope.validations, batch["results"]):
+            report_data = evidence.get("report") if isinstance(evidence, dict) else None
+            target = workspace.workspace_dir / component.path
+            if (not isinstance(evidence, dict) or evidence.get("component_id") != identifier or
+                    evidence.get("path") != component.path or evidence.get("component_fingerprint") != project_fingerprint(target) or
+                    not isinstance(report_data, dict) or report_data.get("status") != "passed" or
+                    report_data.get("technical_profile") != component.test_preset or
+                    report_data.get("backend") != component.test_backend or
+                    not evidence_has_effective_validation(report_data, expected_profile=component.test_preset)):
+                raise ValueError("active child validation evidence is incoherent")
+            if component.test_backend == "docker" and report_data.get("image_identity") != images.get(identifier):
+                raise ValueError("active child Docker validation identity is incoherent")
+            if component.laravel_database_engine == "mysql":
+                expected_mysql = mysql.get(identifier)
+                if (not isinstance(expected_mysql, (list, tuple)) or len(expected_mysql) != 2 or
+                        report_data.get("mysql_image_identity") != expected_mysql[0] or
+                        report_data.get("image_identity") != expected_mysql[1]):
+                    raise ValueError("active child MySQL validation identity is incoherent")
 
     def _validate_checkpoint_evidence(self, report: dict[str, object], workspace: WorkspaceInfo,
                                       parent_head: str) -> str:
@@ -1266,6 +1303,8 @@ class ProjectOrchestrator:
                             component.mysql_image or "", component.docker_image or "",
                             component.docker_memory or "768m", component.docker_cpus or "1",
                             component.docker_pids_limit or 128))
+                        if service.client_image_id != verification.image_id:
+                            raise ValueError("MySQL service client image identity is incoherent with the component image")
                         mysql_identities[component.identifier] = (service.mysql_image_id, service.client_image_id)
             return identities, mysql_identities
         if config.test_backend == "docker":
@@ -1335,7 +1374,7 @@ class ProjectOrchestrator:
         if config.test_preset == "multi-component":
             state["multi_component"] = True
             state["resume_eligible"] = False
-            state["resume_reason"] = "multi-component project runs are not resumable before milestone 4.5.4"
+            state["resume_reason"] = "resume eligibility is established after a durable task boundary"
         self._write(directory, "config.json", {**asdict(config), "project_dir": str(project)})
         self._write(directory, "state.json", state)
         (directory / "events.jsonl").write_text("", encoding="utf-8")

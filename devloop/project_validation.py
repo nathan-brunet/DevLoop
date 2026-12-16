@@ -5,6 +5,7 @@ import json
 import os
 import uuid
 import hashlib
+import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -14,7 +15,7 @@ from .project_context import FORMAT_VERSION as CONTEXT_FORMAT_VERSION
 from .project_orchestrator import (_changed_files, _completed_tasks, _context_matches,
                                    _load_json, _resume_task_paths, _sha256,
                                    _verify_resume_workspace, _workspace_from_state,
-                                   _worktree_artifacts_from_state)
+                                   _worktree_artifacts_from_state, _child_protected_artifacts)
 from .project_state import ProjectStateStore
 from .targets import validate_git_target_project
 from .test_runner import TestReport, TestRunner, TestStatus, evidence_has_effective_validation, project_fingerprint
@@ -79,13 +80,15 @@ class ProjectValidator:
             "semantic_validation": "not_performed", "checks": {}, "global_tests": None}
         try:
             workspace=self._structural_checks(directory,state,saved,report)
-            before={"head":git_head(workspace.workspace_dir),"fingerprint":project_fingerprint(workspace.workspace_dir),"clean":not bool(_git_status(workspace.workspace_dir))}
+            project = Path(str(saved.get("project_dir", ""))).resolve()
+            before=_global_integrity_snapshot(workspace.workspace_dir, project, state)
             test_report=self._run_tests(workspace.workspace_dir,saved,allow_local_test_execution,allow_docker_test_execution,
-                                        test_timeout_seconds, state=state)
+                                        test_timeout_seconds, state=state, integrity_snapshot=before,
+                                        original_project=project)
             report["global_tests"]=test_report.as_evidence()
-            after={"head":git_head(workspace.workspace_dir),"fingerprint":project_fingerprint(workspace.workspace_dir),"clean":not bool(_git_status(workspace.workspace_dir))}
+            after=_global_integrity_snapshot(workspace.workspace_dir, project, state)
             if before!=after: raise ValueError("global tests modified validated project content")
-            self._validate_global_test_evidence(test_report,saved,before["fingerprint"],state,workspace.workspace_dir)
+            self._validate_global_test_evidence(test_report,saved,before["worktree_fingerprint"],state,workspace.workspace_dir)
             if isinstance(test_report, ValidationBatch) and report_name == "global-validation.json":
                 _register_global_validation_evidence(state, test_report)
                 ProjectStateStore(directory).save(state)
@@ -321,7 +324,9 @@ class ProjectValidator:
             raise ValueError("global Docker test cleanup is incoherent")
 
     def _run_tests(self, workspace: Path, saved: dict[str, object], allow_local: bool, allow_docker: bool,
-                   timeout_override: float | None = None, *, state: dict[str, object] | None = None) -> TestReport | ValidationBatch:
+                   timeout_override: float | None = None, *, state: dict[str, object] | None = None,
+                   integrity_snapshot: dict[str, object] | None = None,
+                   original_project: Path | None = None) -> TestReport | ValidationBatch:
         if saved.get("test_preset") == "multi-component":
             if state is None or not isinstance(state.get("components"), list):
                 raise ValueError("multi-component configuration is unavailable")
@@ -338,6 +343,10 @@ class ProjectValidator:
             import time
             deadline=time.monotonic()+timeout
             for index, component in enumerate(scope.validations):
+                if (integrity_snapshot is not None and original_project is not None and
+                        _global_integrity_snapshot(workspace, original_project, state) != integrity_snapshot):
+                    unexecuted.extend((item.identifier, "project integrity changed during global validation")
+                                      for item in scope.validations[index:]); break
                 remaining=deadline-time.monotonic()
                 if remaining <= 0:
                     unexecuted.extend((item.identifier, "global validation deadline reached") for item in scope.validations[index:]); break
@@ -349,10 +358,30 @@ class ProjectValidator:
                     if not allow_docker: raise ValueError("Docker global tests require --allow-docker-test-execution")
                     from .docker_runner import DockerOptions
                     report=self._tests.run_preset(target,component.test_preset,allow_local_execution=False,timeout_seconds=remaining,backend="docker",docker_options=DockerOptions(component.docker_image or "",component.docker_memory or "512m",component.docker_cpus or "1",component.docker_pids_limit or 128),allow_docker_execution=True,laravel_database_engine=component.laravel_database_engine or "sqlite",mysql_image=component.mysql_image)
+                if (integrity_snapshot is not None and original_project is not None and
+                        _global_integrity_snapshot(workspace, original_project, state) != integrity_snapshot):
+                    unexecuted.append((component.identifier, "project integrity changed during global validation"))
+                    unexecuted.extend((item.identifier, "not executed after integrity failure") for item in scope.validations[index+1:])
+                    break
                 evidence = ComponentValidationEvidence(component.identifier,component.path,project_fingerprint(target),report)
                 identities = state.get("component_image_identities")
                 expected_image = identities.get(component.identifier) if isinstance(identities, dict) else None
-                if not evidence.provenance_coherent(component, workspace, expected_image if isinstance(expected_image, str) else None):
+                mysql_identities = state.get("component_mysql_image_identities")
+                expected_mysql = mysql_identities.get(component.identifier) if isinstance(mysql_identities, dict) else None
+                valid_mysql_identity = (isinstance(expected_mysql, (list, tuple)) and len(expected_mysql) == 2 and
+                                        all(isinstance(item, str) and item for item in expected_mysql))
+                if component.laravel_database_engine == "mysql" and isinstance(mysql_identities, dict) and not valid_mysql_identity:
+                    unexecuted.append((component.identifier, "persisted MySQL service image identity is incoherent"))
+                    unexecuted.extend((item.identifier, "not executed after evidence integrity failure") for item in scope.validations[index+1:])
+                    break
+                if (valid_mysql_identity and isinstance(expected_image, str) and expected_mysql[1] != expected_image):
+                    unexecuted.append((component.identifier, "persisted MySQL client image identity is incoherent"))
+                    unexecuted.extend((item.identifier, "not executed after evidence integrity failure") for item in scope.validations[index+1:])
+                    break
+                expected_mysql_image = expected_mysql[0] if valid_mysql_identity else None
+                if not evidence.provenance_coherent(component, workspace,
+                                                   expected_image if isinstance(expected_image, str) else None,
+                                                   expected_mysql_image):
                     unexecuted.append((component.identifier,"incoherent TestRunner validation evidence"))
                     unexecuted.extend((item.identifier,"not executed after evidence integrity failure") for item in scope.validations[index+1:])
                     break
@@ -414,6 +443,27 @@ def _register_global_validation_evidence(state: dict[str, object], batch: Valida
             raise ValueError("global validation evidence was already used in this Project Run")
         seen.add(key); additions.append(item)
     state["validation_evidence_registry"] = [*registry, *additions]
+
+
+def _global_integrity_snapshot(worktree: Path, original: Path, state: dict[str, object]) -> dict[str, object]:
+    """Capture every durable boundary that global validation must not alter."""
+    def git_value(path: Path, *arguments: str) -> str:
+        completed = subprocess.run(["git", "-C", str(path), *arguments], text=True, encoding="utf-8",
+                                   capture_output=True, check=True)
+        return completed.stdout
+    protected = {**_child_protected_artifacts(state), **_worktree_artifacts_from_state(state)}
+    try:
+        artifacts = {path: _sha256(Path(path)) for path in protected}
+    except OSError as exc:
+        raise ValueError("protected artifact changed during global validation") from exc
+    return {"worktree_head": git_head(worktree), "worktree_branch": git_value(worktree, "branch", "--show-current"),
+            "worktree_index": hashlib.sha256(git_value(worktree, "ls-files", "--stage", "-z").encode()).hexdigest(),
+            "worktree_status": git_value(worktree, "status", "--porcelain"),
+            "worktree_fingerprint": project_fingerprint(worktree), "original_head": git_head(original),
+            "original_branch": git_value(original, "branch", "--show-current"),
+            "original_index": hashlib.sha256(git_value(original, "ls-files", "--stage", "-z").encode()).hexdigest(),
+            "original_status": git_value(original, "status", "--porcelain"),
+            "original_fingerprint": project_fingerprint(original), "artifacts": artifacts}
 
 def _git_status(path: Path) -> str:
     import subprocess

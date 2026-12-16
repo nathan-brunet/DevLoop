@@ -853,6 +853,7 @@ class Orchestrator:
         """Reject absent authorization/Docker prerequisites before side effects."""
         if config.multi_component_scope is not None:
             identities: dict[str, str] = {}
+            mysql_identities: dict[str, str] = {}
             for component in config.multi_component_scope.validations:
                 if component.test_backend == "local":
                     if not config.allow_local_test_execution:
@@ -872,6 +873,7 @@ class Orchestrator:
                     expected_service = {key: (mysql, client) for key, mysql, client in config.component_mysql_image_identities}.get(component.identifier)
                     if expected_service is not None and expected_service != (service.mysql_image_id, service.client_image_id):
                         raise ValueError("persisted MySQL service image identity no longer matches the local image")
+                    mysql_identities[component.identifier] = service.mysql_image_id
                 expected = dict(config.component_image_identities).get(component.identifier)
                 if expected is not None and expected != verified.image_id:
                     raise ValueError("persisted Docker image identity no longer matches the local image")
@@ -880,6 +882,7 @@ class Orchestrator:
             if any(expected_identities.get(identifier) != image_id for identifier, image_id in identities.items()):
                 raise ValueError("persisted Docker component identities are incoherent")
             self._expected_component_images = identities
+            self._expected_component_mysql_images = mysql_identities
             return None
         if config.test_backend == "local":
             if not config.allow_local_test_execution:
@@ -941,7 +944,8 @@ class Orchestrator:
                         project_fingerprint(target), report)
                     if not evidence.provenance_coherent(
                             component, project,
-                            getattr(self, "_expected_component_images", {}).get(component.identifier)):
+                            getattr(self, "_expected_component_images", {}).get(component.identifier),
+                            getattr(self, "_expected_component_mysql_images", {}).get(component.identifier)):
                         raise ValueError("TestRunner validation evidence is incoherent")
                     reference = _validation_reference(evidence)
                     seen = getattr(self, "_seen_validation_refs", set(config.prior_validation_refs))
@@ -1129,6 +1133,7 @@ def _test_event(report: TestReport | ValidationBatch) -> dict[str, object]:
             "duration_seconds": report.duration_seconds, "error_message": report.error_message,
             "project_fingerprint": report.project_fingerprint, "backend": report.backend,
             "image_identity": report.image_identity, "snapshot_fingerprint": report.snapshot_fingerprint,
+            "mysql_image_identity": report.mysql_image_identity,
             "isolation": report.isolation, "cleanup": report.cleanup,
             "snapshot_duration_seconds": report.snapshot_duration_seconds,
             "container_duration_seconds": report.container_duration_seconds,
@@ -1282,7 +1287,8 @@ def _test_from_event(value: object) -> TestReport | None:
                           technical_profile=value.get("technical_profile") if isinstance(value.get("technical_profile"),str) else None,
                           evidence_kind=value.get("evidence_kind") if isinstance(value.get("evidence_kind"),str) else None,
                           controls_executed=value.get("controls_executed") if isinstance(value.get("controls_executed"),int) and not isinstance(value.get("controls_executed"),bool) else None,
-                          database_engine=value.get("database_engine") if isinstance(value.get("database_engine"), str) else None)
+                          database_engine=value.get("database_engine") if isinstance(value.get("database_engine"), str) else None,
+                          mysql_image_identity=value.get("mysql_image_identity") if isinstance(value.get("mysql_image_identity"), str) else None)
     except (KeyError, TypeError, ValueError):
         return None
 

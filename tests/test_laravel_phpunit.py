@@ -168,13 +168,14 @@ class LaravelPhpunitTests(unittest.TestCase):
         verify.assert_not_called()
 
     def test_mysql_path_uses_owned_service_without_persisting_its_command(self) -> None:
-        options = DockerOptions("devloop-laravel-api:local")
+        options = DockerOptions("devloop-laravel-api:local", "640m", "0.75", 96)
         runner = TestRunner(runs_dir=self.root / "runs")
         snapshot_dir = self.root / "devloop-docker-snapshot"; snapshot_dir.mkdir()
         snapshot = type("Snapshot", (), {"fingerprint": "snapshot", "directory": snapshot_dir})()
         verification = type("Verification", (), {"image_id": "sha256:" + "a" * 64, "endpoint": "npipe://local"})()
         service = type("Service", (), {
-            "verification": type("ServiceVerification", (), {"client_image_id": "sha256:" + "b" * 64})(),
+            "verification": type("ServiceVerification", (), {"mysql_image_id": "sha256:" + "c" * 64,
+                                                                 "client_image_id": "sha256:" + "b" * 64})(),
             "run_laravel_application": lambda self, path, timeout_seconds: MySQLClientExecution(0, _proof(engine="mysql"), ""),
             "close": lambda self: ServiceCleanup("removed", "absent", "removed", "removed"),
         })()
@@ -190,8 +191,11 @@ class LaravelPhpunitTests(unittest.TestCase):
         self.assertEqual(report.command, ("docker", "run", "<laravel-api-mysql>"))
         self.assertEqual(report.isolation["database"], "mysql")
         self.assertEqual(report.database_engine, "mysql")
+        self.assertEqual(report.mysql_image_identity, "sha256:" + "c" * 64)
+        self.assertEqual(json.loads(report.paths.report.read_text(encoding="utf-8"))["mysql_image_identity"],
+                         "sha256:" + "c" * 64)
         service_options = start.call_args.args[0]
-        self.assertEqual((service_options.memory, service_options.cpus, service_options.pids_limit), ("512m", "1", 128))
+        self.assertEqual((service_options.memory, service_options.cpus, service_options.pids_limit), ("640m", "0.75", 96))
 
     def test_database_choice_is_persisted_for_workflow_and_project_resume(self) -> None:
         config = OrchestratorConfig(self.project, self.project / "TASK.md", LARAVEL_API_PROFILE_IDENTIFIER, False,

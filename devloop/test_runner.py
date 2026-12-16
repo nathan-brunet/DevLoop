@@ -66,6 +66,7 @@ class TestReport:
     evidence_kind: str | None = None
     controls_executed: int | None = None
     database_engine: str | None = None
+    mysql_image_identity: str | None = None
 
     @property
     def has_effective_validation(self) -> bool:
@@ -95,6 +96,7 @@ class TestReport:
             "evidence_kind": self.evidence_kind,
             "controls_executed": self.controls_executed,
             "database_engine": self.database_engine,
+            "mysql_image_identity": self.mysql_image_identity,
         }
 
 
@@ -281,11 +283,13 @@ class TestRunner:
                     })()
                     image_identity = service.verification.client_image_id
                     isolation = {"network": "internal", "database": "mysql", "cleanup": service_cleanup.complete}
+                    mysql_image_identity = service.verification.mysql_image_id
                 else:
                     execution = runner.run(snapshot, options, verification, profile=technical_profile,
                                            timeout_seconds=timeout_seconds)
                     image_identity = verification.image_id
                     isolation = _docker_isolation(options, verification.endpoint, technical_profile.container_tmpfs)
+                    mysql_image_identity = None
                 stdout, stderr = execution.stdout, execution.stderr
                 interpretation = technical_profile.result_interpreter.interpret(execution.exit_code, stdout, stderr)
                 if technical_profile.identifier == LARAVEL_API_PROFILE_IDENTIFIER and interpretation.succeeded:
@@ -304,7 +308,8 @@ class TestRunner:
                     backend="docker", image_identity=image_identity, snapshot_fingerprint=snapshot.fingerprint,
                     isolation=isolation, cleanup=execution.cleanup,
                     snapshot_duration_seconds=snapshot_duration, container_duration_seconds=execution.execution_duration_seconds,
-                    cleanup_duration_seconds=execution.cleanup_duration_seconds)
+                    cleanup_duration_seconds=execution.cleanup_duration_seconds,
+                    mysql_image_identity=mysql_image_identity)
                 self._persist(report, stdout, stderr); return report
             except subprocess.TimeoutExpired as exc:
                 stdout, stderr = _as_text(exc.stdout), _as_text(exc.stderr)
@@ -400,6 +405,7 @@ class TestRunner:
             "evidence_kind": report.evidence_kind,
             "controls_executed": report.controls_executed,
             "database_engine": report.database_engine,
+            "mysql_image_identity": report.mysql_image_identity,
         }
         report.paths.report.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 

@@ -113,7 +113,8 @@ class ComponentValidationEvidence:
                 "report_sha256": self.report_sha256}
 
     def provenance_coherent(self, component: ComponentValidation, worktree: Path,
-                            expected_image_identity: str | None = None) -> bool:
+                            expected_image_identity: str | None = None,
+                            expected_mysql_image_identity: str | None = None) -> bool:
         """Check one received report before the next component is launched.
 
         This intentionally says nothing about whether the application passed:
@@ -150,6 +151,7 @@ class ComponentValidationEvidence:
                             ("backend", report.backend), ("evidence_kind", report.evidence_kind),
                             ("tests_run", report.tests_run), ("controls_executed", report.controls_executed),
                             ("database_engine", report.database_engine), ("image_identity", report.image_identity),
+                            ("mysql_image_identity", report.mysql_image_identity),
                             ("snapshot_fingerprint", report.snapshot_fingerprint), ("isolation", report.isolation),
                             ("cleanup", report.cleanup)):
             if durable.get(key) != actual:
@@ -157,6 +159,11 @@ class ComponentValidationEvidence:
         if report.technical_profile != component.test_preset or report.backend != component.test_backend:
             return False
         if component.laravel_database_engine is not None and report.database_engine != component.laravel_database_engine:
+            return False
+        if (component.laravel_database_engine == "mysql" and
+                (report.isolation is None or report.isolation.get("database") != "mysql")):
+            return False
+        if expected_mysql_image_identity is not None and report.mysql_image_identity != expected_mysql_image_identity:
             return False
         if report.status is TestStatus.PASSED and report.exit_code != 0:
             return False

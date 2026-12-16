@@ -339,16 +339,26 @@ python -m devloop project-run --plan plan-<id> --project ..\mon-projet --tasks-o
   --allow-local-test-execution --allow-docker-test-execution
 ```
 
-`--tasks-only` est obligatoire. Les presets, backends, images Docker et moteurs SQL viennent de la configuration technique persistée dans le plan ; les options techniques globales sont refusées. Une tâche `components` valide exactement les composants déclarés ; une tâche `project` les valide tous dans l’ordre déterministe des dépendances. Chaque validation conserve son `TestReport` propre dans un lot typé : DevLoop ne fabrique pas un faux rapport unique mélangeant tests PHPUnit, compilation et contrôles déterministes.
+`--tasks-only` est optionnel : sans cette option, DevLoop exécute la validation puis la revue globales après les tâches. Les presets, backends, images Docker et moteurs SQL viennent de la configuration technique persistée dans le plan ; les options techniques globales sont refusées. Une tâche `components` valide exactement les composants déclarés ; une tâche `project` les valide tous dans l’ordre déterministe des dépendances. Chaque validation conserve son `TestReport` propre dans un lot typé : DevLoop ne fabrique pas un faux rapport unique mélangeant tests PHPUnit, compilation et contrôles déterministes.
 
 Un checkpoint reste unique et global à chaque tâche. DevLoop surveille les fichiers observés, les modes Git, les liens et
 les changements de périmètre ; ce contrôle n’est pas un sandbox inviolable face à un agent hostile. Un run v2 terminé
 reçoit `tasks_completed` : il ne conclut ni intégration fullstack ni validation globale. Sans `--tasks-only`, le parcours
 v2 exécute ensuite une validation indépendante de tous les composants, puis une revue globale en lecture seule. La preuve
 globale conserve un lot typé par composant, les rapports TestRunner durables, leurs empreintes et un registre de références
-unique partagé avec les preuves de tâches ; une preuve absente, modifiée ou réutilisée bloque la revue. La reprise v2 reste
-refusée dans cette version. `run --profile` reste mono-profil ; aucun champ
+unique partagé avec les preuves de tâches ; une preuve absente, modifiée ou réutilisée bloque la revue. La reprise V2 est
+possible uniquement aux frontières sûres persistées. `run --profile` reste mono-profil ; aucun champ
 TOML n’accorde une autorisation d’exécution.
+
+### Parcours complet multi-composants (4.5.5)
+
+Le contrat V2 associe le plan global et sa configuration persistée : chaque tâche indique les composants concernés, tandis que chaque composant conserve son preset, son backend, son image Docker et, pour Laravel, le moteur SQLite ou MySQL. Après les checkpoints de tâches, `project-run` réalise une validation globale technique de tous les composants puis une revue indépendante. Une exécution `--tasks-only` s'arrête volontairement à `tasks_completed`; une validation ou revue indépendante ultérieure écrit ses propres rapports et ne modifie ni le statut, ni le budget, ni le registre ou les rapports officiels.
+
+La reprise utilise toujours le même Project Run, worktree et branche. Elle est admise aux frontières persistées entre tâches, après la validation globale avant la revue, ou par réconciliation d'un checkpoint enfant déjà prouvé. Les empreintes, la chaîne Git, les preuves techniques et les identités d'images Docker/MySQL doivent alors encore concorder; une situation ambiguë est refusée.
+
+La recette Docker reste explicitement opt-in et ne tire ni ne construit aucune image. Préparez localement les images Laravel, React/Vite et, si nécessaire, `mysql:8.4`, puis activez `DEVLOOP_DOCKER_INTEGRATION=1` pour les tests d'intégration. Les preuves Laravel MySQL conservent l'identité réelle du client et du service; les limites CPU, mémoire et processus déclarées par composant sont transmises au conteneur de validation.
+
+Une compilation React/Vite et les tests Laravel sont des validations techniques de composants distinctes. Elles ne prouvent pas à elles seules une intégration fonctionnelle frontend/backend (navigation, HTTP réel, comportement navigateur ou contrat applicatif de bout en bout), qui reste hors du périmètre de cette recette.
 
 ## Rapports et preuves
 
