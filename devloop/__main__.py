@@ -159,7 +159,7 @@ def main(argv: list[str] | None = None) -> int:
                 preset=args.test_preset or (metadata.test_preset if metadata is not None else None) or PYTHON_UNITTEST_PROFILE.identifier; backend=args.test_backend or "local"; image=args.docker_image; engine=args.laravel_database_engine or "sqlite"; mysql=args.mysql_image; final=True
             result=ProjectOrchestrator(factory,progress=_progress(args.verbose),final_validation=final_validation).run(ProjectRunConfig(args.plan,args.project,preset,args.allow_local_test_execution,backend,image,args.allow_docker_test_execution,args.max_corrections,args.timeout,args.test_timeout,args.project_timeout,args.max_agent_calls,args.max_input_tokens,args.max_output_tokens,enable_final_validation=final,laravel_database_engine=engine,mysql_image=mysql,tasks_only=args.tasks_only))
         except ValueError as exc: print(f"Exécution projet impossible : {exc}"); return 2
-        suffix = "\nValidation globale : non effectuée (jalon 4.5.4)" if result.status == "tasks_completed" else ""
+        suffix = "\nValidation globale : non effectuée (--tasks-only)" if result.status == "tasks_completed" else ""
         print(f"Project run : {result.run_id}\nStatut : {result.status}\nTâches réussies : {', '.join(result.completed_tasks) or 'aucune'}\nArtefacts : {result.directory}{suffix}"); return 0 if result.status in {"succeeded", "tasks_completed"} else 1
     if args.command=="project-runs":
         root=Path(__file__).resolve().parents[1]/"project-runs"

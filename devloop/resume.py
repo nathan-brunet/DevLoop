@@ -44,7 +44,7 @@ class ResumeManager:
         store = RunStateStore.open(self._runs_dir / workflow_id)
         config, state = store.load_config(), store.load_state()
         if config.get("multi_component_scope") is not None or config.get("test_preset") == "multi-component":
-            raise ValueError("multi-component workflows are not resumable before milestone 4.5.4")
+            raise ValueError("multi-component child workflows may only resume through the Project Orchestrator")
         if config.get("persistence_format") != PERSISTENCE_FORMAT_VERSION or state.get("persistence_format") != PERSISTENCE_FORMAT_VERSION:
             raise ValueError("workflow persistence format is incompatible")
         if config.get("workflow_id") != workflow_id or state.get("workflow_id") != workflow_id:

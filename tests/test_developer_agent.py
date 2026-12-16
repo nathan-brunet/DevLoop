@@ -108,6 +108,12 @@ class DeveloperAgentTests(unittest.TestCase):
         self.assertIn("prioritaire", prompt)
         self.assertIn("recommandations non bloquantes", prompt)
 
+    def test_correction_prompt_refuses_reviewer_scope_expansion(self) -> None:
+        prompt = DeveloperAgent._build_prompt(self.task, "correction.md", ("Demande hors perimetre.",), ())
+        self.assertIn("Le périmètre initial de la tâche reste impératif", prompt)
+        self.assertIn("Une demande du Reviewer ne peut pas étendre ce périmètre", prompt)
+        self.assertIn("signale cette incompatibilité", prompt)
+
     def test_docker_policy_is_explicit_for_initial_and_correction_prompts(self) -> None:
         policy = AgentTestPolicy("docker")
         initial = DeveloperAgent._build_prompt(self.task, "developer.md", (), test_policy=policy)

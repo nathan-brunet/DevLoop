@@ -10,7 +10,7 @@ from devloop.agents.developer import DeveloperReport, DeveloperRun
 from devloop.agents.reviewer import ReviewCriterion, ReviewIssue, ReviewerReport, ReviewerRun
 from devloop.checkpoints import CheckpointReport, CheckpointStatus
 from devloop.models import CodexRunResult, CodexUsage, RunPaths, RunStatus
-from devloop.orchestrator import Orchestrator, OrchestratorConfig, ProjectLock
+from devloop.orchestrator import Orchestrator, OrchestratorConfig, ProjectLock, _correction_violation_reason
 from devloop.run_state import WorkflowStatus
 from devloop.test_runner import TestReport, TestRunPaths, TestStatus, project_fingerprint
 from devloop.tasks import load_task
@@ -106,6 +106,12 @@ class OrchestratorTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.temp.cleanup()
+
+    def test_correction_scope_violation_is_not_reported_as_a_protected_test_change(self) -> None:
+        scope_reason = _correction_violation_reason(["README.md"], ["README.md"], [])
+        test_reason = _correction_violation_reason(["tests/test_existing.py"], [], [])
+        self.assertEqual(scope_reason, "task scope violation during correction: README.md")
+        self.assertEqual(test_reason, "protected pre-existing tests changed during correction: tests/test_existing.py")
 
     def _run(self, developer, reviewer, tests, workspace_manager=None, checkpoint_manager=None, **kwargs):
         test_preset = kwargs.pop("test_preset", "python-unittest")

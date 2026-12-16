@@ -348,15 +348,20 @@ class Orchestrator:
                 if (config.original_project_fingerprint is not None and
                         project_fingerprint(original_project) != config.original_project_fingerprint):
                     changed.append("[original project changed]")
-            if scope_reference is not None and config.multi_component_scope is not None:
-                changed.extend(_scope_violations(project, scope_reference, config.multi_component_scope))
+            scope_changes = (_scope_violations(project, scope_reference, config.multi_component_scope)
+                             if scope_reference is not None and config.multi_component_scope is not None else [])
+            changed.extend(scope_changes)
             if changed:
                 changed = sorted(changed)
                 history.append({"stage": "protected_files_violation", "paths": changed, "reason": stage})
                 store.event("protected_files_violation", iteration=iterations, paths=changed, reason=stage)
                 self._save(store, "integrity_failed", iterations, corrections, initial_head, expected_fingerprint, history)
-                if stage == "correction" and not _protected_artifact_changes(protected_artifacts):
-                    raise ValueError("protected pre-existing tests changed during correction: " + ", ".join(changed))
+                if stage == "correction":
+                    correction_reason = _correction_violation_reason(
+                        changed, scope_changes, _protected_artifact_changes(protected_artifacts)
+                    )
+                    if correction_reason is not None:
+                        raise ValueError(correction_reason)
                 raise ValueError("protected files changed during " + stage + ": " + ", ".join(changed))
         try:
             with _HeldProjectLock(_required_parent_lock(config), original_project):
@@ -1244,7 +1249,7 @@ def _config_from_persistence(value: dict[str, object], allow_local_test_executio
     """Recreate only the documented configuration fields; never trust extra JSON."""
     try:
         if value.get("multi_component_scope") is not None:
-            raise ValueError("multi-component workflows are not resumable before milestone 4.5.4")
+            raise ValueError("multi-component child workflows may only resume through the Project Orchestrator")
         return OrchestratorConfig(Path(str(value["original_project_dir"])), Path(str(value["task"])),
             str(value["test_preset"]), allow_local_test_execution, max_corrections=int(value["max_corrections"]),
             test_backend=str(value.get("test_backend", "local")), docker_image=value.get("docker_image") if isinstance(value.get("docker_image"),str) else None,
@@ -1355,6 +1360,16 @@ def _scope_violations(project: Path, reference: dict[str, str], scope: MultiComp
     current = _scope_tree(project)
     altered = sorted(set(reference) | set(current))
     return [path for path in altered if reference.get(path) != current.get(path) and not validate_changed_path(scope, path)]
+
+
+def _correction_violation_reason(changed: list[str], scope_changes: list[str],
+                                 protected_artifact_changes: list[str]) -> str | None:
+    """Name a correction violation precisely without changing its fail-closed outcome."""
+    if scope_changes:
+        return "task scope violation during correction: " + ", ".join(scope_changes)
+    if changed and not protected_artifact_changes:
+        return "protected pre-existing tests changed during correction: " + ", ".join(changed)
+    return None
 
 
 def _validation_reference(evidence: ComponentValidationEvidence) -> tuple[str, str]:

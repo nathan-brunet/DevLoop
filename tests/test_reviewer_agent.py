@@ -78,6 +78,15 @@ class ReviewerAgentTests(unittest.TestCase):
         self.assertIn("main", call["prompt"])
         self.assertEqual(execution.report.status, "approved")
 
+    def test_prompt_limits_incremental_review_to_the_current_task_scope(self) -> None:
+        client = FakeClient(self._result(report=self.report))
+        with self._git_target():
+            ReviewerAgent(client).review(self.task, self.project)
+        prompt = client.calls[0]["prompt"]
+        self.assertIn("Une exigence globale peut être satisfaite progressivement", prompt)
+        self.assertIn("Ne demande jamais une correction hors du périmètre autorisé", prompt)
+        self.assertIn("Global Reviewer final", prompt)
+
     def test_optional_developer_report_is_included_as_declarative_context(self) -> None:
         client = FakeClient(self._result(report=self.report))
         with self._git_target():
