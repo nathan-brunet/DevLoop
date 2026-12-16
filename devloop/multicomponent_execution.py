@@ -112,6 +112,63 @@ class ComponentValidationEvidence:
                 "report": self.report.as_evidence(), "report_path": str(self.report.paths.report),
                 "report_sha256": self.report_sha256}
 
+    def provenance_coherent(self, component: ComponentValidation, worktree: Path,
+                            expected_image_identity: str | None = None) -> bool:
+        """Check one received report before the next component is launched.
+
+        This intentionally says nothing about whether the application passed:
+        a durable, correctly attributed failing report is usable by the
+        Reviewer and correction loop.  It only rejects substituted, stale or
+        technically contradictory evidence.
+        """
+        if self.component_id != component.identifier or self.path != component.path:
+            return False
+        try:
+            target = resolve_component_path(worktree, component.path)
+        except ValueError:
+            return False
+        report = self.report
+        if project_fingerprint(target) != self.component_fingerprint or report.project_fingerprint != self.component_fingerprint:
+            return False
+        if (report.paths.run_dir.name != report.run_id or report.paths.report != report.paths.run_dir / "report.json" or
+                report.stdout_log != report.paths.run_dir / "stdout.log" or report.stderr_log != report.paths.run_dir / "stderr.log"):
+            return False
+        try:
+            if (report.paths.report.is_symlink() or report.stdout_log.is_symlink() or report.stderr_log.is_symlink() or
+                    not report.paths.report.is_file() or not report.stdout_log.is_file() or not report.stderr_log.is_file()):
+                return False
+            if hashlib.sha256(report.paths.report.read_bytes()).hexdigest() != self.durable_report_sha256:
+                return False
+            durable = json.loads(report.paths.report.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return False
+        if not isinstance(durable, dict):
+            return False
+        for key, actual in (("run_id", report.run_id), ("status", report.status), ("command", list(report.command)),
+                            ("exit_code", report.exit_code), ("duration_seconds", report.duration_seconds),
+                            ("project_fingerprint", report.project_fingerprint), ("technical_profile", report.technical_profile),
+                            ("backend", report.backend), ("evidence_kind", report.evidence_kind),
+                            ("tests_run", report.tests_run), ("controls_executed", report.controls_executed),
+                            ("database_engine", report.database_engine), ("image_identity", report.image_identity),
+                            ("snapshot_fingerprint", report.snapshot_fingerprint), ("isolation", report.isolation),
+                            ("cleanup", report.cleanup)):
+            if durable.get(key) != actual:
+                return False
+        if report.technical_profile != component.test_preset or report.backend != component.test_backend:
+            return False
+        if component.laravel_database_engine is not None and report.database_engine != component.laravel_database_engine:
+            return False
+        if report.status is TestStatus.PASSED and report.exit_code != 0:
+            return False
+        if report.status is not TestStatus.PASSED and report.exit_code == 0:
+            return False
+        if component.test_backend == "docker":
+            if not report.image_identity or not report.snapshot_fingerprint or report.cleanup != "removed":
+                return False
+            if expected_image_identity is not None and report.image_identity != expected_image_identity:
+                return False
+        return True
+
 
 @dataclass(frozen=True, slots=True)
 class ValidationBatch:
@@ -203,58 +260,20 @@ class ValidationBatch:
                     evidence.path != component.path):
                 return False
             seen.add(evidence.component_id)
-            try:
-                path = resolve_component_path(worktree, component.path)
-            except ValueError:
-                return False
-            if project_fingerprint(path) != evidence.component_fingerprint:
-                return False
             report = evidence.report
             report_path = report.paths.report
-            if (report.paths.run_dir.name != report.run_id or report_path != report.paths.run_dir / "report.json" or
-                    report.stdout_log != report.paths.run_dir / "stdout.log" or
-                    report.stderr_log != report.paths.run_dir / "stderr.log"):
-                return False
-            try:
-                if report_path.is_symlink() or report.stdout_log.is_symlink() or report.stderr_log.is_symlink():
-                    return False
-                if not report.stdout_log.is_file() or not report.stderr_log.is_file():
-                    return False
-                if hashlib.sha256(report_path.read_bytes()).hexdigest() != evidence.durable_report_sha256:
-                    return False
-                payload = json.loads(report_path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeError, json.JSONDecodeError):
+            if not evidence.provenance_coherent(component, worktree, expected_images.get(component.identifier)):
                 return False
             try:
                 canonical_report_path = report_path.resolve()
             except OSError:
                 return False
-            if (not isinstance(payload, dict) or report.run_id in run_ids or
+            if (report.run_id in run_ids or
                     canonical_report_path in report_paths):
                 return False
             run_ids.add(report.run_id)
             report_paths.add(canonical_report_path)
-            # The durable payload is DevLoop evidence.  A TestReport returned by
-            # a collaborator cannot silently replace it in memory.
-            for key, actual in (("run_id", report.run_id), ("status", report.status), ("command", list(report.command)),
-                                ("exit_code", report.exit_code), ("duration_seconds", report.duration_seconds),
-                                ("project_fingerprint", report.project_fingerprint),
-                                ("technical_profile", report.technical_profile), ("backend", report.backend),
-                                ("evidence_kind", report.evidence_kind), ("tests_run", report.tests_run),
-                                ("controls_executed", report.controls_executed),
-                                ("database_engine", report.database_engine), ("image_identity", report.image_identity),
-                                ("snapshot_fingerprint", report.snapshot_fingerprint), ("isolation", report.isolation),
-                                ("cleanup", report.cleanup)):
-                if payload.get(key) != actual:
-                    return False
-            if (report.project_fingerprint != evidence.component_fingerprint or report.technical_profile != component.test_preset or
-                    report.backend != component.test_backend or
-                    (component.laravel_database_engine is not None and report.database_engine != component.laravel_database_engine) or
-                    not evidence_has_effective_validation(report.as_evidence(), expected_profile=component.test_preset)):
-                return False
-            if component.test_backend == "docker" and (not report.image_identity or not report.snapshot_fingerprint or report.cleanup != "removed"):
-                return False
-            if component.test_backend == "docker" and expected_images.get(component.identifier) != report.image_identity:
+            if not evidence_has_effective_validation(report.as_evidence(), expected_profile=component.test_preset):
                 return False
         return True
 

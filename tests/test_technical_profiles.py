@@ -88,7 +88,7 @@ class TechnicalProfileTests(unittest.TestCase):
         parser = build_parser()
         values = parser.parse_args(["project-run", "--plan", "plan-1", "--project", str(self.project)])
 
-        self.assertEqual(values.test_preset, "python-unittest")
+        self.assertIsNone(values.test_preset)
         plan = parser.parse_args(["plan", "--project", str(self.project), "--spec", "PROJECT.md",
                                   "--test-preset", "python-unittest"])
         self.assertEqual(plan.test_preset, "python-unittest")

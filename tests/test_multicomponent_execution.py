@@ -93,6 +93,12 @@ class MultiComponentExecutionContractsTests(unittest.TestCase):
                 ProjectRunConfig("plan", Path(directory), "multi-component", tasks_only=True,
                                  docker_image="untrusted:tag")
 
+    def test_multi_component_requires_global_validation_without_tasks_only(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, "requires global validation"):
+                ProjectRunConfig("plan", Path(directory), "multi-component", tasks_only=False,
+                                 enable_final_validation=False)
+
     def test_batch_requires_one_real_coherent_report_for_each_component(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             outer = Path(directory); root = outer / "project"; root.mkdir(); logs = outer / "runs"; logs.mkdir()

@@ -1,10 +1,11 @@
 """Independent semantic review after deterministic project validation."""
 from __future__ import annotations
-import json, os, re
+import hashlib, json, os, re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from .agents.global_reviewer import GlobalReviewerAgent, validate_historical_reassessment
 from .orchestrator import ProjectLock
+from .orchestrator import _scope_tree
 from .project_orchestrator import _child_protected_artifacts, _load_json, _sha256
 from .project_state import ProjectStateStore
 from .project_validation import ProjectValidationResult, ProjectValidator
@@ -12,6 +13,8 @@ from .test_runner import evidence_has_effective_validation
 from .technical_profiles import PYTHON_UNITTEST_PROFILE, TECHNICAL_PROFILES
 from .planning import git_head
 from .test_runner import project_fingerprint
+from .project_config import components_from_json
+from .multicomponent_execution import ComponentValidation, scope_from_persisted
 import subprocess
 from collections import Counter
 
@@ -39,8 +42,6 @@ class ProjectGlobalReviewer:
         if directory.parent!=self._runs.resolve() or not run_id.startswith("project-"): raise ValueError("invalid project run identifier")
         saved=_load_json(directory/"config.json"); project=Path(str(saved["project_dir"])).resolve(); lock.require_for(project)
         state=ProjectStateStore(directory).load()
-        if state.get("multi_component") is True or saved.get("test_preset") == "multi-component":
-            raise ValueError("global review for multi-component project runs is not available before milestone 4.5.4")
         validation=(deterministic_validation if deterministic_validation is not None else self._validator.validate_locked(
             run_id,lock,allow_local_test_execution=allow_local_test_execution,
             allow_docker_test_execution=allow_docker_test_execution,
@@ -60,12 +61,15 @@ class ProjectGlobalReviewer:
             if isinstance(entry,dict) and isinstance(entry.get("workflow_id"),str): children.append(_load_json(self._runs/"workflows"/entry["workflow_id"]/"report.json"))
         historical=_historical_ids(context)
         tests=validation.report.get("global_tests") if isinstance(validation.report,dict) else {}
-        profile=TECHNICAL_PROFILES.resolve(str(saved.get("test_preset",PYTHON_UNITTEST_PROFILE.identifier)))
+        profile=(TECHNICAL_PROFILES.resolve(str(saved.get("test_preset",PYTHON_UNITTEST_PROFILE.identifier)))
+                 if saved.get("test_preset") != "multi-component" else None)
+        components=state.get("components") if isinstance(state.get("components"),list) else []
         evidence={**payload,"specification":_specification(self._validator, saved),"plan":plan,"context":context,"task_reports":children,"historical_problem_ids":historical,
                   "historical_problems":_historical_problem_provenance(context),
                   "agent_command_observations":_agent_command_observations(
                       _load_json(plan_paths.report), children, self._runs.parent / "runs"),
-                  "technical_profile":{"identifier":profile.identifier,"technology":profile.technology,"evidence_kind":profile.evidence_kind,"automated_tests":profile.automated_tests,"protected_test_roots":list(profile.protected_test_roots)},
+                  "technical_profile":({"identifier":profile.identifier,"technology":profile.technology,"evidence_kind":profile.evidence_kind,"automated_tests":profile.automated_tests,"protected_test_roots":list(profile.protected_test_roots)} if profile else None),
+                  "components":components,
                   "deterministic_controls":{"verified_by":"DevLoop","validation_report_verified":True,
                   "project_run_id":run_id,"expected_head":state.get("expected_head"),"global_tests_status":tests.get("status") if isinstance(tests,dict) else None,
                   "test_project_fingerprint_verified":True,
@@ -88,6 +92,12 @@ class ProjectGlobalReviewer:
         for item in run.report.historical_reassessment:
             if isinstance(item,dict) and item.get("status")=="resolved" and not isinstance(item.get("evidence"),str): return self._persist(directory,run_id,"blocked","historical resolution lacks explicit evidence",payload)
         verdict=run.report.verdict
+        assessments = run.report.requirements
+        if (Counter(item.requirement_id for item in assessments) != Counter(requirements) or
+                any(item.status not in {"passed", "failed", "unverifiable"} for item in assessments)):
+            return self._persist(directory,run_id,"blocked","global reviewer requirements are incoherent",payload)
+        if verdict == "approved" and (any(item.status != "passed" for item in assessments) or run.report.blocking_problems):
+            return self._persist(directory,run_id,"blocked","global reviewer approved an incoherent verdict",payload)
         if verdict!="blocked" and any(isinstance(item,dict) and item.get("status")!="passed" for item in run.report.omitted_requirements): verdict="changes_required"
         payload["review"]={"verdict":verdict,"summary":run.report.summary,"requirements":[asdict(x) for x in run.report.requirements],"omitted_requirements":list(run.report.omitted_requirements),"blocking_problems":list(run.report.blocking_problems),"non_blocking_problems":list(run.report.non_blocking_problems),"recommendations":list(run.report.recommendations),"historical_reassessment":list(run.report.historical_reassessment),"limitations":list(run.report.limitations)}
         return self._persist(directory,run_id,verdict,"global reviewer completed",payload)
@@ -286,12 +296,94 @@ def _validation_evidence_is_coherent(validation:ProjectValidationResult,director
     final=state.get("final_validation"); reference=final.get("deterministic") if isinstance(final,dict) else None
     if isinstance(reference,dict) and Path(str(reference.get("path",""))).resolve()==validation.report_path.resolve() and reference.get("sha256")!=_sha256(validation.report_path): return False
     checks=persisted.get("checks"); tests=persisted.get("global_tests")
+    multi = saved.get("test_preset") == "multi-component"
+    technical = _multi_component_global_evidence_is_coherent(tests, state, saved, work)
+    mono = (isinstance(tests,dict) and tests.get("backend")==saved.get("test_backend","local") and tests.get("exit_code")==0 and
+            evidence_has_effective_validation(tests, expected_profile=str(saved.get("test_preset", ""))) and tests.get("project_fingerprint")==project_fingerprint(work))
     return (persisted==validation.report and persisted.get("run_id")==state.get("run_id") and persisted.get("status")=="succeeded" and
             isinstance(checks,dict) and checks.get("checkpoint_head")==state.get("expected_head") and
-            isinstance(tests,dict) and tests.get("status")=="passed" and tests.get("backend")==saved.get("test_backend","local") and tests.get("exit_code")==0 and
-            evidence_has_effective_validation(tests, expected_profile=str(saved.get("test_preset", ""))) and tests.get("project_fingerprint")==project_fingerprint(work) and
+            isinstance(tests,dict) and tests.get("status")=="passed" and (technical if multi else mono) and
             git_head(work)==state.get("expected_head"))
+
+
+def _multi_component_global_evidence_is_coherent(tests: object, state: dict[str, object],
+                                                  saved: dict[str, object], worktree: Path) -> bool:
+    """Validate persisted batch fields before a read-only global review.
+
+    The JSON report is re-read rather than trusting its summary.  This is the
+    durable counterpart to ``ValidationBatch.provenance_coherent``.
+    """
+    if not isinstance(tests, dict) or tests.get("kind") != "devloop-multi-component-validation-batch-v1":
+        return False
+    components_data = state.get("components")
+    try:
+        components = components_from_json(worktree, components_data)
+        scope = scope_from_persisted(str(saved.get("plan_id", "")), "__global__", "project", (),
+                                    state.get("components_fingerprint"), components)
+    except (TypeError, ValueError):
+        return False
+    expected = tuple(item.identifier for item in scope.validations)
+    if (tests.get("plan_id") != scope.plan_id or tests.get("task_id") != "__global__" or
+            tests.get("components_fingerprint") != scope.components_fingerprint or
+            tests.get("worktree_fingerprint") != project_fingerprint(worktree) or
+            tests.get("expected_components") != list(expected) or tests.get("status") != "passed" or
+            tests.get("unexecuted") not in ([], ()) or not isinstance(tests.get("results"), list) or
+            len(tests["results"]) != len(expected)):
+        return False
+    identities = state.get("component_image_identities") if isinstance(state.get("component_image_identities"), dict) else {}
+    seen_runs: set[str] = set(); seen_reports: set[Path] = set()
+    for identifier, component, row in zip(expected, scope.validations, tests["results"]):
+        if not isinstance(row, dict) or row.get("component_id") != identifier or row.get("path") != component.path:
+            return False
+        try:
+            target = worktree / component.path
+            fingerprint = project_fingerprint(target)
+            report_path = Path(str(row.get("report_path", ""))).resolve()
+            if not report_path.is_file() or report_path.is_symlink() or report_path.parent.name != str(row.get("report", {}).get("run_id", "")):
+                return False
+            if report_path in seen_reports or hashlib.sha256(report_path.read_bytes()).hexdigest() != row.get("report_sha256"):
+                return False
+            durable = _load_json(report_path)
+            stdout = report_path.parent / "stdout.log"; stderr = report_path.parent / "stderr.log"
+            if not stdout.is_file() or not stderr.is_file() or stdout.is_symlink() or stderr.is_symlink():
+                return False
+        except (OSError, ValueError):
+            return False
+        report = row.get("report")
+        if (not isinstance(report, dict) or row.get("component_fingerprint") != fingerprint or
+                report.get("project_fingerprint") != fingerprint or report.get("technical_profile") != component.test_preset or
+                report.get("backend") != component.test_backend or report.get("status") != "passed" or
+                not evidence_has_effective_validation(report, expected_profile=component.test_preset)):
+            return False
+        # TestRunner persists the evidence fields plus the two log basenames;
+        # TestReport.as_evidence deliberately does not expose paths.  Compare
+        # the full expected durable shape rather than requiring identical JSON.
+        expected_durable = {**report, "stdout_log": "stdout.log", "stderr_log": "stderr.log"}
+        if durable != expected_durable:
+            return False
+        run_id = report.get("run_id")
+        if not isinstance(run_id, str) or not run_id or run_id in seen_runs:
+            return False
+        if component.laravel_database_engine is not None and report.get("database_engine") != component.laravel_database_engine:
+            return False
+        if component.test_backend == "docker" and (report.get("image_identity") != identities.get(identifier) or
+                                                     not report.get("snapshot_fingerprint") or report.get("cleanup") != "removed"):
+            return False
+        seen_runs.add(run_id); seen_reports.add(report_path)
+    registry = state.get("validation_evidence_registry")
+    if registry is None: return True
+    if not isinstance(registry, list): return False
+    expected_registry = {(str(row["report"]["run_id"]), str(Path(str(row["report_path"])).resolve()), str(row["report_sha256"])) for row in tests["results"]}
+    observed_registry: set[tuple[str, str, str]] = set()
+    for item in registry:
+        if not isinstance(item, dict) or item.get("task_id") != "__global__": continue
+        run_id, report_path, digest = item.get("run_id"), item.get("report_path"), item.get("report_sha256")
+        if not all(isinstance(value, str) and value for value in (run_id, report_path, digest)): return False
+        key = (run_id, str(Path(report_path).resolve()), digest)
+        if key in observed_registry: return False
+        observed_registry.add(key)
+    return observed_registry == expected_registry
 def _snapshot(directory:Path,state:dict[str,object],project:Path)->dict[str,object]:
     workspace=state.get("workspace",{}); work=Path(str(workspace.get("directory"))) if isinstance(workspace,dict) else project
     artifacts=_child_protected_artifacts(state); actual={str(path):_sha256(Path(str(path))) for path in artifacts if Path(str(path)).is_file()}
-    return {"state":_sha256(directory/"project-state.json"),"context":_sha256(directory/"context.json"),"head":git_head(work),"branch":subprocess.run(["git","-C",str(work),"branch","--show-current"],text=True,capture_output=True,check=True).stdout.strip(),"clean":not bool(subprocess.run(["git","-C",str(work),"status","--porcelain"],text=True,capture_output=True,check=True).stdout),"fingerprint":project_fingerprint(work),"original":project_fingerprint(project),"artifacts":actual}
+    return {"state":_sha256(directory/"project-state.json"),"context":_sha256(directory/"context.json"),"head":git_head(work),"branch":subprocess.run(["git","-C",str(work),"branch","--show-current"],text=True,capture_output=True,check=True).stdout.strip(),"clean":not bool(subprocess.run(["git","-C",str(work),"status","--porcelain"],text=True,capture_output=True,check=True).stdout),"fingerprint":project_fingerprint(work),"tree":_scope_tree(work),"original":project_fingerprint(project),"artifacts":actual}

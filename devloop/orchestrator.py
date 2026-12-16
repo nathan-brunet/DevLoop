@@ -389,6 +389,7 @@ class Orchestrator:
                 while True:
                     self._check_timeout(deadline)
                     verify_protection("before tests")
+                    validation_tree = _scope_tree(project) if config.multi_component_scope is not None else None
                     self._announce(f"tests started (iteration {iterations})")
                     self._save(store, "testing_running", iterations, corrections, initial_head, expected_fingerprint, history,
                                next_step="review")
@@ -398,6 +399,10 @@ class Orchestrator:
                     # technical error; the remaining components must not run
                     # after a provenance or original-target violation.
                     verify_protection("tests")
+                    if validation_tree is not None and _scope_tree(project) != validation_tree:
+                        status, reason = WorkflowStatus.FAILED, "project changed while tests were running"
+                        history.append(_test_event(final_test))
+                        break
                     if (isinstance(final_test, ValidationBatch) and
                             not final_test.provenance_coherent(config.multi_component_scope, project)):
                         status, reason = WorkflowStatus.FAILED, "multi-component validation evidence is incoherent"
@@ -423,6 +428,7 @@ class Orchestrator:
                     _require_budget(budget)
                     self._save(store, "review_running", iterations, corrections, initial_head, expected_fingerprint, history,
                                next_step="review")
+                    review_tree = _scope_tree(project) if config.multi_component_scope is not None else None
                     final_reviewer = self._reviewer.review(task, project,
                         developer_report=_developer_json(developer_run) if developer_run else None, test_report=final_test, base_ref=config.base_ref,
                         **_agent_options(config.reviewer_model, self._remaining_timeout(deadline, config.agent_timeout_seconds), config.reviewer_effort),
@@ -437,6 +443,8 @@ class Orchestrator:
                                 logs=str(final_reviewer.codex_result.paths.run_dir))
                     self._save(store, "reviewed", iterations, corrections, initial_head, expected_fingerprint, history)
                     _require_agent(final_reviewer.technical_succeeded, "Reviewer failed")
+                    if review_tree is not None and _scope_tree(project) != review_tree:
+                        raise ValueError("project changed while Reviewer was running")
                     reviewed_fingerprint = self._verify(project, initial_head, task_path, task_text)
                     if reviewed_fingerprint != expected_fingerprint:
                         raise ValueError("project changed while Reviewer was running")
@@ -931,6 +939,10 @@ class Orchestrator:
                             mysql_image=component.mysql_image)
                     evidence = ComponentValidationEvidence(component.identifier, component.path,
                         project_fingerprint(target), report)
+                    if not evidence.provenance_coherent(
+                            component, project,
+                            getattr(self, "_expected_component_images", {}).get(component.identifier)):
+                        raise ValueError("TestRunner validation evidence is incoherent")
                     reference = _validation_reference(evidence)
                     seen = getattr(self, "_seen_validation_refs", set(config.prior_validation_refs))
                     if reference[0] in {item[0] for item in seen} or reference[1] in {item[1] for item in seen}:

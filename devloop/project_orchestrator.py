@@ -92,10 +92,10 @@ class ProjectRunConfig:
 
     def __post_init__(self) -> None:
         if self.test_preset == "multi-component":
-            if not self.tasks_only:
-                raise ValueError("multi-component execution requires --tasks-only")
-            if self.enable_final_validation:
-                raise ValueError("multi-component execution cannot enable global validation before milestone 4.5.4")
+            if self.tasks_only and self.enable_final_validation:
+                raise ValueError("--tasks-only cannot enable global validation")
+            if not self.tasks_only and not self.enable_final_validation:
+                raise ValueError("multi-component execution requires global validation unless --tasks-only is selected")
             if (self.test_backend != "local" or self.docker_image is not None or self.mysql_image is not None or
                     self.laravel_database_engine != "sqlite"):
                 raise ValueError("multi-component execution cannot override persisted technical component settings")
@@ -170,8 +170,6 @@ class ProjectOrchestrator:
         if directory.parent != self._runs_dir.resolve() or not run_id.startswith("project-"):
             raise ValueError("invalid project run identifier")
         saved = _load_json(directory / "config.json")
-        if saved.get("test_preset") == "multi-component":
-            raise ValueError("multi-component project runs are not resumable before milestone 4.5.4")
         project = Path(str(saved.get("project_dir", ""))).expanduser().resolve()
         with ProjectLock(self._locks_dir, project) as lock:
             # The lock closes the race between inspection and action: both the
@@ -198,15 +196,6 @@ class ProjectOrchestrator:
         final_data = state.get("final_validation")
         final_running = (state.get("status") == "running" and isinstance(final_data, dict) and
                          final_data.get("enabled") is True)
-        if state.get("multi_component") is True:
-            return {"run_id": run_id, "status": state.get("status", "unknown"), "completed": completed,
-                    "active_task": state.get("active_task"), "active_workflow_id": state.get("active_workflow_id"),
-                    "last_checkpoint": checkpoints[-1] if checkpoints else None, "budget": state.get("budget"),
-                    "safe_step": state.get("safe_step"), "resume_eligible": False,
-                    "resume_reason": "multi-component project runs are not resumable before milestone 4.5.4",
-                    "child_resume_eligible": False, "child_resume_reason": "multi-component workflow",
-                    "checkpoint_reconciliation_eligible": False, "checkpoint_reconciliation_reason": "multi-component workflow",
-                    "final_validation": {"enabled": False, "phase": "not_run"}}
         eligible = ((state.get("status") in {"budget_exhausted", "timed_out", "interrupted"} or final_running) and
                     state.get("safe_step") == "task_finalized" and state.get("active_task") is None and
                     state.get("active_workflow_id") is None)
@@ -244,16 +233,28 @@ class ProjectOrchestrator:
                     raise ValueError("project worktree artifact fingerprint changed")
                 verified_completed = _completed_tasks(state, task_order)
                 _verify_resume_workspace(state, workspace, verified_completed)
+                if state.get("multi_component") is True:
+                    self._validate_multicomponent_resume_history(state, verified_completed, workspace)
                 context = _load_json(directory / "context.json")
                 if _sha256(directory / "context.json") != state.get("context_sha256") or not _context_matches(context, verified_completed):
                     raise ValueError("persistent context is incoherent")
                 self._restore_budget(state)
+                if state.get("multi_component") is True:
+                    config = _resume_config(saved, False, False, None, None, None)
+                    self._validate_multicomponent_final_resume_evidence(
+                        directory, state, saved, workspace, config, verified_completed, task_order)
                 final = state.get("final_validation")
                 review = final.get("review") if isinstance(final, dict) else None
                 if isinstance(final, dict) and final.get("enabled") is True and isinstance(review, dict) and review.get("phase") == "intent":
                     raise ValueError("global review intent is ambiguous and cannot be resumed")
             except (KeyError, ValueError, OSError) as exc:
                 eligible, reason = False, str(exc)
+        if state.get("multi_component") is True:
+            final = state.get("final_validation")
+            if state.get("active_task") is not None or state.get("active_workflow_id") is not None:
+                eligible, reason = False, "multi-component resume requires no active child workflow"
+            elif not isinstance(final, dict) or final.get("phase") not in {"not_started", "deterministic_succeeded", "budget_exhausted", "review_returned"}:
+                eligible, reason = False, "multi-component resume refuses an engaged final validation"
         final = state.get("final_validation")
         final_status = ({"enabled": final.get("enabled"), "phase": final.get("phase"),
                          "review_phase": final.get("review", {}).get("phase") if isinstance(final.get("review"), dict) else None}
@@ -273,6 +274,13 @@ class ProjectOrchestrator:
         if state.get("run_id") != directory.name:
             raise ValueError("project state identifier does not match its directory")
         final = state.get("final_validation")
+        if state.get("multi_component") is True:
+            active = state.get("active_workflow_id")
+            if (state.get("active_task") is not None or active is not None) and not (
+                    isinstance(active, str) and _child_checkpoint_present(self._runs_dir, active)):
+                raise ValueError("multi-component resume requires no active child workflow")
+            if not isinstance(final, dict) or final.get("phase") not in {"not_started", "deterministic_succeeded", "budget_exhausted", "review_returned"}:
+                raise ValueError("multi-component resume refuses an engaged final validation")
         final_recovery = (bool(saved.get("enable_final_validation")) and isinstance(final, dict) and
                           final.get("enabled") is True and state.get("active_task") is None and
                           state.get("active_workflow_id") is None and state.get("safe_step") == "task_finalized")
@@ -291,8 +299,23 @@ class ProjectOrchestrator:
             raise ValueError("active child checkpoint reconciliation is not available")
         project = validate_git_target_project(Path(str(saved.get("project_dir", ""))), require_clean=True)
         config = _resume_config(saved, allow_local, allow_docker, calls, inputs, outputs)
-        self._verify_plan_profile(config.plan_id, config.test_preset)
-        self._validate_authorization(config)
+        metadata = self._plan_metadata(config.plan_id)
+        self._verify_plan_profile(config.plan_id, config.test_preset, metadata.config, tasks_only=config.tasks_only)
+        if metadata.multi_component:
+            if state.get("components") != [component.as_json() for component in metadata.components]:
+                raise ValueError("persisted multi-component configuration is incoherent")
+            _verify_operational_components(project, metadata.components)
+            component_images, mysql_images = self._validate_authorization(config, metadata)
+            stored_mysql = state.get("component_mysql_image_identities")
+            normalized_mysql = ({key: tuple(value) for key, value in stored_mysql.items()
+                                 if isinstance(key, str) and isinstance(value, list) and len(value) == 2 and
+                                 all(isinstance(item, str) for item in value)}
+                                if isinstance(stored_mysql, dict) else stored_mysql)
+            if (state.get("component_image_identities") != component_images or
+                    normalized_mysql != mysql_images):
+                raise ValueError("persisted multi-component image configuration is incoherent")
+        else:
+            self._validate_authorization(config)
         limits = BudgetLimits(config.max_agent_calls, config.max_input_tokens, config.max_output_tokens)
         if reconciling_checkpoint:
             if not isinstance(active_task, str) or not isinstance(active_workflow, str):
@@ -319,15 +342,22 @@ class ProjectOrchestrator:
             workspace = _workspace_from_state(state, project)
             completed = _completed_tasks(state, task_order)
             expected_head = _verify_resume_workspace(state, workspace, completed, allow_active_child=active_task is not None)
+            if state.get("multi_component") is True:
+                self._validate_multicomponent_resume_history(state, completed, workspace)
             context = _load_json(directory / "context.json")
             if _sha256(directory / "context.json") != state.get("context_sha256") or not _context_matches(context, completed):
                 raise ValueError("persistent context is incoherent")
             if isinstance(active_task, str) and isinstance(active_workflow, str):
                 self._validate_active_child(active_task, active_workflow, state, task_order, task_paths, completed, workspace, expected_head)
             budget = self._restore_budget(state, limits)
+        if state.get("multi_component") is True:
+            self._validate_multicomponent_final_resume_evidence(
+                directory, state, saved, workspace, config, completed, task_order)
         if isinstance(active_workflow, str):
             child_plan = ResumeManager(self._runs_dir / "workflows").inspect(active_workflow)
-            if child_plan.config.get("project_parent_lock") is not True or child_plan.next_step == "checkpoint" or child_plan.existing_checkpoint:
+            if child_plan.config.get("project_parent_lock") is not True or (
+                    not (state.get("multi_component") is True and reconciling_checkpoint) and
+                    (child_plan.next_step == "checkpoint" or child_plan.existing_checkpoint)):
                 raise ValueError("active child checkpoint reconciliation is not available")
         started = time.monotonic() - _duration(state)
         state["status"] = "running"; state["reason"] = None; state["terminal_status"] = None
@@ -397,18 +427,43 @@ class ProjectOrchestrator:
                 reference_head = git_head(workspace.workspace_dir)
                 state["tasks"][task_id] = {"status": "running", "document": str(task_path), "reference_head": reference_head}
                 state["active_task"] = task_id; state["safe_step"] = "task_prepared"; ProjectStateStore(directory).save(state)
-                protected_tests = _test_snapshot(workspace.workspace_dir,
-                                                 TECHNICAL_PROFILES.resolve(config.test_preset).protected_test_roots)
+                roots = (tuple(f"{component.path}/{root}" for component in metadata.components
+                               for root in TECHNICAL_PROFILES.resolve(component.test_preset).protected_test_roots)
+                         if metadata.multi_component else TECHNICAL_PROFILES.resolve(config.test_preset).protected_test_roots)
+                protected_tests = _test_snapshot(workspace.workspace_dir, roots)
                 state["tasks"][task_id]["protected_tests"] = protected_tests
                 def child_created(workflow_id: str) -> None:
                     state["tasks"][task_id]["workflow_id"] = workflow_id
                     state["active_workflow_id"] = workflow_id; state["safe_step"] = "child_reserved"; ProjectStateStore(directory).save(state)
+                scope = self._task_scope(config.plan_id, task_id, metadata) if metadata.multi_component else None
                 result = self._run_task(config, project, task_path, workspace, budget, started, protected_tests,
-                                        artifacts, worktree_artifacts, lock, render_context(context), child_created)
+                                        artifacts, worktree_artifacts, lock, render_context(context), child_created, scope,
+                                        component_images=(state.get("component_image_identities") if isinstance(state.get("component_image_identities"), dict) else {}),
+                                        mysql_images=(state.get("component_mysql_image_identities") if isinstance(state.get("component_mysql_image_identities"), dict) else {}),
+                                        validation_registry=tuple(state.get("validation_evidence_registry", [])),
+                                        original_project_head=str(state["initial_head"]),
+                                        original_project_fingerprint=str(state["initial_fingerprint"]))
                 checkpoint = result.checkpoint.commit_hash if result.checkpoint else None
+                child_report = _load_json(result.paths.report)
+                batches = [item.get("multi_component_batch") for item in child_report.get("steps", [])
+                           if isinstance(item, dict) and isinstance(item.get("multi_component_batch"), dict)]
+                if metadata.multi_component:
+                    additions = _validation_registry_from_batches(batches)
+                    for item in additions:
+                        item["task_id"] = task_id
+                    prior = state.get("validation_evidence_registry", [])
+                    if not isinstance(prior, list):
+                        raise ValueError("multi-component validation evidence registry is incoherent")
+                    seen = {(item.get("run_id"), item.get("report_path")) for item in prior if isinstance(item, dict)}
+                    for item in additions:
+                        key = (item["run_id"], item["report_path"])
+                        if key in seen:
+                            raise ValueError("multi-component validation evidence was reused across tasks")
+                        seen.add(key); prior.append(item)
+                    state["validation_evidence_registry"] = prior
                 state["tasks"][task_id] = {"status": str(result.status), "document": str(task_path),
                     "workflow_id": result.paths.run_dir.name, "reference_head": reference_head, "checkpoint": checkpoint,
-                    "protected_tests": protected_tests, "violations": []}
+                    "protected_tests": protected_tests, "violations": [], "validation_batches": batches}
                 state["active_workflow_id"] = result.paths.run_dir.name; state["safe_step"] = "child_returned"; ProjectStateStore(directory).save(state)
                 self._record_usage(budget, result.paths.report)
                 state["budget"] = asdict(budget.snapshot())
@@ -433,7 +488,56 @@ class ProjectOrchestrator:
             return self._finish(directory, state, "timed_out", str(exc), completed, workspace, budget, started)
         except (OSError, ValueError, RuntimeError) as exc:
             return self._finish(directory, state, "failed", str(exc), completed, workspace, budget, started)
+        if state.get("multi_component") is True and config.tasks_only:
+            return self._finish(directory, state, "tasks_completed",
+                                "all multi-component tasks succeeded; global validation not run",
+                                completed, workspace, budget, started)
         return self._finish_after_tasks(directory, state, config, lock, completed, workspace, budget, started)
+
+    def _validate_multicomponent_resume_history(self, state: dict[str, object], completed: list[str],
+                                                 workspace: WorkspaceInfo) -> None:
+        """Reuse deterministic historical evidence checks before a multi-component resume."""
+        from .project_validation import ProjectValidator
+        child_reports: dict[str, dict[str, object]] = {}
+        for task_id in completed:
+            task = state.get("tasks", {}).get(task_id) if isinstance(state.get("tasks"), dict) else None
+            workflow_id = task.get("workflow_id") if isinstance(task, dict) else None
+            if not isinstance(workflow_id, str):
+                raise ValueError("historical validation evidence is incoherent")
+            child_reports[task_id] = _load_json(self._runs_dir / "workflows" / workflow_id / "report.json")
+        ProjectValidator._validate_historical_validation_evidence(
+            state, completed, workspace, {task_id: {} for task_id in completed}, child_reports)
+
+    def _validate_multicomponent_final_resume_evidence(self, directory: Path, state: dict[str, object],
+                                                        saved: dict[str, object], workspace: WorkspaceInfo,
+                                                        config: ProjectRunConfig, completed: list[str],
+                                                        task_order: tuple[str, ...]) -> None:
+        """Require durable global evidence before reusing a finalization boundary."""
+        final = state.get("final_validation")
+        if not isinstance(final, dict):
+            raise ValueError("final validation state is unavailable")
+        review = final.get("review")
+        if isinstance(review, dict) and review.get("phase") == "intent":
+            raise ValueError("global review intent is ambiguous and cannot be resumed")
+        # A budget stop between tasks has no global proof yet.  Once every task
+        # is durable, a finalization phase may only be resumed from its proof.
+        if len(completed) != len(task_order):
+            return
+        phase = final.get("phase")
+        if phase in {"deterministic_succeeded", "budget_exhausted", "review_returned"}:
+            try:
+                validation = self._stored_final_validation(directory, state, workspace, config)
+            except ValueError as exc:
+                raise ValueError("persistent deterministic validation evidence is incoherent") from exc
+            if validation is None:
+                raise ValueError("persistent deterministic validation evidence is incoherent")
+        if phase == "review_returned":
+            try:
+                review_result = self._stored_global_review(directory, state)
+            except ValueError as exc:
+                raise ValueError("persistent global review evidence is incoherent") from exc
+            if review_result is None:
+                raise ValueError("persistent global review evidence is incoherent")
 
     def _validate_active_child(self, task_id: str, workflow_id: str, state: dict[str, object],
                                task_order: tuple[str, ...], task_paths: dict[str, Path], completed: list[str],
@@ -483,6 +587,36 @@ class ProjectOrchestrator:
         self._validate_active_child(task_id, workflow_id, state, task_order, task_paths, completed, workspace, expected_head)
         report = _load_json(self._runs_dir / "workflows" / workflow_id / "report.json")
         checkpoint = self._validate_checkpoint_evidence(report, workspace, expected_head)
+        if state.get("multi_component") is True:
+            from .project_validation import ProjectValidator
+            batches = [item.get("multi_component_batch") for item in report.get("steps", [])
+                       if isinstance(item, dict) and isinstance(item.get("multi_component_batch"), dict)]
+            additions = _validation_registry_from_batches(batches)
+            checked = copy.deepcopy(state)
+            checked_task = checked["tasks"].get(task_id)
+            if not isinstance(checked_task, dict) or not batches:
+                raise ValueError("active child validation evidence is incoherent")
+            checked_task["validation_batches"] = batches
+            checked_task["status"] = "succeeded"
+            checked_task["checkpoint"] = checkpoint
+            registry = checked.get("validation_evidence_registry")
+            if not isinstance(registry, list):
+                raise ValueError("multi-component validation evidence registry is incoherent")
+            existing = {(item.get("run_id"), item.get("report_path")): item for item in registry if isinstance(item, dict)}
+            for item in additions:
+                item["task_id"] = task_id
+                key = (item["run_id"], item["report_path"])
+                prior = existing.get(key)
+                if prior is None:
+                    registry.append(item); existing[key] = item
+                elif prior != item:
+                    raise ValueError("active child validation evidence is incoherent")
+            child_reports = {identifier: _load_json(self._runs_dir / "workflows" /
+                             str(checked["tasks"][identifier]["workflow_id"]) / "report.json")
+                             for identifier in [*completed, task_id]}
+            ProjectValidator._validate_historical_validation_evidence(
+                checked, [*completed, task_id], workspace,
+                {identifier: {} for identifier in [*completed, task_id]}, child_reports)
         context = _load_json(directory / "context.json")
         self._validate_reconciliation_context(context, _sha256(directory / "context.json"), state.get("context_sha256"),
                                               completed, task_id, checkpoint, report)
@@ -590,6 +724,25 @@ class ProjectOrchestrator:
                                                                  state.get("context_sha256"), completed, task_id, commit, report)
         self._validate_reconciliation_budget(state, limits)
         task["status"] = "succeeded"; task["checkpoint"] = commit
+        if state.get("multi_component") is True:
+            batches = [item.get("multi_component_batch") for item in report.get("steps", [])
+                       if isinstance(item, dict) and isinstance(item.get("multi_component_batch"), dict)]
+            additions = _validation_registry_from_batches(batches)
+            registry = state.get("validation_evidence_registry")
+            if not isinstance(registry, list):
+                raise ValueError("multi-component validation evidence registry is incoherent")
+            seen = {(item.get("run_id"), item.get("report_path")) for item in registry if isinstance(item, dict)}
+            for item in additions:
+                item["task_id"] = task_id
+                key = (item["run_id"], item["report_path"])
+                if key in seen:
+                    previous = next((row for row in registry if isinstance(row, dict) and
+                                     (row.get("run_id"), row.get("report_path")) == key), None)
+                    if previous != item:
+                        raise ValueError("multi-component validation evidence was reused across tasks")
+                    continue
+                seen.add(key); registry.append(item)
+            task["validation_batches"] = batches
         state["agent_call_references"] = _merge_agent_references(state.get("agent_call_references"), _agent_references(report_path, workflow_id))
         budget = self._restore_budget(state, limits, reconcile=True)
         state["budget"] = asdict(budget.snapshot())
@@ -773,6 +926,8 @@ class ProjectOrchestrator:
                            if isinstance(item, dict) and isinstance(item.get("multi_component_batch"), dict)]
                 if metadata.multi_component:
                     additions = _validation_registry_from_batches(batches)
+                    for item in additions:
+                        item["task_id"] = task_id
                     prior = state.get("validation_evidence_registry", [])
                     if not isinstance(prior, list):
                         raise ValueError("multi-component validation evidence registry is incoherent")
@@ -823,7 +978,7 @@ class ProjectOrchestrator:
             return self._finish(directory, state, "timed_out", str(exc), completed, workspace, budget, started)
         except (OSError, ValueError, RuntimeError) as exc:
             return self._finish(directory, state, "failed", str(exc), completed, workspace, budget, started)
-        if metadata.multi_component:
+        if metadata.multi_component and config.tasks_only:
             return self._finish(directory, state, "tasks_completed", "all multi-component tasks succeeded; global validation not run",
                                 completed, workspace, budget, started)
         return self._finish_after_tasks(directory, state, config, lock, completed, workspace, budget, started)
@@ -868,6 +1023,15 @@ class ProjectOrchestrator:
                 allow_docker_test_execution=config.allow_docker_test_execution,
                 test_timeout_seconds=min(config.test_timeout_seconds, remaining_time))
             validation_duration = time.monotonic() - validation_started
+            # The deterministic validator owns the durable validation registry.
+            # Reload its state before recording the parent lifecycle phase so a
+            # stale in-memory parent cannot discard newly received global proof.
+            latest = store.load()
+            state.clear(); state.update(latest)
+            final = state.get("final_validation")
+            if not isinstance(final, dict):
+                return self._finish(directory, state, "failed", "final validation state is unavailable",
+                                    completed, workspace, budget, started)
             final["deterministic"] = _final_evidence(validation.report_path, validation.status, validation.reason,
                                                        validation_duration)
             if validation.status != "succeeded":
@@ -968,12 +1132,23 @@ class ProjectOrchestrator:
         report = _load_json(path)
         checks = report.get("checks")
         tests = report.get("global_tests")
+        multi_tests = (isinstance(tests, dict) and tests.get("kind") == "devloop-multi-component-validation-batch-v1" and
+                       tests.get("worktree_fingerprint") == project_fingerprint(workspace.workspace_dir))
+        mono_tests = (isinstance(tests, dict) and tests.get("backend") == config.test_backend and
+                      tests.get("project_fingerprint") == project_fingerprint(workspace.workspace_dir))
         if (report.get("run_id") != state.get("run_id") or report.get("status") != "succeeded" or
                 not isinstance(checks, dict) or checks.get("checkpoint_head") != state.get("expected_head") or
                 not isinstance(tests, dict) or tests.get("status") != "passed" or
-                tests.get("backend") != config.test_backend or
-                tests.get("project_fingerprint") != project_fingerprint(workspace.workspace_dir)):
+                not (multi_tests if config.test_preset == "multi-component" else mono_tests)):
             raise ValueError("persistent deterministic validation evidence is incoherent")
+        if config.test_preset == "multi-component":
+            # Late import avoids the project-review module's intentional
+            # dependency on this coordinator while applying the exact same
+            # durable contract to reused official evidence.
+            from .project_global_review import _multi_component_global_evidence_is_coherent
+            saved = _load_json(directory / "config.json")
+            if not _multi_component_global_evidence_is_coherent(tests, state, saved, workspace.workspace_dir):
+                raise ValueError("persistent deterministic validation evidence is incoherent")
         from .project_validation import ProjectValidationResult
         return ProjectValidationResult(str(state["run_id"]), "succeeded", str(evidence.get("reason", "")), path, report)
 
@@ -1120,8 +1295,8 @@ class ProjectOrchestrator:
                              *, tasks_only: bool = False) -> None:
         value = metadata if metadata is not None else _load_json(self._plans.open(plan_id).config)
         if value.get("multi_component") is True:
-            if test_preset != "multi-component" or not tasks_only:
-                raise ValueError("multi-component plans require the multi-component mode and --tasks-only")
+            if test_preset != "multi-component":
+                raise ValueError("multi-component plans require the multi-component mode")
             return
         if value.get("format_version") not in {1}:
             raise ValueError("unsupported plan format for project execution")
@@ -1331,7 +1506,8 @@ def _resume_config(saved: dict[str, object], allow_local: bool, allow_docker: bo
             max_agent_calls=increase("max_agent_calls", calls), max_input_tokens=increase("max_input_tokens", inputs),
             max_output_tokens=increase("max_output_tokens", outputs), enable_final_validation=enabled,
             laravel_database_engine=str(saved.get("laravel_database_engine", "sqlite")),
-            mysql_image=saved.get("mysql_image") if isinstance(saved.get("mysql_image"), str) else None)
+            mysql_image=saved.get("mysql_image") if isinstance(saved.get("mysql_image"), str) else None,
+            tasks_only=bool(saved.get("tasks_only", False)))
     except (KeyError, TypeError, ValueError) as exc:
         if isinstance(exc, ValueError) and "increase" in str(exc):
             raise

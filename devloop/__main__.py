@@ -154,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
             if metadata is not None and metadata.multi_component:
                 if args.test_preset is not None or args.test_backend is not None or args.docker_image is not None or args.laravel_database_engine is not None or args.mysql_image is not None:
                     raise ValueError("technical options are persisted per component for a multi-component plan")
-                preset="multi-component"; backend="local"; image=None; engine="sqlite"; mysql=None; final=False
+                preset="multi-component"; backend="local"; image=None; engine="sqlite"; mysql=None; final=not args.tasks_only
             else:
                 preset=args.test_preset or (metadata.test_preset if metadata is not None else None) or PYTHON_UNITTEST_PROFILE.identifier; backend=args.test_backend or "local"; image=args.docker_image; engine=args.laravel_database_engine or "sqlite"; mysql=args.mysql_image; final=True
             result=ProjectOrchestrator(factory,progress=_progress(args.verbose),final_validation=final_validation).run(ProjectRunConfig(args.plan,args.project,preset,args.allow_local_test_execution,backend,image,args.allow_docker_test_execution,args.max_corrections,args.timeout,args.test_timeout,args.project_timeout,args.max_agent_calls,args.max_input_tokens,args.max_output_tokens,enable_final_validation=final,laravel_database_engine=engine,mysql_image=mysql,tasks_only=args.tasks_only))

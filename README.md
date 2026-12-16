@@ -343,11 +343,16 @@ python -m devloop project-run --plan plan-<id> --project ..\mon-projet --tasks-o
 
 Un checkpoint reste unique et global à chaque tâche. DevLoop surveille les fichiers observés, les modes Git, les liens et
 les changements de périmètre ; ce contrôle n’est pas un sandbox inviolable face à un agent hostile. Un run v2 terminé
-reçoit `tasks_completed` : il ne conclut ni intégration fullstack ni validation globale. La reprise, la validation globale
-et la revue globale des runs v2 restent refusées jusqu’au jalon 4.5.4. `run --profile` reste mono-profil ; aucun champ
+reçoit `tasks_completed` : il ne conclut ni intégration fullstack ni validation globale. Sans `--tasks-only`, le parcours
+v2 exécute ensuite une validation indépendante de tous les composants, puis une revue globale en lecture seule. La preuve
+globale conserve un lot typé par composant, les rapports TestRunner durables, leurs empreintes et un registre de références
+unique partagé avec les preuves de tâches ; une preuve absente, modifiée ou réutilisée bloque la revue. La reprise v2 reste
+refusée dans cette version. `run --profile` reste mono-profil ; aucun champ
 TOML n’accorde une autorisation d’exécution.
 
 ## Rapports et preuves
+
+Pour les projets multi-composants, `tasks_completed` n'est produit qu'avec `--tasks-only`. Sans cette option, DevLoop exécute par défaut la validation globale puis la revue globale. La reprise V2 est limitée aux frontières sûres persistées : entre tâches, après une preuve globale cohérente, ou par réconciliation d'un checkpoint enfant vérifiable. Une interruption ambiguë est refusée sans relancer d'agent. Les résultats de compilation, de validation applicative et d'intégration réelle restent des preuves distinctes.
 
 Les appels Codex sont conservés hors cible dans `runs/<id>/` : prompt, événements JSONL bruts, stderr, réponse finale, métadonnées et schéma JSON éventuel. Aucun secret, jeton ou variable d’environnement ne doit y être enregistré.
 

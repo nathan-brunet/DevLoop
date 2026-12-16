@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
+import hashlib
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -17,6 +19,8 @@ from .project_state import ProjectStateStore
 from .targets import validate_git_target_project
 from .test_runner import TestReport, TestRunner, TestStatus, evidence_has_effective_validation, project_fingerprint
 from .tasks import load_task
+from .project_config import components_from_json, resolve_component_path
+from .multicomponent_execution import ComponentValidation, ComponentValidationEvidence, MultiComponentTaskScope, ValidationBatch
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,8 +68,6 @@ class ProjectValidator:
         project = Path(str(saved.get("project_dir", ""))).expanduser().resolve()
         lock.require_for(project)
         state = ProjectStateStore(directory).load()
-        if state.get("multi_component") is True or saved.get("test_preset") == "multi-component":
-            raise ValueError("global validation for multi-component project runs is not available before milestone 4.5.4")
         return self._validate_under_lock(directory, run_id, state, saved, allow_local_test_execution,
                                          allow_docker_test_execution, test_timeout_seconds, _report_name)
 
@@ -79,11 +81,14 @@ class ProjectValidator:
             workspace=self._structural_checks(directory,state,saved,report)
             before={"head":git_head(workspace.workspace_dir),"fingerprint":project_fingerprint(workspace.workspace_dir),"clean":not bool(_git_status(workspace.workspace_dir))}
             test_report=self._run_tests(workspace.workspace_dir,saved,allow_local_test_execution,allow_docker_test_execution,
-                                        test_timeout_seconds)
+                                        test_timeout_seconds, state=state)
             report["global_tests"]=test_report.as_evidence()
             after={"head":git_head(workspace.workspace_dir),"fingerprint":project_fingerprint(workspace.workspace_dir),"clean":not bool(_git_status(workspace.workspace_dir))}
             if before!=after: raise ValueError("global tests modified validated project content")
-            self._validate_global_test_evidence(test_report,saved,before["fingerprint"])
+            self._validate_global_test_evidence(test_report,saved,before["fingerprint"],state,workspace.workspace_dir)
+            if isinstance(test_report, ValidationBatch) and report_name == "global-validation.json":
+                _register_global_validation_evidence(state, test_report)
+                ProjectStateStore(directory).save(state)
             report["structural_validation"]="passed"
             return self._persist(directory,run_id,"succeeded" if test_report.status is TestStatus.PASSED else "failed",
                 "deterministic structural validation passed" if test_report.status is TestStatus.PASSED else f"global tests {test_report.status}",report, report_name)
@@ -95,7 +100,8 @@ class ProjectValidator:
         finalization_candidate = (state.get("status") == "running" and state.get("safe_step") == "task_finalized" and
                                   state.get("active_task") is None and state.get("active_workflow_id") is None)
         review_refusal_candidate = _independent_review_refusal_candidate(directory, state, saved)
-        if state.get("run_id") != directory.name or (state.get("status") != "succeeded" and not finalization_candidate and not review_refusal_candidate):
+        multi_completed = state.get("multi_component") is True and state.get("status") in {"tasks_completed", "succeeded", "running"} and state.get("active_task") is None and state.get("active_workflow_id") is None
+        if state.get("run_id") != directory.name or (state.get("status") != "succeeded" and not multi_completed and not finalization_candidate and not review_refusal_candidate):
             raise ValueError("project run is not a completed success")
         project = validate_git_target_project(Path(str(saved.get("project_dir", ""))), require_clean=True)
         task_order, task_paths = _resume_task_paths(state)
@@ -131,6 +137,7 @@ class ProjectValidator:
         declared_requirements = {item.get("id") for item in plan.get("requirements", []) if isinstance(item, dict) and isinstance(item.get("id"), str)}
         covered: set[str] = set()
         task_results: dict[str, object] = {}
+        child_reports: dict[str, dict[str, object]] = {}
         state_tasks = state.get("tasks")
         if not isinstance(state_tasks, dict):
             raise ValueError("project task evidence is unavailable")
@@ -139,6 +146,7 @@ class ProjectValidator:
             if not isinstance(item, dict) or item.get("status") != "succeeded" or not isinstance(item.get("checkpoint"), str) or not isinstance(item.get("workflow_id"), str):
                 raise ValueError(f"task evidence is incoherent: {task_id}")
             child = _load_json(self._runs_dir / "workflows" / item["workflow_id"] / "report.json")
+            child_reports[task_id] = child
             if child.get("status") != "succeeded" or child.get("last_test_status") != "passed" or child.get("last_reviewer_verdict") != "approved":
                 raise ValueError(f"child validation evidence is incoherent: {task_id}")
             definition = planned.get(task_id)
@@ -157,6 +165,8 @@ class ProjectValidator:
                                      "checkpoint": item["checkpoint"], "acceptance_criteria": "approved_by_task_reviewer"}
         if not declared_requirements.issubset(covered):
             raise ValueError("declared requirement coverage is incomplete")
+        if state.get("multi_component") is True:
+            self._validate_historical_validation_evidence(state, completed, workspace, task_results, child_reports)
         final_item = state_tasks[completed[-1]]
         final_child = _load_json(self._runs_dir / "workflows" / final_item["workflow_id"] / "report.json")
         checkpoint = final_child.get("checkpoint")
@@ -168,6 +178,94 @@ class ProjectValidator:
                             "checkpoint_head": expected_head, "workspace_clean": True,
                             "semantic_note": "structural coverage only; semantic validation is deferred to Global Reviewer"}
         return workspace
+
+    @staticmethod
+    def _validate_historical_validation_evidence(state: dict[str, object], completed_tasks: list[str],
+                                                 workspace: object, task_results: dict[str, object],
+                                                 child_reports: dict[str, dict[str, object]]) -> None:
+        """Verify child TestRunner evidence before starting independent global tests."""
+        registry = state.get("validation_evidence_registry")
+        tasks = state.get("tasks")
+        if not isinstance(registry, list) or not isinstance(tasks, dict):
+            raise ValueError("historical validation evidence is incoherent")
+        expected: dict[tuple[str, Path], str] = {}
+        for task_id in completed_tasks:
+            if task_id not in task_results:
+                raise ValueError("historical validation evidence is incoherent")
+            task = tasks.get(task_id)
+            child = child_reports.get(task_id)
+            if not isinstance(task, dict) or not isinstance(child, dict):
+                raise ValueError("historical validation evidence is incoherent")
+            batches = task.get("validation_batches")
+            if not isinstance(batches, list):
+                raise ValueError("historical validation evidence is incoherent")
+            workflow_id = task.get("workflow_id")
+            reference_head = task.get("reference_head")
+            checkpoint = task.get("checkpoint")
+            if not all(isinstance(value, str) and value for value in (workflow_id, reference_head, checkpoint)):
+                raise ValueError("historical validation evidence is incoherent")
+            child_batches = [step.get("multi_component_batch") for step in child.get("steps", [])
+                             if isinstance(step, dict) and isinstance(step.get("multi_component_batch"), dict)]
+            child_checkpoint = child.get("checkpoint")
+            if (batches != child_batches or not isinstance(child_checkpoint, dict) or
+                    child_checkpoint.get("commit_hash") != checkpoint or
+                    child_checkpoint.get("parent_commit") != reference_head or
+                    child_checkpoint.get("branch") != getattr(workspace, "workspace_branch", None)):
+                raise ValueError("historical validation evidence is incoherent")
+            iterations: set[int] = set()
+            for batch in batches:
+                if not isinstance(batch, dict) or batch.get("task_id") != task_id or batch.get("workflow_id") != workflow_id:
+                    raise ValueError("historical validation evidence is incoherent")
+                iteration = batch.get("iteration")
+                if not isinstance(iteration, int) or iteration < 1 or iteration in iterations:
+                    raise ValueError("historical validation evidence is incoherent")
+                iterations.add(iteration)
+                if (batch.get("head") != reference_head or
+                        batch.get("branch") != getattr(workspace, "workspace_branch", None) or
+                        not isinstance(batch.get("results"), list)):
+                    raise ValueError("historical validation evidence is incoherent")
+                for evidence in batch["results"]:
+                    if not isinstance(evidence, dict):
+                        raise ValueError("historical validation evidence is incoherent")
+                    embedded = evidence.get("report")
+                    report_path = evidence.get("report_path")
+                    digest = evidence.get("report_sha256")
+                    if not isinstance(embedded, dict) or not isinstance(report_path, str) or not isinstance(digest, str):
+                        raise ValueError("historical validation evidence is incoherent")
+                    run_id = embedded.get("run_id")
+                    if not isinstance(run_id, str) or not run_id:
+                        raise ValueError("historical validation evidence is incoherent")
+                    try:
+                        path = Path(report_path).resolve(strict=True)
+                        durable = _load_json(path)
+                    except (OSError, ValueError):
+                        raise ValueError("historical validation evidence is incoherent") from None
+                    if (path.name != "report.json" or path.parent.name != run_id or
+                            hashlib.sha256(path.read_bytes()).hexdigest() != digest or
+                            any(durable.get(key) != value for key, value in embedded.items())):
+                        raise ValueError("historical validation evidence is incoherent")
+                    key = (run_id, path)
+                    if key in expected:
+                        raise ValueError("historical validation evidence is incoherent")
+                    expected[key] = task_id
+            if iterations != set(range(1, len(iterations) + 1)):
+                raise ValueError("historical validation evidence is incoherent")
+        observed: dict[tuple[str, Path], str] = {}
+        for item in registry:
+            if not isinstance(item, dict) or not isinstance(item.get("run_id"), str) or not isinstance(item.get("report_path"), str):
+                raise ValueError("historical validation evidence is incoherent")
+            try:
+                key = (item["run_id"], Path(item["report_path"]).resolve(strict=True))
+            except OSError:
+                raise ValueError("historical validation evidence is incoherent") from None
+            task_id = item.get("task_id")
+            if task_id == "__global__":
+                continue
+            if not isinstance(task_id, str) or task_id not in completed_tasks or key in observed:
+                raise ValueError("historical validation evidence is incoherent")
+            observed[key] = task_id
+        if observed != expected:
+            raise ValueError("historical validation evidence is incoherent")
 
     def _validate_child_attachment(self, child: dict[str, object], item: dict[str, object], task_path: Path,
                                    workspace: object, task_id: str) -> None:
@@ -199,7 +297,17 @@ class ProjectValidator:
             raise ValueError(f"review acceptance criterion is not passed: {task_id}")
 
     @staticmethod
-    def _validate_global_test_evidence(test_report: TestReport, saved: dict[str, object], expected_fingerprint: str) -> None:
+    def _validate_global_test_evidence(test_report: TestReport | ValidationBatch, saved: dict[str, object], expected_fingerprint: str,
+                                       state: dict[str, object], workspace: Path) -> None:
+        if isinstance(test_report, ValidationBatch):
+            components = components_from_json(workspace, state.get("components"))
+            scope = MultiComponentTaskScope(str(saved.get("plan_id", "")), "__global__",
+                str(state.get("components_fingerprint", "")), "project", (),
+                tuple(ComponentValidation.from_component(item) for item in components))
+            if (test_report.project_fingerprint != expected_fingerprint or test_report.status is not TestStatus.PASSED or
+                    not test_report.has_effective_validation or not test_report.coherent(scope, workspace)):
+                raise ValueError("global multi-component test evidence is incoherent")
+            return
         backend = saved.get("test_backend", "local")
         if (test_report.project_fingerprint != expected_fingerprint or test_report.backend != backend or
                 not evidence_has_effective_validation(test_report.as_evidence(),
@@ -213,7 +321,52 @@ class ProjectValidator:
             raise ValueError("global Docker test cleanup is incoherent")
 
     def _run_tests(self, workspace: Path, saved: dict[str, object], allow_local: bool, allow_docker: bool,
-                   timeout_override: float | None = None) -> TestReport:
+                   timeout_override: float | None = None, *, state: dict[str, object] | None = None) -> TestReport | ValidationBatch:
+        if saved.get("test_preset") == "multi-component":
+            if state is None or not isinstance(state.get("components"), list):
+                raise ValueError("multi-component configuration is unavailable")
+            components = components_from_json(workspace, state["components"])
+            scope = MultiComponentTaskScope(str(saved.get("plan_id", "")), "__global__",
+                str(state.get("components_fingerprint", "")), "project", (),
+                tuple(ComponentValidation.from_component(item) for item in components))
+            before = project_fingerprint(workspace); results=[]; unexecuted=[]
+            prior = state.get("validation_evidence_registry", [])
+            if not isinstance(prior, list):
+                raise ValueError("multi-component validation evidence registry is incoherent")
+            seen = {(item.get("run_id"), item.get("report_path")) for item in prior if isinstance(item, dict)}
+            timeout = timeout_override if timeout_override is not None else float(saved.get("test_timeout_seconds", 300.0))
+            import time
+            deadline=time.monotonic()+timeout
+            for index, component in enumerate(scope.validations):
+                remaining=deadline-time.monotonic()
+                if remaining <= 0:
+                    unexecuted.extend((item.identifier, "global validation deadline reached") for item in scope.validations[index:]); break
+                target=resolve_component_path(workspace, component.path)
+                if component.test_backend == "local":
+                    if not allow_local: raise ValueError("local global tests require --allow-local-test-execution")
+                    report=self._tests.run_preset(target,component.test_preset,allow_local_execution=True,timeout_seconds=remaining)
+                else:
+                    if not allow_docker: raise ValueError("Docker global tests require --allow-docker-test-execution")
+                    from .docker_runner import DockerOptions
+                    report=self._tests.run_preset(target,component.test_preset,allow_local_execution=False,timeout_seconds=remaining,backend="docker",docker_options=DockerOptions(component.docker_image or "",component.docker_memory or "512m",component.docker_cpus or "1",component.docker_pids_limit or 128),allow_docker_execution=True,laravel_database_engine=component.laravel_database_engine or "sqlite",mysql_image=component.mysql_image)
+                evidence = ComponentValidationEvidence(component.identifier,component.path,project_fingerprint(target),report)
+                identities = state.get("component_image_identities")
+                expected_image = identities.get(component.identifier) if isinstance(identities, dict) else None
+                if not evidence.provenance_coherent(component, workspace, expected_image if isinstance(expected_image, str) else None):
+                    unexecuted.append((component.identifier,"incoherent TestRunner validation evidence"))
+                    unexecuted.extend((item.identifier,"not executed after evidence integrity failure") for item in scope.validations[index+1:])
+                    break
+                reference = (report.run_id, str(report.paths.report.resolve()))
+                if reference in seen or any(reference[0] == item[0] or reference[1] == item[1] for item in seen):
+                    unexecuted.append((component.identifier,"TestRunner validation evidence was already used"))
+                    unexecuted.extend((item.identifier,"not executed after evidence reuse") for item in scope.validations[index+1:])
+                    break
+                seen.add(reference)
+                results.append(evidence)
+                if report.status in {TestStatus.ERROR,TestStatus.TIMEOUT,TestStatus.UNVERIFIED}:
+                    unexecuted.extend((item.identifier,"not executed after technical validation failure") for item in scope.validations[index+1:]); break
+            from .orchestrator import _git_text
+            return ValidationBatch(scope.plan_id,"__global__",scope.components_fingerprint,before,tuple(item.identifier for item in scope.validations),tuple(results),tuple(unexecuted),f"global-validation-{uuid.uuid4().hex}",1,git_head(workspace),_git_text(workspace,"branch","--show-current"),tuple(sorted((state.get("component_image_identities") or {}).items())) if isinstance(state.get("component_image_identities"),dict) else ())
         backend = saved.get("test_backend", "local")
         timeout = timeout_override if timeout_override is not None else float(saved.get("test_timeout_seconds", 300.0))
         if timeout <= 0:
@@ -229,7 +382,9 @@ class ProjectValidator:
             from .docker_runner import DockerOptions
             return self._tests.run_preset(workspace, str(saved.get("test_preset", "")), allow_local_execution=False,
                                           timeout_seconds=timeout, backend="docker",
-                                          docker_options=DockerOptions(str(saved.get("docker_image") or "")), allow_docker_execution=True)
+                                          docker_options=DockerOptions(str(saved.get("docker_image") or "")), allow_docker_execution=True,
+                                          laravel_database_engine=str(saved.get("laravel_database_engine", "sqlite")),
+                                          mysql_image=saved.get("mysql_image") if isinstance(saved.get("mysql_image"), str) else None)
         raise ValueError("persisted test backend is invalid")
 
     @staticmethod
@@ -242,6 +397,23 @@ class ProjectValidator:
         os.replace(temporary, path)
         return ProjectValidationResult(run_id, status, reason, path, report)
 
+
+def _register_global_validation_evidence(state: dict[str, object], batch: ValidationBatch) -> None:
+    """Append official global evidence without overwriting task evidence."""
+    registry = state.get("validation_evidence_registry", [])
+    if not isinstance(registry, list):
+        raise ValueError("multi-component validation evidence registry is incoherent")
+    seen = {(item.get("run_id"), item.get("report_path")) for item in registry if isinstance(item, dict)}
+    additions: list[dict[str, object]] = []
+    for row in batch.results:
+        item = {"run_id": row.report.run_id, "report_path": str(row.report.paths.report.resolve()),
+                "report_sha256": row.report_sha256, "component_id": row.component_id,
+                "workflow_id": batch.workflow_id, "iteration": batch.iteration, "task_id": batch.task_id}
+        key = (item["run_id"], item["report_path"])
+        if key in seen or any(key[0] == old[0] or key[1] == old[1] for old in seen):
+            raise ValueError("global validation evidence was already used in this Project Run")
+        seen.add(key); additions.append(item)
+    state["validation_evidence_registry"] = [*registry, *additions]
 
 def _git_status(path: Path) -> str:
     import subprocess
