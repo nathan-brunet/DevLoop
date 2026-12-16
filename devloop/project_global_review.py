@@ -38,11 +38,13 @@ class ProjectGlobalReviewer:
         directory=(self._runs/run_id).resolve()
         if directory.parent!=self._runs.resolve() or not run_id.startswith("project-"): raise ValueError("invalid project run identifier")
         saved=_load_json(directory/"config.json"); project=Path(str(saved["project_dir"])).resolve(); lock.require_for(project)
+        state=ProjectStateStore(directory).load()
+        if state.get("multi_component") is True or saved.get("test_preset") == "multi-component":
+            raise ValueError("global review for multi-component project runs is not available before milestone 4.5.4")
         validation=(deterministic_validation if deterministic_validation is not None else self._validator.validate_locked(
             run_id,lock,allow_local_test_execution=allow_local_test_execution,
             allow_docker_test_execution=allow_docker_test_execution,
             _report_name="global-validation-independent.json" if _report_name.endswith("-independent.json") else "global-validation.json"))
-        state=ProjectStateStore(directory).load()
         payload={"run_id":run_id,"deterministic_validation":validation.report,"_report_name":_report_name}
         if validation.status!="succeeded":
             return self._persist(directory,run_id,"blocked",validation.reason,payload)

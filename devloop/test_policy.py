@@ -5,8 +5,31 @@ from dataclasses import dataclass
 from typing import Literal
 
 from .technical_profiles import PYTHON_UNITTEST_PROFILE, TECHNICAL_PROFILES
+from .multicomponent_execution import MultiComponentTaskScope
 
 TestBackend = Literal["local", "docker"]
+
+
+@dataclass(frozen=True, slots=True)
+class MultiComponentAgentTestPolicy:
+    """Prompt-only composition of fixed component validation contracts."""
+
+    scope: MultiComponentTaskScope
+
+    def _context(self) -> str:
+        rows = []
+        for component in self.scope.validations:
+            profile = TECHNICAL_PROFILES.resolve(component.test_preset)
+            rows.append(f"- component {component.identifier}, path `{component.path}`, backend "
+                        f"{component.test_backend}, {profile.agent_context()}")
+        return "Verified multi-component scope:\n" + "\n".join(rows)
+
+    def developer_instructions(self) -> str:
+        return (self._context() + "\nWrite only in the declared scope. DevLoop alone runs validation; "
+                "do not run tests, Docker, installations, or servers.")
+
+    def reviewer_instructions(self) -> str:
+        return self._context() + "\nUse the independent evidence; do not run tests, Docker, or application code."
 
 
 @dataclass(frozen=True, slots=True)

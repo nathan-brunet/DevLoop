@@ -1754,14 +1754,18 @@ class ProjectOrchestratorIntegrationTests(unittest.TestCase):
 
     def test_cli_project_run_enables_final_validation_without_agent_call(self) -> None:
         import devloop.__main__ as cli
+        store, plan_id = self.prepare(["TASK-001"])
         observed = []
         class FakeProjectOrchestrator:
             def __init__(inner, *args, **kwargs): pass
             def run(inner, config):
                 observed.append(config)
                 return SimpleNamespace(run_id="project-test", status="succeeded", completed_tasks=(), directory=self.root)
-        with patch("devloop.__main__.ProjectOrchestrator", FakeProjectOrchestrator):
-            self.assertEqual(cli.main(["project-run", "--plan", "plan-test", "--project", str(self.project),
+        metadata = SimpleNamespace(multi_component=False, test_preset="python-unittest")
+        with patch("devloop.__main__.ProjectOrchestrator", FakeProjectOrchestrator), \
+             patch("devloop.__main__.PlanStore", return_value=store), \
+             patch("devloop.planning.load_persisted_plan_metadata", return_value=metadata):
+            self.assertEqual(cli.main(["project-run", "--plan", plan_id, "--project", str(self.project),
                                        "--allow-local-test-execution"]), 0)
         self.assertTrue(observed[0].enable_final_validation)
 

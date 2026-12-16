@@ -15,11 +15,13 @@ from typing import TYPE_CHECKING, Callable, Protocol
 
 from .budget import BudgetLimits, BudgetManager
 from .orchestrator import Orchestrator, OrchestratorConfig, OrchestratorResult, ProjectLock
-from .planning import PlanStore, git_head
+from .planning import PlanStore, git_head, load_persisted_plan_metadata, plan_from_json, validate_plan
 from .task_generator import GeneratedTaskSet, TaskGenerator
 from .targets import validate_git_target_project
 from .test_runner import project_fingerprint
 from .technical_profiles import PYTHON_UNITTEST_PROFILE, TECHNICAL_PROFILES
+from .multicomponent_execution import MultiComponentTaskScope, scope_from_persisted
+from .project_config import ProjectComponent, resolve_component_path
 from .workspace import WorkspaceInfo, WorkspaceManager
 from .project_context import add_completed, initial as initial_context, render as render_context, save as save_context
 from .project_state import ProjectStateStore
@@ -86,8 +88,20 @@ class ProjectRunConfig:
     enable_final_validation: bool = False
     laravel_database_engine: str = "sqlite"
     mysql_image: str | None = None
+    tasks_only: bool = False
 
     def __post_init__(self) -> None:
+        if self.test_preset == "multi-component":
+            if not self.tasks_only:
+                raise ValueError("multi-component execution requires --tasks-only")
+            if self.enable_final_validation:
+                raise ValueError("multi-component execution cannot enable global validation before milestone 4.5.4")
+            if (self.test_backend != "local" or self.docker_image is not None or self.mysql_image is not None or
+                    self.laravel_database_engine != "sqlite"):
+                raise ValueError("multi-component execution cannot override persisted technical component settings")
+            return
+        if self.tasks_only:
+            raise ValueError("--tasks-only is reserved for multi-component plans")
         technical_profile = TECHNICAL_PROFILES.resolve(self.test_preset)
         if self.test_backend not in technical_profile.backends:
             raise ValueError("unsupported test backend")
@@ -156,6 +170,8 @@ class ProjectOrchestrator:
         if directory.parent != self._runs_dir.resolve() or not run_id.startswith("project-"):
             raise ValueError("invalid project run identifier")
         saved = _load_json(directory / "config.json")
+        if saved.get("test_preset") == "multi-component":
+            raise ValueError("multi-component project runs are not resumable before milestone 4.5.4")
         project = Path(str(saved.get("project_dir", ""))).expanduser().resolve()
         with ProjectLock(self._locks_dir, project) as lock:
             # The lock closes the race between inspection and action: both the
@@ -182,6 +198,15 @@ class ProjectOrchestrator:
         final_data = state.get("final_validation")
         final_running = (state.get("status") == "running" and isinstance(final_data, dict) and
                          final_data.get("enabled") is True)
+        if state.get("multi_component") is True:
+            return {"run_id": run_id, "status": state.get("status", "unknown"), "completed": completed,
+                    "active_task": state.get("active_task"), "active_workflow_id": state.get("active_workflow_id"),
+                    "last_checkpoint": checkpoints[-1] if checkpoints else None, "budget": state.get("budget"),
+                    "safe_step": state.get("safe_step"), "resume_eligible": False,
+                    "resume_reason": "multi-component project runs are not resumable before milestone 4.5.4",
+                    "child_resume_eligible": False, "child_resume_reason": "multi-component workflow",
+                    "checkpoint_reconciliation_eligible": False, "checkpoint_reconciliation_reason": "multi-component workflow",
+                    "final_validation": {"enabled": False, "phase": "not_run"}}
         eligible = ((state.get("status") in {"budget_exhausted", "timed_out", "interrupted"} or final_running) and
                     state.get("safe_step") == "task_finalized" and state.get("active_task") is None and
                     state.get("active_workflow_id") is None)
@@ -655,15 +680,32 @@ class ProjectOrchestrator:
         return budget
 
     def _run_locked(self, config: ProjectRunConfig, lock: ProjectLock) -> ProjectRunResult:
-        self._validate_authorization(config)
+        # Preserve the legacy fail-fast authorization contract.  V2 needs its
+        # persisted component table before authorizations can be evaluated.
+        if config.test_preset != "multi-component":
+            self._validate_authorization(config)
         project = validate_git_target_project(config.project_dir, require_clean=True)
-        # Fail before TaskGenerator can create Markdown artefacts: 4.5.2 plans
-        # are declarative only and must never enter the legacy execution path.
-        self._verify_plan_profile(config.plan_id, config.test_preset)
+        metadata = self._plan_metadata(config.plan_id)
+        self._verify_plan_profile(config.plan_id, config.test_preset, metadata.config, tasks_only=config.tasks_only)
+        if metadata.multi_component:
+            _verify_operational_components(project, metadata.components)
+            component_images, mysql_images = self._validate_authorization(config, metadata)
+        else:
+            component_images, mysql_images = {}, {}
         generated = TaskGenerator(plans_dir=self._plans.root).generate(config.plan_id)
-        self._verify_plan_target(config.plan_id, project, config.test_preset)
+        self._verify_plan_target(config.plan_id, project, config.test_preset, tasks_only=config.tasks_only)
         protected_artifacts = self._project_artifacts(config.plan_id, project, generated)
         directory, state = self._create_run(config, project, generated, protected_artifacts)
+        if metadata.multi_component:
+            state["components"] = [component.as_json() for component in metadata.components]
+            state["components_fingerprint"] = metadata.config.get("components_fingerprint")
+            state["component_image_identities"] = component_images
+            state["component_mysql_image_identities"] = mysql_images
+            state["validation_evidence_registry"] = []
+            state["task_attributions"] = {
+                task.id: {"scope_kind": task.scope_kind, "component_ids": list(task.component_ids)}
+                for task in plan_from_json(_load_json(self._plans.open(config.plan_id).plan)).tasks
+            }
         project_state = ProjectStateStore(directory)
         state["plan_fingerprint"] = hashlib.sha256(self._plans.open(config.plan_id).plan.read_bytes()).hexdigest()
         state["task_fingerprints"] = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in generated.task_paths}
@@ -682,6 +724,8 @@ class ProjectOrchestrator:
         try:
             workspace = self._workspace_manager.create(project, workspace_id=str(state["run_id"]))
             expected_workspace_head = workspace.base_commit
+            if metadata.multi_component:
+                _verify_operational_components(workspace.workspace_dir, metadata.components)
             state["workspace"] = _workspace_json(workspace)
             worktree_artifacts = self._worktree_artifact_snapshot(
                 config.plan_id, project, workspace, protected_artifacts)
@@ -699,8 +743,13 @@ class ProjectOrchestrator:
                 state["tasks"][task_id] = {"status": "running", "document": str(task_path), "reference_head": reference_head}
                 state["active_task"] = task_id; state["safe_step"] = "task_prepared"; project_state.save(state)
                 self._save(directory, state, "task_started", task=task_id)
-                protected_tests = _test_snapshot(workspace.workspace_dir,
-                                                 TECHNICAL_PROFILES.resolve(config.test_preset).protected_test_roots)
+                if metadata.multi_component:
+                    roots = tuple(f"{component.path}/{root}" for component in metadata.components
+                                  for root in TECHNICAL_PROFILES.resolve(component.test_preset).protected_test_roots)
+                    protected_tests = _test_snapshot(workspace.workspace_dir, roots)
+                else:
+                    protected_tests = _test_snapshot(workspace.workspace_dir,
+                                                     TECHNICAL_PROFILES.resolve(config.test_preset).protected_test_roots)
                 state["tasks"][task_id]["protected_tests"] = protected_tests
                 self._save(directory, state, "task_protection_snapshot", task=task_id,
                            protected_tests=sorted(protected_tests))
@@ -709,13 +758,36 @@ class ProjectOrchestrator:
                     state["active_workflow_id"] = workflow_id
                     state["safe_step"] = "child_reserved"
                     project_state.save(state)
+                scope = self._task_scope(config.plan_id, task_id, metadata) if metadata.multi_component else None
                 result = self._run_task(config, project, task_path, workspace, budget, started,
                                         protected_tests, protected_artifacts, worktree_artifacts, lock,
-                                        render_context(context), child_created)
+                                        render_context(context), child_created, scope,
+                                        component_images=component_images,
+                                        mysql_images=mysql_images,
+                                        validation_registry=tuple(state.get("validation_evidence_registry", [])),
+                                        original_project_head=str(state["initial_head"]),
+                                        original_project_fingerprint=str(state["initial_fingerprint"]))
                 checkpoint = result.checkpoint.commit_hash if result.checkpoint else None
+                child_report = _load_json(result.paths.report)
+                batches = [item.get("multi_component_batch") for item in child_report.get("steps", [])
+                           if isinstance(item, dict) and isinstance(item.get("multi_component_batch"), dict)]
+                if metadata.multi_component:
+                    additions = _validation_registry_from_batches(batches)
+                    prior = state.get("validation_evidence_registry", [])
+                    if not isinstance(prior, list):
+                        raise ValueError("multi-component validation evidence registry is incoherent")
+                    seen = {(item.get("run_id"), item.get("report_path")) for item in prior if isinstance(item, dict)}
+                    for item in additions:
+                        key = (item["run_id"], item["report_path"])
+                        if key in seen:
+                            raise ValueError("multi-component validation evidence was reused across tasks")
+                        seen.add(key)
+                        prior.append(item)
+                    state["validation_evidence_registry"] = prior
                 state["tasks"][task_id] = {"status": str(result.status), "document": str(task_path),
                     "workflow_id": result.paths.run_dir.name, "reference_head": reference_head, "checkpoint": checkpoint,
-                    "protected_tests": protected_tests, "violations": []}
+                    "protected_tests": protected_tests, "violations": [],
+                    "validation_batches": batches}
                 state["active_workflow_id"] = result.paths.run_dir.name; state["safe_step"] = "child_returned"; project_state.save(state)
                 self._save(directory, state, "workflow_identified", task=task_id, workflow_id=result.paths.run_dir.name)
                 self._record_usage(budget, result.paths.report)
@@ -751,6 +823,9 @@ class ProjectOrchestrator:
             return self._finish(directory, state, "timed_out", str(exc), completed, workspace, budget, started)
         except (OSError, ValueError, RuntimeError) as exc:
             return self._finish(directory, state, "failed", str(exc), completed, workspace, budget, started)
+        if metadata.multi_component:
+            return self._finish(directory, state, "tasks_completed", "all multi-component tasks succeeded; global validation not run",
+                                completed, workspace, budget, started)
         return self._finish_after_tasks(directory, state, config, lock, completed, workspace, budget, started)
 
     def _finish_after_tasks(self, directory: Path, state: dict[str, object], config: ProjectRunConfig,
@@ -954,15 +1029,21 @@ class ProjectOrchestrator:
     def _run_task(self, config: ProjectRunConfig, project: Path, task: Path, workspace: WorkspaceInfo,
                   budget: BudgetManager, started: float, protected_tests: dict[str, str],
                   protected_artifacts: dict[str, str], worktree_artifacts: dict[str, str], lock: ProjectLock,
-                  shared_context: str, on_workflow_created) -> OrchestratorResult:
+                  shared_context: str, on_workflow_created, multi_scope: MultiComponentTaskScope | None = None,
+                  *, component_images: dict[str, str] | None = None,
+                  mysql_images: dict[str, tuple[str, str]] | None = None,
+                  validation_registry: tuple[object, ...] = (), original_project_head: str | None = None,
+                  original_project_fingerprint: str | None = None) -> OrchestratorResult:
         remaining_time = config.project_timeout_seconds - (time.monotonic() - started)
         if remaining_time <= 0:
             raise TimeoutError("project deadline reached before child workflow")
         used = budget.snapshot()
         worker = self._factory(SharedWorkspaceManager(workspace), self._runs_dir / "workflows")
         worker.set_progress(lambda message: self._announce(f"tâche {task.stem} : {message}"))
-        return worker.run(OrchestratorConfig(project, task, config.test_preset, config.allow_local_test_execution,
-            test_backend=config.test_backend, docker_image=config.docker_image,
+        preset = "multi-component" if multi_scope is not None else config.test_preset
+        backend = "local" if multi_scope is not None else config.test_backend
+        return worker.run(OrchestratorConfig(project, task, preset, config.allow_local_test_execution,
+            test_backend=backend, docker_image=config.docker_image,
             laravel_database_engine=config.laravel_database_engine, mysql_image=config.mysql_image,
             allow_docker_test_execution=config.allow_docker_test_execution, max_corrections=config.max_corrections,
             agent_timeout_seconds=min(config.agent_timeout_seconds, remaining_time),
@@ -975,11 +1056,43 @@ class ProjectOrchestrator:
             parent_lock=lock,
             lock_is_inherited=True,
             on_workflow_created=on_workflow_created,
+            multi_component_scope=multi_scope,
+            component_image_identities=tuple(sorted((component_images or {}).items())),
+            component_mysql_image_identities=tuple(sorted((key, value[0], value[1]) for key, value in (mysql_images or {}).items())),
+            original_project_head=original_project_head if multi_scope is not None else None,
+            original_project_fingerprint=original_project_fingerprint if multi_scope is not None else None,
+            prior_validation_refs=_validation_registry_pairs(validation_registry),
             max_agent_calls=_remaining(config.max_agent_calls, used.agent_calls),
             max_input_tokens=_remaining(config.max_input_tokens, used.input_tokens),
             max_output_tokens=_remaining(config.max_output_tokens, used.output_tokens)))
 
-    def _validate_authorization(self, config: ProjectRunConfig) -> None:
+    def _validate_authorization(self, config: ProjectRunConfig, metadata=None) -> tuple[dict[str, str], dict[str, tuple[str, str]]]:
+        if metadata is not None and getattr(metadata, "multi_component", False):
+            local = any(item.test_backend == "local" for item in metadata.components)
+            docker = any(item.test_backend == "docker" for item in metadata.components)
+            if local and not config.allow_local_test_execution:
+                raise ValueError("multi-component plan requires --allow-local-test-execution")
+            if docker and not config.allow_docker_test_execution:
+                raise ValueError("multi-component plan requires --allow-docker-test-execution")
+            identities: dict[str, str] = {}
+            mysql_identities: dict[str, tuple[str, str]] = {}
+            if docker:
+                from .docker_runner import DockerOptions, DockerRunner
+                for component in metadata.components:
+                    if component.test_backend != "docker":
+                        continue
+                    verification = DockerRunner().verify(DockerOptions(component.docker_image or "", component.docker_memory or "512m",
+                                                                        component.docker_cpus or "1", component.docker_pids_limit or 128),
+                                                          profile=TECHNICAL_PROFILES.resolve(component.test_preset))
+                    identities[component.identifier] = verification.image_id
+                    if component.test_preset == "laravel-api" and component.laravel_database_engine == "mysql":
+                        from .docker_services import DockerServiceManager, MySQLServiceOptions
+                        service = DockerServiceManager().verify(MySQLServiceOptions(
+                            component.mysql_image or "", component.docker_image or "",
+                            component.docker_memory or "768m", component.docker_cpus or "1",
+                            component.docker_pids_limit or 128))
+                        mysql_identities[component.identifier] = (service.mysql_image_id, service.client_image_id)
+            return identities, mysql_identities
         if config.test_backend == "docker":
             if not config.allow_docker_test_execution:
                 raise ValueError("Docker tests require --allow-docker-test-execution")
@@ -993,22 +1106,23 @@ class ProjectOrchestrator:
                 raise ValueError("local tests require --allow-local-test-execution")
         else:
             raise ValueError("unsupported test backend")
+        return {}, {}
 
-    def _verify_plan_target(self, plan_id: str, project: Path, test_preset: str) -> None:
+    def _verify_plan_target(self, plan_id: str, project: Path, test_preset: str, *, tasks_only: bool = False) -> None:
         metadata = _load_json(self._plans.open(plan_id).config)
-        self._verify_plan_profile(plan_id, test_preset, metadata)
+        self._verify_plan_profile(plan_id, test_preset, metadata, tasks_only=tasks_only)
         if Path(str(metadata.get("project"))).resolve() != project:
             raise ValueError("plan targets another project")
         if metadata.get("head") != git_head(project) or metadata.get("project_fingerprint") != project_fingerprint(project):
             raise ValueError("plan is obsolete for the target project")
 
-    def _verify_plan_profile(self, plan_id: str, test_preset: str, metadata: dict[str, object] | None = None) -> None:
+    def _verify_plan_profile(self, plan_id: str, test_preset: str, metadata: dict[str, object] | None = None,
+                             *, tasks_only: bool = False) -> None:
         value = metadata if metadata is not None else _load_json(self._plans.open(plan_id).config)
         if value.get("multi_component") is True:
-            # 4.5.2 persists and consults a global task graph only.  Running it
-            # through the legacy single-worktree loop would silently select one
-            # preset and violate its declarative component contract.
-            raise ValueError("multi-component plans are not executable before milestone 4.5.3")
+            if test_preset != "multi-component" or not tasks_only:
+                raise ValueError("multi-component plans require the multi-component mode and --tasks-only")
+            return
         if value.get("format_version") not in {1}:
             raise ValueError("unsupported plan format for project execution")
         plan_preset = str(value.get("test_preset", PYTHON_UNITTEST_PROFILE.identifier))
@@ -1016,6 +1130,22 @@ class ProjectOrchestrator:
         TECHNICAL_PROFILES.resolve(test_preset)
         if plan_preset != test_preset:
             raise ValueError("plan technical profile is incompatible with project run")
+
+    def _plan_metadata(self, plan_id: str):
+        return load_persisted_plan_metadata(self._plans.open(plan_id), plan_id)
+
+    def _task_scope(self, plan_id: str, task_id: str, metadata) -> MultiComponentTaskScope:
+        paths = self._plans.open(plan_id)
+        plan = plan_from_json(_load_json(paths.plan))
+        validation = validate_plan(plan, component_ids=tuple(item.identifier for item in metadata.components),
+                                   require_component_attributions=True)
+        if validation.status != "valid":
+            raise ValueError("multi-component plan is invalid")
+        task = next((item for item in plan.tasks if item.id == task_id), None)
+        if task is None:
+            raise ValueError("generated task is absent from the persisted plan")
+        return scope_from_persisted(plan_id, task_id, task.scope_kind, task.component_ids,
+                                    metadata.config.get("components_fingerprint"), metadata.components)
 
     def _create_run(self, config: ProjectRunConfig, project: Path, generated: GeneratedTaskSet,
                     protected_artifacts: dict[str, str]) -> tuple[Path, dict[str, object]]:
@@ -1027,6 +1157,10 @@ class ProjectOrchestrator:
             "task_order": list(generated.task_order), "tasks": {}, "completed": [], "reason": None, "workspace": None,
             "protected_artifacts": protected_artifacts, "violations": [], "agent_call_references": [],
             "final_validation": {"enabled": config.enable_final_validation, "phase": "not_started"}}
+        if config.test_preset == "multi-component":
+            state["multi_component"] = True
+            state["resume_eligible"] = False
+            state["resume_reason"] = "multi-component project runs are not resumable before milestone 4.5.4"
         self._write(directory, "config.json", {**asdict(config), "project_dir": str(project)})
         self._write(directory, "state.json", state)
         (directory / "events.jsonl").write_text("", encoding="utf-8")
@@ -1472,9 +1606,70 @@ def _merge_agent_references(existing: object, additions: list[dict[str, object]]
     return merged
 
 
+def _validation_registry_pairs(value: tuple[object, ...]) -> tuple[tuple[str, str], ...]:
+    """Read only durable validation identities persisted by the parent run."""
+    pairs: list[tuple[str, str]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            raise ValueError("multi-component validation evidence registry is incoherent")
+        run_id, report_path = item.get("run_id"), item.get("report_path")
+        if not isinstance(run_id, str) or not run_id or not isinstance(report_path, str) or not report_path:
+            raise ValueError("multi-component validation evidence registry is incoherent")
+        pairs.append((run_id, report_path))
+    if len(set(pairs)) != len(pairs):
+        raise ValueError("multi-component validation evidence registry has duplicates")
+    return tuple(pairs)
+
+
+def _validation_registry_from_batches(batches: list[object]) -> list[dict[str, str]]:
+    """Extract exact TestRunner identities from a child durable batch report."""
+    rows: list[dict[str, str]] = []
+    for batch in batches:
+        if not isinstance(batch, dict) or not isinstance(batch.get("results"), list):
+            raise ValueError("multi-component validation batch is malformed")
+        for result in batch["results"]:
+            if not isinstance(result, dict) or not isinstance(result.get("report"), dict):
+                raise ValueError("multi-component validation result is malformed")
+            run_id, report_path = result["report"].get("run_id"), result.get("report_path")
+            if not isinstance(run_id, str) or not run_id or not isinstance(report_path, str) or not report_path:
+                raise ValueError("multi-component validation result identity is incomplete")
+            rows.append({"run_id": run_id, "report_path": report_path})
+    if len({(item["run_id"], item["report_path"]) for item in rows}) != len(rows):
+        raise ValueError("multi-component validation evidence was reused by a child workflow")
+    return rows
+
+
 def _git_text(project: Path, *arguments: str) -> str:
     completed = subprocess.run(["git", "-C", str(project), *arguments], text=True, encoding="utf-8",
                                errors="replace", capture_output=True, check=False)
     if completed.returncode:
         raise ValueError("unable to validate project worktree")
     return completed.stdout.strip()
+
+
+def _verify_operational_components(project: Path, components: tuple[ProjectComponent, ...]) -> None:
+    """Re-validate persisted paths against the actual Git worktree.
+
+    TOML validation is intentionally not a durable filesystem authorization:
+    the checks are repeated for the original target and the created worktree.
+    """
+    root = Path(project).resolve()
+    top = _git_text(root, "rev-parse", "--show-toplevel")
+    if Path(top).resolve() != root:
+        raise ValueError("multi-component project must be the exact Git worktree root")
+    entries = subprocess.run(["git", "-C", str(root), "ls-files", "--stage", "-z"], capture_output=True,
+                             check=False).stdout.split(b"\0")
+    if any(entry.startswith(b"160000 ") for entry in entries if entry):
+        raise ValueError("multi-component project cannot contain gitlinks or submodules")
+    for component in components:
+        path = resolve_component_path(root, component.path)
+        component_top = _git_text(path, "rev-parse", "--show-toplevel")
+        if Path(component_top).resolve() != root:
+            raise ValueError(f"component belongs to another Git repository: {component.identifier}")
+        # A .git entry inside a component would turn Git commands from that
+        # directory into a different repository even if its parent is valid.
+        for parent in (path, *path.parents):
+            if parent == root:
+                break
+            if (parent / ".git").exists():
+                raise ValueError(f"nested Git metadata is forbidden for component: {component.identifier}")

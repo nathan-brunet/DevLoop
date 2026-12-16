@@ -23,7 +23,9 @@ from .test_runner import TestReport, TestRunPaths, TestRunner, TestStatus, failu
 from .workspace import WorkspaceInfo, WorkspaceManager
 from .workflow_reports import classify_issues
 from .budget import BudgetLimits, BudgetManager
-from .test_policy import AgentTestPolicy
+from .test_policy import AgentTestPolicy, MultiComponentAgentTestPolicy
+from .multicomponent_execution import (ComponentValidation, MultiComponentTaskScope, ValidationBatch,
+                                       ComponentValidationEvidence, validate_changed_path)
 
 
 class DeveloperWorkflowAgent(Protocol):
@@ -90,6 +92,14 @@ class OrchestratorConfig:
     lock_is_inherited: bool = False
     laravel_database_engine: str = "sqlite"
     mysql_image: str | None = None
+    multi_component_scope: MultiComponentTaskScope | None = None
+    # These values are supplied exclusively by ProjectOrchestrator after its
+    # parent preflight.  They are evidence references, never user options.
+    component_image_identities: tuple[tuple[str, str], ...] = ()
+    component_mysql_image_identities: tuple[tuple[str, str, str], ...] = ()
+    original_project_head: str | None = None
+    original_project_fingerprint: str | None = None
+    prior_validation_refs: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         if self.max_corrections < 0 or self.agent_timeout_seconds <= 0 or self.test_timeout_seconds <= 0 or self.run_timeout_seconds <= 0:
@@ -98,17 +108,25 @@ class OrchestratorConfig:
             raise ValueError("mode must be develop or repair")
         if self.workspace_mode not in {"direct", "worktree"}:
             raise ValueError("workspace_mode must be direct or worktree")
-        technical_profile = TECHNICAL_PROFILES.resolve(self.test_preset)
-        if self.test_backend not in technical_profile.backends:
-            raise ValueError("test_backend must be local or docker")
-        if self.test_backend == "docker" and not self.docker_image:
-            raise ValueError("docker test backend requires an explicit image")
-        if self.test_preset == "laravel-api":
+        if self.multi_component_scope is None:
+            technical_profile = TECHNICAL_PROFILES.resolve(self.test_preset)
+            if self.test_backend not in technical_profile.backends:
+                raise ValueError("test_backend must be local or docker")
+            if self.test_backend == "docker" and not self.docker_image:
+                raise ValueError("docker test backend requires an explicit image")
+        if self.multi_component_scope is None and self.test_preset == "laravel-api":
             if self.test_backend != "docker" or self.laravel_database_engine not in {"sqlite", "mysql"}:
                 raise ValueError("laravel-api requires Docker and an explicit sqlite or mysql engine")
             if self.laravel_database_engine == "mysql" and not self.mysql_image:
                 raise ValueError("laravel-api MySQL requires an explicit local MySQL image")
         BudgetLimits(self.max_agent_calls, self.max_input_tokens, self.max_output_tokens)
+        if self.multi_component_scope is not None:
+            if self.workspace_mode != "worktree" or not self.checkpoint:
+                raise ValueError("multi-component tasks require the shared worktree and a checkpoint")
+            if self.test_preset != "multi-component":
+                raise ValueError("multi-component tasks must not select a single technical preset")
+            if not self.lock_is_inherited or self.parent_lock is None:
+                raise ValueError("multi-component tasks may only be started by ProjectOrchestrator")
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,10 +242,18 @@ class Orchestrator:
         started = time.monotonic()
         deadline = started + config.run_timeout_seconds
         original_project = validate_target_project(config.project_dir)
+        if config.multi_component_scope is not None:
+            if (config.original_project_head is not None and _git_head(original_project) != config.original_project_head):
+                raise ValueError("original project HEAD changed before multi-component workflow")
+            if (config.original_project_fingerprint is not None and
+                    project_fingerprint(original_project) != config.original_project_fingerprint):
+                raise ValueError("original project changed before multi-component workflow")
+            self._seen_validation_refs = set(config.prior_validation_refs)
         task_source = config.task_path.expanduser().resolve()
         task_text = _read_task(task_source)
         task = load_task(task_source)
         store = RunStateStore(self._runs_dir, task_text, _config_json(config, original_project, None))
+        self._current_workflow_id = store.paths.run_dir.name
         store.update_config({**_config_json(config, original_project, None), "workflow_id": store.paths.run_dir.name,
                              "created_at": datetime.now(UTC).isoformat()})
         # A project parent persists this identifier before the child is allowed
@@ -266,12 +292,18 @@ class Orchestrator:
         store.update_config({**_config_json(config, original_project, workspace), "workflow_id": store.paths.run_dir.name,
                              "created_at": existing_config.get("created_at")})
         initial_head, initial_fingerprint = _git_head(project), project_fingerprint(project)
+        initial_branch = (_git_text(project, "branch", "--show-current")
+                          if config.multi_component_scope is not None else None)
+        initial_index = (_git_index_fingerprint(project)
+                         if config.multi_component_scope is not None else None)
         base_initial_head = initial_head
-        technical_profile = TECHNICAL_PROFILES.resolve(config.test_preset)
+        technical_profile = (TECHNICAL_PROFILES.resolve(config.test_preset)
+                             if config.multi_component_scope is None else None)
         protected_tests = dict(config.protected_test_files)
-        if config.mode == "repair":
+        if config.mode == "repair" and technical_profile is not None:
             protected_tests.update(_protected_test_files(project, technical_profile.protected_test_roots))
         protected_artifacts = dict(config.protected_artifacts)
+        scope_reference = _scope_tree(project) if config.multi_component_scope is not None else None
         self._persistence_context = {
             "persistence_format": PERSISTENCE_FORMAT_VERSION,
             "workflow_id": store.paths.run_dir.name,
@@ -286,16 +318,38 @@ class Orchestrator:
         history: list[dict[str, object]] = []
         budget = BudgetManager(BudgetLimits(config.max_agent_calls, config.max_input_tokens, config.max_output_tokens), history)
         final_reviewer: ReviewerRun | None = None
-        final_test: TestReport | None = None
+        final_test: TestReport | ValidationBatch | None = None
         checkpoint: CheckpointReport | None = None
         status = WorkflowStatus.FAILED
         reason = "workflow did not complete"
         self._save(store, "started", iterations, corrections, initial_head, initial_fingerprint, history)
         def verify_protection(stage: str) -> None:
-            changed = _protected_test_changes(
-                protected_tests, _protected_test_files(project, technical_profile.protected_test_roots)
-            )
+            protected_roots = (technical_profile.protected_test_roots if technical_profile is not None else
+                               tuple(f"{item.path}/{root}" for item in config.multi_component_scope.validations
+                                     for root in TECHNICAL_PROFILES.resolve(item.test_preset).protected_test_roots)
+                               if config.multi_component_scope is not None else ())
+            # The parent captured all pre-existing component tests.  A task may
+            # validate only one component, but it may never make the other
+            # components' protected tests look deleted merely by omitting their
+            # roots from the selected validation set.
+            current_tests = (_protected_test_current(project, protected_tests)
+                             if config.multi_component_scope is not None
+                             else _protected_test_files(project, protected_roots))
+            changed = _protected_test_changes(protected_tests, current_tests)
             changed.extend(_protected_artifact_changes(protected_artifacts))
+            if initial_branch is not None and _git_text(project, "branch", "--show-current") != initial_branch:
+                changed.append("[git branch changed]")
+            if initial_index is not None and _git_index_fingerprint(project) != initial_index:
+                changed.append("[git index changed]")
+            if config.multi_component_scope is not None:
+                if (config.original_project_head is not None and
+                        _git_head(original_project) != config.original_project_head):
+                    changed.append("[original project HEAD changed]")
+                if (config.original_project_fingerprint is not None and
+                        project_fingerprint(original_project) != config.original_project_fingerprint):
+                    changed.append("[original project changed]")
+            if scope_reference is not None and config.multi_component_scope is not None:
+                changed.extend(_scope_violations(project, scope_reference, config.multi_component_scope))
             if changed:
                 changed = sorted(changed)
                 history.append({"stage": "protected_files_violation", "paths": changed, "reason": stage})
@@ -317,7 +371,7 @@ class Orchestrator:
                         **_agent_options(config.developer_model, self._remaining_timeout(deadline, config.agent_timeout_seconds), config.developer_effort),
                         protected_paths=tuple(sorted(protected_tests)),
                         shared_context=config.shared_context,
-                        test_policy=AgentTestPolicy(config.test_backend, config.test_preset))
+                        test_policy=_policy(config))
                     iterations = 1
                     # The call has returned: preserve its evidence before any
                     # technical, fingerprint, or integrity validation can fail.
@@ -334,10 +388,21 @@ class Orchestrator:
                     self._save(store, "repair_started", iterations, corrections, initial_head, expected_fingerprint, history)
                 while True:
                     self._check_timeout(deadline)
+                    verify_protection("before tests")
                     self._announce(f"tests started (iteration {iterations})")
                     self._save(store, "testing_running", iterations, corrections, initial_head, expected_fingerprint, history,
                                next_step="review")
+                    self._current_iteration = iterations
                     final_test = self._run_tests(project, config, self._remaining_timeout(deadline, config.test_timeout_seconds))
+                    # Check all observed state even when the runner returned a
+                    # technical error; the remaining components must not run
+                    # after a provenance or original-target violation.
+                    verify_protection("tests")
+                    if (isinstance(final_test, ValidationBatch) and
+                            not final_test.provenance_coherent(config.multi_component_scope, project)):
+                        status, reason = WorkflowStatus.FAILED, "multi-component validation evidence is incoherent"
+                        history.append(_test_event(final_test))
+                        break
                     if final_test.status in {TestStatus.TIMEOUT, TestStatus.ERROR, TestStatus.UNVERIFIED}:
                         status, reason = WorkflowStatus.BLOCKED, f"TestRunner {final_test.status}"
                         history.append(_test_event(final_test))
@@ -350,7 +415,7 @@ class Orchestrator:
                     verify_protection("tests")
                     history.append(_test_event(final_test))
                     store.event("tests_finished", iteration=iterations, status=final_test.status,
-                                logs=str(final_test.paths.run_dir))
+                                logs=_test_logs(final_test))
                     # Persist the resumable intention before the budget gate for review.
                     self._save(store, "tested", iterations, corrections, initial_head, expected_fingerprint, history,
                                next_step="review")
@@ -362,7 +427,7 @@ class Orchestrator:
                         developer_report=_developer_json(developer_run) if developer_run else None, test_report=final_test, base_ref=config.base_ref,
                         **_agent_options(config.reviewer_model, self._remaining_timeout(deadline, config.agent_timeout_seconds), config.reviewer_effort),
                         shared_context=config.shared_context,
-                        test_policy=AgentTestPolicy(config.test_backend, config.test_preset))
+                        test_policy=_policy(config))
                     history.append(_review_event(final_reviewer, task))
                     budget.record(str(final_reviewer.codex_result.paths.run_dir), "reviewer", final_reviewer.codex_result.usage)
                     store.event("review_finished", iteration=iterations,
@@ -372,13 +437,19 @@ class Orchestrator:
                                 logs=str(final_reviewer.codex_result.paths.run_dir))
                     self._save(store, "reviewed", iterations, corrections, initial_head, expected_fingerprint, history)
                     _require_agent(final_reviewer.technical_succeeded, "Reviewer failed")
-                    expected_fingerprint = self._verify(project, initial_head, task_path, task_text)
+                    reviewed_fingerprint = self._verify(project, initial_head, task_path, task_text)
+                    if reviewed_fingerprint != expected_fingerprint:
+                        raise ValueError("project changed while Reviewer was running")
                     verify_protection("review")
                     report = final_reviewer.report
                     if report is None:
                         raise ValueError(final_reviewer.validation_error or "Reviewer returned no report")
-                    if report.status == "approved" and final_test.status is TestStatus.PASSED:
+                    self._check_timeout(deadline)
+                    if (report.status == "approved" and _reviewer_approval_is_complete(task, report) and
+                            final_test.status is TestStatus.PASSED and
+                            (not isinstance(final_test, ValidationBatch) or final_test.coherent(config.multi_component_scope, project))):
                         verify_protection("checkpoint")
+                        self._check_timeout(deadline)
                         status, reason = WorkflowStatus.SUCCEEDED, "approved with independent passing tests"
                         self._save(store, "checkpoint_intent", iterations, corrections, initial_head, expected_fingerprint, history,
                                    next_step="checkpoint")
@@ -416,10 +487,10 @@ class Orchestrator:
                         expected_head=initial_head, expected_fingerprint=expected_fingerprint,
                         protected_paths=tuple(sorted(protected_tests or {})),
                         shared_context=config.shared_context,
-                        test_diagnostic=(failure_diagnostic(final_test, expected_fingerprint=expected_fingerprint)
+                        test_diagnostic=(_failure_diagnostic(final_test, expected_fingerprint)
                                          if final_test.status is TestStatus.FAILED else None),
                         **_agent_options(config.developer_model, self._remaining_timeout(deadline, config.agent_timeout_seconds), config.developer_effort),
-                        test_policy=AgentTestPolicy(config.test_backend, config.test_preset))
+                        test_policy=_policy(config))
                     iterations += 1
                     history.append(_developer_event("correction", developer_run))
                     budget.record(str(developer_run.codex_result.paths.run_dir), "developer", developer_run.codex_result.usage)
@@ -521,6 +592,7 @@ class Orchestrator:
             max_agent_calls=proposed.max_agent_calls, max_input_tokens=proposed.max_input_tokens, max_output_tokens=proposed.max_output_tokens)
         deadline = started + config.run_timeout_seconds
         store = RunStateStore.open(plan.paths.run_dir)
+        self._current_workflow_id = workflow_id
         state = plan.state
         task_text = store.paths.task.read_text(encoding="utf-8")
         task = load_task(store.paths.task)
@@ -561,6 +633,7 @@ class Orchestrator:
                     if next_step == "tests":
                         self._save(store, "testing_running", iterations, corrections, expected_head, expected_fingerprint,
                                    history, next_step="review")
+                        self._current_iteration = iterations
                         final_test = self._run_tests(project, config, self._remaining_timeout(deadline, config.test_timeout_seconds))
                         history.append(_test_event(final_test))
                         if final_test.status in {TestStatus.TIMEOUT, TestStatus.ERROR, TestStatus.UNVERIFIED}:
@@ -587,7 +660,7 @@ class Orchestrator:
                             developer_report=_saved_developer_report(state), test_report=final_test, base_ref=config.base_ref,
                             **_agent_options(config.reviewer_model, self._remaining_timeout(deadline, config.agent_timeout_seconds), config.reviewer_effort),
                             shared_context=config.shared_context,
-                            test_policy=AgentTestPolicy(config.test_backend, config.test_preset))
+                            test_policy=_policy(config))
                         history.append(_review_event(final_reviewer, task))
                         budget.record(str(final_reviewer.codex_result.paths.run_dir), "reviewer", final_reviewer.codex_result.usage)
                         store.event("review_finished", iteration=iterations, resumed=True,
@@ -646,7 +719,7 @@ class Orchestrator:
                             test_diagnostic=(failure_diagnostic(final_test, expected_fingerprint=expected_fingerprint)
                                              if final_test.status is TestStatus.FAILED else None),
                             **_agent_options(config.developer_model, self._remaining_timeout(deadline, config.agent_timeout_seconds), config.developer_effort),
-                            test_policy=AgentTestPolicy(config.test_backend, config.test_preset))
+                            test_policy=_policy(config))
                         iterations += 1
                         history.append(_developer_event("correction", developer_run))
                         budget.record(str(developer_run.codex_result.paths.run_dir), "developer", developer_run.codex_result.usage)
@@ -770,6 +843,36 @@ class Orchestrator:
 
     def _preflight_tests(self, config: OrchestratorConfig) -> str | None:
         """Reject absent authorization/Docker prerequisites before side effects."""
+        if config.multi_component_scope is not None:
+            identities: dict[str, str] = {}
+            for component in config.multi_component_scope.validations:
+                if component.test_backend == "local":
+                    if not config.allow_local_test_execution:
+                        raise ValueError("multi-component plan requires --allow-local-test-execution")
+                    continue
+                if not config.allow_docker_test_execution:
+                    raise ValueError("multi-component plan requires --allow-docker-test-execution")
+                from .docker_runner import DockerOptions, DockerRunner
+                verified = DockerRunner().verify(DockerOptions(component.docker_image or "", component.docker_memory or "512m",
+                                                               component.docker_cpus or "1", component.docker_pids_limit or 128),
+                                                 profile=TECHNICAL_PROFILES.resolve(component.test_preset))
+                if component.test_preset == "laravel-api" and component.laravel_database_engine == "mysql":
+                    from .docker_services import DockerServiceManager, MySQLServiceOptions
+                    service = DockerServiceManager().verify(MySQLServiceOptions(component.mysql_image or "", component.docker_image or "",
+                                                                                component.docker_memory or "768m", component.docker_cpus or "1",
+                                                                                component.docker_pids_limit or 128))
+                    expected_service = {key: (mysql, client) for key, mysql, client in config.component_mysql_image_identities}.get(component.identifier)
+                    if expected_service is not None and expected_service != (service.mysql_image_id, service.client_image_id):
+                        raise ValueError("persisted MySQL service image identity no longer matches the local image")
+                expected = dict(config.component_image_identities).get(component.identifier)
+                if expected is not None and expected != verified.image_id:
+                    raise ValueError("persisted Docker image identity no longer matches the local image")
+                identities[component.identifier] = verified.image_id
+            expected_identities = dict(config.component_image_identities)
+            if any(expected_identities.get(identifier) != image_id for identifier, image_id in identities.items()):
+                raise ValueError("persisted Docker component identities are incoherent")
+            self._expected_component_images = identities
+            return None
         if config.test_backend == "local":
             if not config.allow_local_test_execution:
                 raise ValueError("local tests require --allow-local-test-execution")
@@ -787,8 +890,68 @@ class Orchestrator:
             raise ValueError("persisted Docker image identity no longer matches the local image")
         return verified.image_id
 
-    def _run_tests(self, project: Path, config: OrchestratorConfig, timeout_seconds: float | None = None) -> TestReport:
+    def _run_tests(self, project: Path, config: OrchestratorConfig, timeout_seconds: float | None = None) -> TestReport | ValidationBatch:
         timeout = config.test_timeout_seconds if timeout_seconds is None else timeout_seconds
+        if config.multi_component_scope is not None:
+            scope = config.multi_component_scope
+            before = project_fingerprint(project)
+            expected_head = _git_head(project)
+            expected_branch = _git_text(project, "branch", "--show-current")
+            deadline = time.monotonic() + timeout
+            results: list[ComponentValidationEvidence] = []
+            unexecuted: list[tuple[str, str]] = []
+            for index, component in enumerate(scope.validations):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    unexecuted.append((component.identifier, "multi-component validation deadline reached"))
+                    unexecuted.extend((item.identifier, "not executed after validation deadline")
+                                      for item in scope.validations[index + 1:])
+                    break
+                if (_git_head(project) != expected_head or _git_text(project, "branch", "--show-current") != expected_branch or
+                        project_fingerprint(project) != before):
+                    unexecuted.append((component.identifier, "worktree changed during component validation"))
+                    unexecuted.extend((item.identifier, "not executed after integrity failure")
+                                      for item in scope.validations[index + 1:])
+                    break
+                target = Path(project) / component.path
+                try:
+                    from .project_config import resolve_component_path
+                    target = resolve_component_path(project, component.path)
+                    if component.test_backend == "local":
+                        report = self._test_runner.run_preset(target, component.test_preset,
+                            allow_local_execution=config.allow_local_test_execution, timeout_seconds=remaining)
+                    else:
+                        from .docker_runner import DockerOptions
+                        report = self._test_runner.run_preset(target, component.test_preset,
+                            allow_local_execution=False, timeout_seconds=remaining, backend="docker",
+                            docker_options=DockerOptions(component.docker_image or "", component.docker_memory or "512m",
+                                                         component.docker_cpus or "1", component.docker_pids_limit or 128),
+                            allow_docker_execution=config.allow_docker_test_execution,
+                            laravel_database_engine=component.laravel_database_engine or "sqlite",
+                            mysql_image=component.mysql_image)
+                    evidence = ComponentValidationEvidence(component.identifier, component.path,
+                        project_fingerprint(target), report)
+                    reference = _validation_reference(evidence)
+                    seen = getattr(self, "_seen_validation_refs", set(config.prior_validation_refs))
+                    if reference[0] in {item[0] for item in seen} or reference[1] in {item[1] for item in seen}:
+                        raise ValueError("TestRunner validation evidence was already received in this Project Run")
+                    seen.add(reference)
+                    self._seen_validation_refs = seen
+                    results.append(evidence)
+                    if report.status in {TestStatus.TIMEOUT, TestStatus.ERROR, TestStatus.UNVERIFIED}:
+                        unexecuted.extend((item.identifier, "not executed after technical validation failure")
+                                          for item in scope.validations[index + 1:])
+                        break
+                except (ValueError, OSError) as exc:
+                    unexecuted.append((component.identifier, str(exc)))
+                    unexecuted.extend((item.identifier, "not executed after technical validation failure")
+                                      for item in scope.validations[index + 1:])
+                    break
+            return ValidationBatch(scope.plan_id, scope.task_id, scope.components_fingerprint, before,
+                                   tuple(item.identifier for item in scope.validations), tuple(results), tuple(unexecuted),
+                                   getattr(self, "_current_workflow_id", ""),
+                                   getattr(self, "_current_iteration", 0), expected_head, expected_branch,
+                                   tuple(sorted(getattr(self, "_expected_component_images", {}).items())))
         if config.test_backend == "local":
             return self._test_runner.run_preset(project, config.test_preset, allow_local_execution=config.allow_local_test_execution,
                                                 timeout_seconds=timeout)
@@ -835,6 +998,14 @@ def _git_head(project: Path) -> str:
     return completed.stdout.strip()
 
 
+def _git_text(project: Path, *arguments: str) -> str:
+    completed = subprocess.run(["git", "-C", str(project), *arguments], text=True, encoding="utf-8",
+                               errors="replace", capture_output=True, check=False)
+    if completed.returncode != 0:
+        raise ValueError("unable to inspect target Git state")
+    return completed.stdout.strip()
+
+
 def _git_common_dir(project: Path) -> Path:
     completed = subprocess.run(["git", "-C", str(Path(project).resolve()), "rev-parse", "--git-common-dir"],
                                text=True, encoding="utf-8", errors="replace", capture_output=True, check=False)
@@ -858,6 +1029,15 @@ def _git_status(project: Path) -> list[str]:
     return completed.stdout.splitlines() if completed.returncode == 0 else []
 
 
+def _git_index_fingerprint(project: Path) -> str:
+    """Fingerprint staged paths/modes without parsing whitespace-delimited Git output."""
+    completed = subprocess.run(["git", "-C", str(project), "ls-files", "--stage", "-z"],
+                               capture_output=True, check=False)
+    if completed.returncode != 0:
+        raise ValueError("unable to inspect target Git index")
+    return hashlib.sha256(completed.stdout).hexdigest()
+
+
 def _require_agent(condition: bool, message: str) -> None:
     if not condition:
         raise RuntimeError(message)
@@ -868,6 +1048,11 @@ def _agent_options(model: str | None, timeout_seconds: float, effort: str | None
     return options
 
 
+def _policy(config: OrchestratorConfig) -> AgentTestPolicy | MultiComponentAgentTestPolicy:
+    return (MultiComponentAgentTestPolicy(config.multi_component_scope)
+            if config.multi_component_scope is not None else AgentTestPolicy(config.test_backend, config.test_preset))
+
+
 def _developer_json(run: DeveloperRun | None) -> dict[str, object] | None:
     if run.report is None:
         return None
@@ -875,12 +1060,28 @@ def _developer_json(run: DeveloperRun | None) -> dict[str, object] | None:
             "tests": list(run.report.tests), "known_issues": list(run.report.known_issues), "decisions": list(run.report.decisions)}
 
 
-def _actionable_problems(report: object, tests: TestReport) -> list[str]:
+def _actionable_problems(report: object, tests: TestReport | ValidationBatch) -> list[str]:
     problems = [f"{issue.id}: {issue.description}\nCorrection attendue: {issue.suggested_fix}"
                 for issue in report.issues if issue.blocking]
     if tests.status is TestStatus.FAILED:
-        problems.append(f"Les tests indépendants ont échoué (code {tests.exit_code}). Consulte le rapport TestRunner.")
+        if isinstance(tests, ValidationBatch):
+            failed = ", ".join(item.component_id for item in tests.results if item.report.status is TestStatus.FAILED)
+            problems.append(f"Les validations indépendantes ont échoué pour : {failed or 'composant inconnu'}. Consulte les rapports TestRunner.")
+        else:
+            problems.append(f"Les tests indépendants ont échoué (code {tests.exit_code}). Consulte le rapport TestRunner.")
     return problems
+
+
+def _reviewer_approval_is_complete(task: DevelopmentTask, report: object) -> bool:
+    """Do not trust an injected/simulated approved verdict without its AC proof."""
+    criteria = getattr(report, "acceptance_criteria", ())
+    expected = {item.id for item in task.identified_acceptance_criteria}
+    if not isinstance(criteria, tuple) or len(criteria) != len(expected):
+        return False
+    observed = {getattr(item, "criterion_id", None): getattr(item, "status", None) for item in criteria}
+    if set(observed) != expected or any(status != "passed" for status in observed.values()):
+        return False
+    return not any(getattr(issue, "blocking", False) for issue in getattr(report, "issues", ()))
 
 def _persisted_problems(state: dict[str, object]) -> list[str]:
     saved = state.get("pending_problems")
@@ -906,7 +1107,11 @@ def _developer_event(stage: str, run: DeveloperRun) -> dict[str, object]:
             "report": _developer_json(run)}
 
 
-def _test_event(report: TestReport) -> dict[str, object]:
+def _test_event(report: TestReport | ValidationBatch) -> dict[str, object]:
+    if isinstance(report, ValidationBatch):
+        return {"stage": "tests", "multi_component_batch": report.as_evidence(),
+                "status": str(report.status), "project_fingerprint": report.worktree_fingerprint,
+                "logs": _test_logs(report)}
     return {"stage": "tests", "status": str(report.status), "tests_run": report.tests_run,
             "logs": str(report.paths.run_dir), "exit_code": report.exit_code, "command": list(report.command),
             "duration_seconds": report.duration_seconds, "error_message": report.error_message,
@@ -918,6 +1123,16 @@ def _test_event(report: TestReport) -> dict[str, object]:
             "cleanup_duration_seconds": report.cleanup_duration_seconds,
             "technical_profile": report.technical_profile, "evidence_kind": report.evidence_kind,
             "controls_executed": report.controls_executed}
+
+
+def _test_logs(report: TestReport | ValidationBatch) -> str:
+    if isinstance(report, ValidationBatch):
+        return ",".join(str(item.report.paths.run_dir) for item in report.results)
+    return str(report.paths.run_dir)
+
+
+def _failure_diagnostic(report: TestReport | ValidationBatch, fingerprint: str) -> str:
+    return report.failure_diagnostic() if isinstance(report, ValidationBatch) else failure_diagnostic(report, expected_fingerprint=fingerprint)
 
 
 def _checkpoint_event(report: CheckpointReport) -> dict[str, object]:
@@ -948,7 +1163,7 @@ def _final_report(status: WorkflowStatus, reason: str, duration: float, iteratio
                   workspace_mode: str, original_project: Path, workspace: WorkspaceInfo | None,
                   initial_head: str, final_head: str, initial_fingerprint: str, final_fingerprint: str,
                   final_status: list[str], history: list[dict[str, object]], reviewer: ReviewerRun | None,
-                  tests: TestReport | None, checkpoint: CheckpointReport | None, budget: object | None = None) -> dict[str, object]:
+                  tests: TestReport | ValidationBatch | None, checkpoint: CheckpointReport | None, budget: object | None = None) -> dict[str, object]:
     usage_rows = [item["usage"] for item in history if "usage" in item]
     usage = {key: (sum(row[key] for row in usage_rows if row[key] is not None) if any(row[key] is not None for row in usage_rows) else None)
              for key in ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens")}
@@ -967,7 +1182,9 @@ def _final_report(status: WorkflowStatus, reason: str, duration: float, iteratio
             "last_reviewer_verdict": reviewer_status,
             "last_reviewer_validation_error": reviewer_error,
             "last_reviewer_raw_response": reviewer_raw,
-            "last_test_status": tests.status if tests else None, "initial_head": initial_head, "final_head": final_head,
+            "last_test_status": tests.status if tests else None,
+            "last_validation_batch": tests.as_evidence() if isinstance(tests, ValidationBatch) else None,
+            "initial_head": initial_head, "final_head": final_head,
             "initial_fingerprint": initial_fingerprint, "final_fingerprint": final_fingerprint,
             "final_git_status": final_status,
             "unresolved_issues": unresolved_issues,
@@ -1002,12 +1219,15 @@ def _config_json(config: OrchestratorConfig, original_project: Path, workspace: 
             "checkpoint": config.checkpoint, "max_agent_calls": config.max_agent_calls,
             "max_input_tokens": config.max_input_tokens, "max_output_tokens": config.max_output_tokens,
             "profile_name": config.profile_name, "profile_source": config.profile_source,
-            "project_parent_lock": config.lock_is_inherited}
+            "project_parent_lock": config.lock_is_inherited,
+            "multi_component_scope": config.multi_component_scope.as_json() if config.multi_component_scope else None}
 
 
 def _config_from_persistence(value: dict[str, object], allow_local_test_execution: bool, allow_docker_test_execution: bool = False) -> OrchestratorConfig:
     """Recreate only the documented configuration fields; never trust extra JSON."""
     try:
+        if value.get("multi_component_scope") is not None:
+            raise ValueError("multi-component workflows are not resumable before milestone 4.5.4")
         return OrchestratorConfig(Path(str(value["original_project_dir"])), Path(str(value["task"])),
             str(value["test_preset"]), allow_local_test_execution, max_corrections=int(value["max_corrections"]),
             test_backend=str(value.get("test_backend", "local")), docker_image=value.get("docker_image") if isinstance(value.get("docker_image"),str) else None,
@@ -1081,6 +1301,60 @@ def _workspace_context(mode: str, original: Path, workspace: WorkspaceInfo | Non
             "base_commit": workspace.base_commit if workspace else None}
 
 
+def _scope_tree(project: Path) -> dict[str, str]:
+    """Snapshot observed files for a v2 task-scope check.
+
+    Git ignores are intentionally not an escape hatch: regular ignored files
+    are also visible here.  Links/reparse points fail closed because a path
+    scope is not meaningful when traversal can leave the worktree.
+    """
+    result: dict[str, str] = {}
+    for path in project.rglob("*"):
+        relative = path.relative_to(project)
+        if relative.parts and relative.parts[0] == ".git":
+            continue
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            raise ValueError(f"cannot inspect multi-component task path: {path}") from exc
+        if path.is_symlink() or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            raise ValueError(f"unsafe link or junction in multi-component task path: {path}")
+        if relative.name == ".git":
+            raise ValueError(f"nested Git metadata is forbidden in a multi-component task: {path}")
+        relative_name = relative.as_posix()
+        mode = info.st_mode & 0o7777
+        if path.is_file():
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            result[relative_name] = f"file:{mode:o}:{digest}"
+        elif path.is_dir():
+            result[relative_name] = f"dir:{mode:o}"
+        else:
+            raise ValueError(f"unsafe special file in multi-component task path: {path}")
+    return result
+
+
+def _scope_violations(project: Path, reference: dict[str, str], scope: MultiComponentTaskScope) -> list[str]:
+    current = _scope_tree(project)
+    altered = sorted(set(reference) | set(current))
+    return [path for path in altered if reference.get(path) != current.get(path) and not validate_changed_path(scope, path)]
+
+
+def _validation_reference(evidence: ComponentValidationEvidence) -> tuple[str, str]:
+    """Return immutable run/path identities captured when evidence arrives.
+
+    Paths are canonicalised once for equality only.  The durable report digest
+    is still checked by ValidationBatch on every later consultation.
+    """
+    report = evidence.report
+    try:
+        canonical = str(report.paths.report.resolve(strict=True))
+    except OSError as exc:
+        raise ValueError("TestRunner durable report is unavailable") from exc
+    if not report.run_id or not evidence.report_sha256:
+        raise ValueError("TestRunner durable report identity is incomplete")
+    return report.run_id, canonical
+
+
 def _protected_test_files(project: Path, roots: tuple[str, ...]) -> dict[str, str]:
     """Snapshot only pre-existing test files; new test files remain permitted."""
     snapshot: dict[str, str] = {}
@@ -1093,6 +1367,21 @@ def _protected_test_files(project: Path, roots: tuple[str, ...]) -> dict[str, st
             for item in root.rglob("*") if item.is_file() and "__pycache__" not in item.parts
         })
     return snapshot
+
+
+def _protected_test_current(project: Path, expected: dict[str, str]) -> dict[str, str]:
+    """Re-read precisely the already protected tests, across all components."""
+    current: dict[str, str] = {}
+    for relative in expected:
+        candidate = project / relative
+        try:
+            info = candidate.lstat()
+            if candidate.is_symlink() or bool(getattr(info, "st_file_attributes", 0) & 0x400) or not candidate.is_file():
+                continue
+            current[relative] = hashlib.sha256(candidate.read_bytes()).hexdigest()
+        except OSError:
+            continue
+    return current
 
 
 def _protected_test_changes(before: dict[str, str], after: dict[str, str]) -> list[str]:

@@ -327,9 +327,25 @@ proposé par le Planner. La configuration technique est persistée avec une empr
 consultation et de la génération Markdown ; modifier ensuite le TOML ne modifie pas un plan existant.
 
 `plans list|show|validate|generate-tasks|tasks` peut consulter, revalider et générer ces artefacts sans agent ni test.
-La génération conserve les attributions et le contexte technique par tâche. L’exécution et la validation globale
-multi-composants restent hors périmètre : `run --profile` et le `ProjectOrchestrator` refusent un plan v2 avant de créer
-des tâches, un worktree ou un Project Run. Aucun champ de profil n’accorde une autorisation d’exécution locale ou Docker.
+La génération conserve les attributions et le contexte technique par tâche. `run --profile` reste volontairement limité
+au mono-profil ; aucun champ de profil n’accorde une autorisation d’exécution locale ou Docker.
+
+### Exécution multi-composants (4.5.3)
+
+Un plan v2 validé s’exécute séquentiellement dans un unique worktree avec une autorisation explicite limitée aux tâches :
+
+```powershell
+python -m devloop project-run --plan plan-<id> --project ..\mon-projet --tasks-only `
+  --allow-local-test-execution --allow-docker-test-execution
+```
+
+`--tasks-only` est obligatoire. Les presets, backends, images Docker et moteurs SQL viennent de la configuration technique persistée dans le plan ; les options techniques globales sont refusées. Une tâche `components` valide exactement les composants déclarés ; une tâche `project` les valide tous dans l’ordre déterministe des dépendances. Chaque validation conserve son `TestReport` propre dans un lot typé : DevLoop ne fabrique pas un faux rapport unique mélangeant tests PHPUnit, compilation et contrôles déterministes.
+
+Un checkpoint reste unique et global à chaque tâche. DevLoop surveille les fichiers observés, les modes Git, les liens et
+les changements de périmètre ; ce contrôle n’est pas un sandbox inviolable face à un agent hostile. Un run v2 terminé
+reçoit `tasks_completed` : il ne conclut ni intégration fullstack ni validation globale. La reprise, la validation globale
+et la revue globale des runs v2 restent refusées jusqu’au jalon 4.5.4. `run --profile` reste mono-profil ; aucun champ
+TOML n’accorde une autorisation d’exécution.
 
 ## Rapports et preuves
 

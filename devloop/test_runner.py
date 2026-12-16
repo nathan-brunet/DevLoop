@@ -267,7 +267,8 @@ class TestRunner:
                     if not mysql_image:
                         raise ValueError("Laravel MySQL validation requires an explicit local MySQL image")
                     from .docker_services import DockerServiceManager, MySQLServiceOptions
-                    service = DockerServiceManager().start(MySQLServiceOptions(mysql_image, options.image))
+                    service = DockerServiceManager().start(MySQLServiceOptions(
+                        mysql_image, options.image, options.memory, options.cpus, options.pids_limit))
                     try:
                         mysql_execution = service.run_laravel_application(snapshot.directory, timeout_seconds=timeout_seconds)
                     finally:

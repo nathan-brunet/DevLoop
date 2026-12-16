@@ -64,6 +64,8 @@ class ProjectValidator:
         project = Path(str(saved.get("project_dir", ""))).expanduser().resolve()
         lock.require_for(project)
         state = ProjectStateStore(directory).load()
+        if state.get("multi_component") is True or saved.get("test_preset") == "multi-component":
+            raise ValueError("global validation for multi-component project runs is not available before milestone 4.5.4")
         return self._validate_under_lock(directory, run_id, state, saved, allow_local_test_execution,
                                          allow_docker_test_execution, test_timeout_seconds, _report_name)
 

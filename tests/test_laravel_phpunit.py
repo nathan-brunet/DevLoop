@@ -182,7 +182,7 @@ class LaravelPhpunitTests(unittest.TestCase):
               patch("devloop.docker_runner.DockerRunner.verify", return_value=verification),
               patch("devloop.docker_runner.build_snapshot", return_value=snapshot),
               patch("devloop.docker_runner.remove_snapshot"),
-              patch("devloop.docker_services.DockerServiceManager.start", return_value=service)):
+              patch("devloop.docker_services.DockerServiceManager.start", return_value=service) as start):
             report = runner.run_preset(self.project, LARAVEL_API_PROFILE_IDENTIFIER, allow_local_execution=False,
                                        backend="docker", docker_options=options, allow_docker_execution=True,
                                        laravel_database_engine="mysql", mysql_image="mysql:8.4")
@@ -190,6 +190,8 @@ class LaravelPhpunitTests(unittest.TestCase):
         self.assertEqual(report.command, ("docker", "run", "<laravel-api-mysql>"))
         self.assertEqual(report.isolation["database"], "mysql")
         self.assertEqual(report.database_engine, "mysql")
+        service_options = start.call_args.args[0]
+        self.assertEqual((service_options.memory, service_options.cpus, service_options.pids_limit), ("512m", "1", 128))
 
     def test_database_choice_is_persisted_for_workflow_and_project_resume(self) -> None:
         config = OrchestratorConfig(self.project, self.project / "TASK.md", LARAVEL_API_PROFILE_IDENTIFIER, False,

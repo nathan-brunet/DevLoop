@@ -13,6 +13,7 @@ from ..models import CodexRunResult, RunStatus
 from ..tasks import DevelopmentTask
 from ..test_runner import TestReport, TestStatus, failure_diagnostic, project_fingerprint
 from ..test_policy import AgentTestPolicy
+from ..multicomponent_execution import ValidationBatch
 from ..agent_instructions import UTF8_FILE_HANDLING_INSTRUCTIONS
 from .developer import CodexRunner, validate_git_target_project
 
@@ -78,7 +79,7 @@ class ReviewerAgent:
         project_dir: Path | str,
         *,
         developer_report: JsonValue | None = None,
-        test_report: TestReport | None = None,
+        test_report: TestReport | ValidationBatch | None = None,
         base_ref: str = "HEAD",
         model: str | None = None,
         timeout_seconds: float = 300.0,
@@ -91,7 +92,8 @@ class ReviewerAgent:
         if test_report is not None and test_report.project_fingerprint != current_fingerprint:
             raise ValueError("test report is stale: the target project changed after test execution")
         provenance = _verified_test_provenance(test_report, current_fingerprint)
-        diagnostic = (failure_diagnostic(test_report, expected_fingerprint=current_fingerprint)
+        diagnostic = (test_report.failure_diagnostic() if isinstance(test_report, ValidationBatch)
+                      else failure_diagnostic(test_report, expected_fingerprint=current_fingerprint)
                       if test_report is not None and test_report.status is TestStatus.FAILED else None)
         prompt = self._build_prompt(task, developer_report, test_report, base_ref, test_policy, shared_context,
                                     diagnostic, provenance)
@@ -108,7 +110,7 @@ class ReviewerAgent:
         return ReviewerRun(result, report)
 
     @staticmethod
-    def _build_prompt(task: DevelopmentTask, developer_report: JsonValue | None, test_report: TestReport | None,
+    def _build_prompt(task: DevelopmentTask, developer_report: JsonValue | None, test_report: TestReport | ValidationBatch | None,
                       base_ref: str, test_policy: AgentTestPolicy = AgentTestPolicy(), shared_context: str | None = None,
                       test_diagnostic: str | None = None, test_provenance: dict[str, object] | None = None) -> str:
         source = files("devloop").joinpath("prompts", "reviewer.md").read_text(encoding="utf-8")
@@ -147,7 +149,7 @@ def validate_review_target(project_dir: Path | str) -> Path:
     return validate_git_target_project(project_dir, require_clean=False)
 
 
-def _verified_test_provenance(test_report: TestReport | None, current_fingerprint: str) -> dict[str, object] | None:
+def _verified_test_provenance(test_report: TestReport | ValidationBatch | None, current_fingerprint: str) -> dict[str, object] | None:
     if test_report is None:
         return None
     if test_report.project_fingerprint != current_fingerprint:
@@ -157,7 +159,7 @@ def _verified_test_provenance(test_report: TestReport | None, current_fingerprin
 
 
 def _report_from_response(value: JsonValue | None, task: DevelopmentTask,
-                          test_report: TestReport | None) -> ReviewerReport:
+                          test_report: TestReport | ValidationBatch | None) -> ReviewerReport:
     if not isinstance(value, dict):
         raise ValueError("Codex returned no reviewer report")
     criteria = tuple(ReviewCriterion(item["criterion_id"], item["status"], item["evidence"])
@@ -172,7 +174,7 @@ def _report_from_response(value: JsonValue | None, task: DevelopmentTask,
     return report
 
 
-def _validate_report_decisions(report: ReviewerReport, task: DevelopmentTask, test_report: TestReport | None) -> None:
+def _validate_report_decisions(report: ReviewerReport, task: DevelopmentTask, test_report: TestReport | ValidationBatch | None) -> None:
     reported_criteria = Counter(item.criterion_id for item in report.acceptance_criteria)
     expected_criteria = Counter(item.id for item in task.identified_acceptance_criteria)
     if reported_criteria != expected_criteria:
