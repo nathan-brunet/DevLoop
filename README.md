@@ -1,8 +1,8 @@
-# DevLoop V0.3
+# DevLoop V0.4
 
-DevLoop orchestre de façon traçable le développement d’une tâche ou d’un projet Git avec Codex. Son objectif n’est pas de remplacer les décisions humaines : il fournit un moteur déterministe qui prépare le contexte, isole les worktrees, exécute les tests indépendants, contrôle les preuves et conserve les artefacts nécessaires à l’audit et à la reprise.
+DevLoop est un orchestrateur autonome et traçable pour le développement de tâches et de projets Git multi-technologies avec Codex. Il ne remplace pas les décisions humaines : son moteur déterministe prépare le contexte, isole les worktrees, exécute les validations indépendantes, contrôle les preuves et conserve les artefacts nécessaires à l’audit et à la reprise.
 
-La V0.3 couvre le cycle complet d’un projet Python `unittest` : spécification, planification, génération déterministe des tâches, exécution séquentielle, checkpoints Git, contexte partagé, reprise contrôlée et validation finale. Les fonctionnalités prévues pour les versions ultérieures sont listées dans [ROADMAP.md](ROADMAP.md) et ne sont pas disponibles aujourd’hui.
+La V0.4 couvre la planification, la génération déterministe de tâches, l’exécution séquentielle, les checkpoints Git, le contexte partagé, les reprises contrôlées et la validation finale pour des projets mono- ou multi-composants. Les capacités prévues ultérieurement sont listées dans [ROADMAP.md](ROADMAP.md) et ne sont pas disponibles aujourd’hui.
 
 ## Principes
 
@@ -20,10 +20,10 @@ Les agents Codex ont des responsabilités séparées :
 - **Task Generator** transforme sans IA un plan validé en documents Markdown et manifeste vérifiables.
 - **Developer** implémente une tâche dans le worktree partagé ; il reçoit les contraintes, les fichiers protégés et le contexte historique borné.
 - **Reviewer** lit l’incrément, les preuves du TestRunner et les critères d’acceptation ; il ne modifie pas le dépôt.
-- **TestRunner** exécute la suite `python-unittest` localement avec autorisation explicite ou dans Docker restreint.
+- **TestRunner** exécute les validations propres au profil technique, localement lorsque le profil l’autorise ou dans Docker restreint.
 - **Global Reviewer** effectue un unique appel Codex lecture seule, après validation déterministe, pour la revue sémantique finale.
 
-L’`Orchestrator` V0.2 pilote une tâche : Developer, TestRunner, Reviewer, corrections bornées et checkpoint. Le `ProjectOrchestrator` V0.3 tient un verrou unique, un worktree unique et un budget unique pour toutes les tâches. `ProjectValidator` et `ProjectGlobalReviewer` vérifient ensuite les preuves globales sous ce même verrou.
+L’`Orchestrator` pilote une tâche : Developer, TestRunner, Reviewer, corrections bornées et checkpoint. Le `ProjectOrchestrator` V0.4 tient un verrou unique, un worktree unique et un budget unique pour toutes les tâches, y compris les plans V2 multi-composants. `ProjectValidator` et `ProjectGlobalReviewer` vérifient ensuite les preuves globales sous ce même verrou.
 
 ```mermaid
 flowchart TD
@@ -44,6 +44,17 @@ flowchart TD
     GR -->|approved| OK[Projet succeeded]
     GR -->|refus| KEEP[Preuves et worktree conservés]
 ```
+
+## Profils techniques V0.4
+
+| Profil | Portée de validation | Backend |
+| --- | --- | --- |
+| `python-unittest` | Projets Python et tests `unittest` | local ou Docker |
+| `web-static` | HTML, CSS et JavaScript statiques | local ou Docker |
+| `react-vite` | React, JSX, Vite et Tailwind ; compilation déterministe | Docker uniquement |
+| `laravel-api` | Laravel, PHPUnit et API REST ; SQLite ou MySQL éphémères | Docker uniquement |
+
+Les profils Docker requièrent une image locale explicite et une autorisation dédiée. DevLoop ne tire, ne construit ni n’installe de dépendances automatiquement. Les résultats de compilation React/Vite, les tests applicatifs Laravel, la revue sémantique et une recette fonctionnelle réelle sont des preuves distinctes.
 
 ## Prérequis et installation
 
@@ -90,6 +101,41 @@ python -m devloop project-runs resume project-<id> `
 
 Les nouveaux `project-run` activent la validation finale intégrée. Un projet est `succeeded` seulement lorsque toutes les tâches ont leur checkpoint, la validation déterministe globale a réussi et le Global Reviewer a approuvé. Aucune correction globale automatique n’est déclenchée après un refus.
 
+### Démarrage multi-composants
+
+Un profil TOML V2 décrit les composants, leurs profils et leurs dépendances ; le Planner produit ensuite un plan global avec des attributions structurées. Exemple Laravel/React :
+
+```toml
+[projects.fullstack]
+project = "../mon-projet"
+task = "PROJECT.md"
+workspace = "worktree"
+checkpoint = true
+
+[projects.fullstack.components.backend]
+path = "backend"
+test_preset = "laravel-api"
+test_backend = "docker"
+docker_image = "devloop-laravel-api:local"
+laravel_database_engine = "mysql"
+mysql_image = "mysql:8.4"
+
+[projects.fullstack.components.frontend]
+path = "frontend"
+test_preset = "react-vite"
+test_backend = "docker"
+docker_image = "devloop-react-vite:local"
+depends_on = ["backend"]
+```
+
+```powershell
+python -m devloop plan --profile fullstack --config devloop.toml --spec ..\mon-projet\PROJECT.md
+python -m devloop plans generate-tasks plan-<id>
+python -m devloop project-run --plan plan-<id> --project ..\mon-projet --allow-docker-test-execution
+```
+
+Le plan V2 attribue chaque tâche à des composants (`scope_kind = "components"`, `component_ids`) ou au projet transversal (`scope_kind = "project"`). Le Project Orchestrator exécute les tâches séquentiellement dans un worktree unique, valide chaque composant indépendamment, crée les checkpoints DevLoop, puis lance la validation et la revue globales. `tasks_completed` est réservé à `--tasks-only`; le parcours normal se termine `succeeded` seulement après les preuves globales cohérentes et une revue approuvée.
+
 ## Commandes CLI
 
 Les options suivantes sont celles réellement exposées par `python -m devloop --help`. Les commandes consultatives ne lancent ni agent, ni test, ni mutation Git.
@@ -106,7 +152,7 @@ Les options suivantes sont celles réellement exposées par `python -m devloop -
 | Profils           | `projects list\|show\|validate`                             | `--config PATH` avant la sous-commande ; `show` et `validate` prennent un nom.                                                                                                                                                       |
 | Planification     | `plan (--project PATH \| --profile NOM --config FICHIER) --spec PATH` | `--test-preset` (mono-profil), `--planner-model`, `--planner-effort`, `--timeout`, `--verbose`.                                                                                                                                     |
 | Plans             | `plans list\|show\|validate\|generate-tasks\|tasks`         | Les sous-commandes sauf `list` prennent `PLAN_ID`.                                                                                                                                                                                   |
-| Projet V0.3       | `project-run --plan PLAN_ID --project PATH`                 | Preset, backend local/Docker, image Docker, autorisations, `--max-corrections`, timeouts, budgets et `--verbose`.                                                                                                                    |
+| Projet V0.4       | `project-run --plan PLAN_ID --project PATH`                 | Autorisations, `--max-corrections`, timeouts, budgets et `--verbose`. Pour un plan V2, les profils, backends, images et moteurs sont persistés par composant.                                                                            |
 | Project Runs      | `project-runs list\|show\|status\|resume\|validate\|review` | `resume` exige une autorisation test et accepte les hausses de budgets ; `validate` exige l’autorisation du backend ; `review` ajoute `--model`, `--effort`, `--timeout`, `--verbose`.                                               |
 
 ```powershell
@@ -251,6 +297,22 @@ python -m unittest tests.test_react_vite_docker_integration -v
 
 Docker isole le TestRunner, pas les agents. Cette isolation reste une défense bornée : elle ne détecte pas universellement les secrets et ne remplace pas une revue de sécurité.
 
+### Expérimentation fullstack Planiflow — jalon 4.6
+
+Planiflow est une application de gestion de projets et tâches, composée d’un backend Laravel, d’un frontend React/Tailwind, d’une API REST et d’une base relationnelle. Les deux parcours ont reposé sur des squelettes techniques préparés, une spécification humaine et une recette humaine ; ils ne démontrent ni installation autonome depuis un dossier vide ni recette navigateur automatisée.
+
+La première tentative a été arrêtée après une demande de correction hors périmètre. Ce cas a conduit au correctif de revue incrémentale : un Reviewer de tâche évalue l’incrément autorisé et ne peut étendre le périmètre d’une correction.
+
+Le développement initial a utilisé le plan `plan-20261216T214811.602354Z-520fe408` et le Project Run `project-20261216T221426.165062Z-ee9941fe`. Ses quatre tâches ont abouti en environ 28 min 10 s, avec 15 appels agents hors planification et trois itérations de correction. La validation déterministe globale a été positive, avec 9 tests PHPUnit positifs sous SQLite et MySQL et une compilation React/Vite positive. La revue globale a conclu `changes_required`, notamment faute de preuve de recette navigateur : le statut historique du Project Run reste donc `failed`. Le checkpoint associé est `3cf0d9ab7d9ed67c0a65d2fd370d95a1cc9a7b26`.
+
+La recette navigateur humaine a confirmé le fonctionnement général et identifié quatre anomalies : répertoires Laravel nécessaires au démarrage absents, payload incorrect lors de la modification des tâches, texte de création affiché en mode modification et messages de validation en anglais.
+
+La maintenance autonome corrective a utilisé le plan `plan-20261216T231811.781881Z-95d25522` et le Project Run `project-20261216T232209.055802Z-6adf92e8`, terminé `succeeded`. Les quatre tâches ont réussi en 12 min 17 s avec 9 appels agents hors planification, sans boucle de correction supplémentaire, 7 validations Docker positives, 11 exigences approuvées sur 11 et aucune violation de périmètre. Elle a modifié 14 fichiers (+143/−25), validé 10 tests PHPUnit sous SQLite et MySQL et compilé React/Vite. La recette finale depuis un clone neuf a été positive selon le retour utilisateur. Le checkpoint final est `76e9644aa60201f0f53c33dede6d8558388859f9`. Les quatre anomalies ont été corrigées sans modification humaine du code métier.
+
+### Résultats finaux V0.4
+
+La dernière suite complète de non-régression a recensé 516 tests : 494 réussis, 22 ignorés, aucun échec ni erreur, en 654,588 secondes. Les tests ignorés ne sont pas présentés comme exécutés dans cette suite. Les intégrations Docker réelles ont été validées séparément pendant les jalons précédents et les expérimentations applicatives.
+
 ## Budgets, délais et reprises
 
 Les appels Developer, Reviewer, corrections et Global Reviewer sont cumulés au niveau projet. Les limites `--max-agent-calls`, `--max-input-tokens` et `--max-output-tokens` sont vérifiées entre les appels ; un appel déjà engagé peut dépasser une limite. Les usages inconnus ne sont jamais assimilés à zéro et bloquent conservativement les nouveaux appels lorsque les limites de tokens sont configurées.
@@ -342,9 +404,9 @@ python -m devloop project-run --plan plan-<id> --project ..\mon-projet --tasks-o
 `--tasks-only` est optionnel : sans cette option, DevLoop exécute la validation puis la revue globales après les tâches. Les presets, backends, images Docker et moteurs SQL viennent de la configuration technique persistée dans le plan ; les options techniques globales sont refusées. Une tâche `components` valide exactement les composants déclarés ; une tâche `project` les valide tous dans l’ordre déterministe des dépendances. Chaque validation conserve son `TestReport` propre dans un lot typé : DevLoop ne fabrique pas un faux rapport unique mélangeant tests PHPUnit, compilation et contrôles déterministes.
 
 Un checkpoint reste unique et global à chaque tâche. DevLoop surveille les fichiers observés, les modes Git, les liens et
-les changements de périmètre ; ce contrôle n’est pas un sandbox inviolable face à un agent hostile. Un run v2 terminé
-reçoit `tasks_completed` : il ne conclut ni intégration fullstack ni validation globale. Sans `--tasks-only`, le parcours
-v2 exécute ensuite une validation indépendante de tous les composants, puis une revue globale en lecture seule. La preuve
+les changements de périmètre ; ce contrôle n’est pas un sandbox inviolable face à un agent hostile. Seul un parcours V2
+explicitement lancé avec `--tasks-only` reçoit `tasks_completed`. Sans cette option, le parcours V2 exécute une validation
+indépendante de tous les composants, puis une revue globale en lecture seule, et atteint `succeeded` uniquement après leur succès. La preuve
 globale conserve un lot typé par composant, les rapports TestRunner durables, leurs empreintes et un registre de références
 unique partagé avec les preuves de tâches ; une preuve absente, modifiée ou réutilisée bloque la revue. La reprise V2 est
 possible uniquement aux frontières sûres persistées. `run --profile` reste mono-profil ; aucun champ
@@ -375,7 +437,7 @@ Le contexte partagé est un JSON versionné conservé hors du dépôt cible. Il 
 - Les profils disponibles sont `python-unittest`, `web-static`, `react-vite` et `laravel-api`. Le profil `web-static` reste limité aux contrôles statiques HTML/CSS/JavaScript, sans navigateur ni dépendances applicatives.
 - `react-vite` compile uniquement en Docker avec une toolchain explicitement préparée ; TypeScript, Next.js, scripts npm applicatifs, navigateur, rendu et interactions React restent hors périmètre.
 - `laravel-api` est Docker-only : il exécute PHPUnit dans un workspace temporaire et produit une preuve JUnit stricte. Les tests Laravel peuvent employer leurs mécanismes de migration éphémères, mais DevLoop ne lance ni installation Composer, ni script projet, ni serveur HTTP.
-- SQLite et MySQL fournissent des capacités SQL isolées et transversales. MySQL dépend d'images locales explicitement préparées et d'un administrateur Docker de confiance. L'expérimentation autonome Laravel du jalon 4.4.6 a utilisé SQLite, puis les validations applicatives indépendantes ont réussi sur SQLite et MySQL. La validation HTTP via un serveur externe et l'orchestration fullstack restent hors du périmètre actuellement validé.
+- SQLite et MySQL fournissent des capacités SQL isolées et transversales. MySQL dépend d'images locales explicitement préparées et d'un administrateur Docker de confiance. Les expérimentations Laravel et fullstack ont validé des tests applicatifs sur SQLite et MySQL ainsi que la compilation React/Vite. La validation HTTP via un serveur externe, le navigateur et une recette fonctionnelle automatisée restent hors périmètre.
 - Aucun parallélisme de tâches, dashboard, hébergement cloud ou support multi-fournisseurs IA n’est disponible.
 - La validation déterministe couvre structure, intégrité et tests ; la validation sémantique dépend du Global Reviewer et de ses preuves explicites.
 - Les reprises refusent volontairement les situations ambiguës plutôt que de rejouer un agent ou un checkpoint.

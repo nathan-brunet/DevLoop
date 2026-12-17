@@ -20,51 +20,28 @@ Développement et validation fonctionnelle terminés.
 
 Planification, tâches déterministes, orchestration multi-tâches, contexte partagé, persistance, reprise de projet, validation déterministe et revue globale sont disponibles.
 
-## V0.4 — Support multi-technologies
+## V0.4 — Multi-technologies et orchestration fullstack
 
-- Profils techniques extensibles et environnements de validation adaptés.
-- HTML, CSS et JavaScript.
-- React et Tailwind CSS : contrat de dépendances, compilation Docker isolée et preuves déterministes disponibles ; TypeScript, navigateur et validation visuelle restent à venir.
-- PHP, Laravel et API REST : le preset Docker `laravel-api` couvre PHP 8.4, Laravel 13.x, Composer 2.x, PHPUnit 12.x, une preuve JUnit stricte et des bases SQLite/MySQL éphémères ; les intégrations applicatives réelles restent à valider indépendamment.
-- SQLite et MySQL lorsque nécessaires : sélection explicite du moteur, bases temporaires isolées et aucune connexion implicite à une base utilisateur ou de production. SQLite est disponible par fixture déterministe ; MySQL 8.4 dispose d’une orchestration Docker interne opt-in pour une fixture PDO de confiance.
-- Validation de projets fullstack.
-- Gestion sécurisée des dépendances.
-- Expérimentation réelle Laravel + React.
-- Préservation du support Python existant.
-
-### Avancement détaillé de la V0.4
+Terminée.
 
 - [x] 4.1 — Architecture des profils techniques.
 - [x] 4.2 — Support HTML/CSS/JavaScript.
 - [x] 4.3 — Support React/Vite/Tailwind.
-- [x] 4.4.1 — Contrat Composer et préflight statique.
-- [x] 4.4.2 — Toolchain Docker PHP et dépendances contrôlées.
-- [x] 4.4.3 — Contrat SQL transversal et support SQLite.
-- [x] 4.4.4 — Support MySQL et orchestration minimale de services Docker.
-- [x] 4.4.5 — Validation applicative Laravel, PHPUnit et API REST.
-- [x] 4.4.6 — Expérimentation autonome Laravel et maintenance corrective.
-- [ ] 4.5 — Architecture multi-profils et orchestration fullstack.
-- [ ] 4.6 — Expérimentation autonome fullstack Laravel + React.
+- [x] 4.4.1 à 4.4.6 — Laravel, PHPUnit, SQLite, MySQL, services Docker et expérimentation Laravel corrective.
+- [x] 4.5 — Plans V2, profils multi-composants, worktree partagé, validations, preuves, checkpoints, validation/revue globales et reprises sûres.
+- [x] 4.6 — Expérimentation fullstack Laravel + React Planiflow et maintenance autonome corrective.
 
-Le support Laravel est validé. La campagne de non-régression du jalon 4.4.5 comprend 423 tests Python, dont 408 réussis et 15 ignorés, ainsi que huit intégrations Docker Laravel réussies.
+V0.4 préserve le support Python et apporte les profils `web-static`, `react-vite` et `laravel-api`. Les validations Laravel HTTP reposent sur le kernel ; elles ne constituent pas une validation de serveur HTTP externe. Les preuves de compilation frontend, de tests applicatifs, de revue sémantique et de recette navigateur restent volontairement distinctes.
 
-L'expérimentation TaskFlow API du jalon 4.4.6 a produit onze endpoints REST et cinq checkpoints autonomes. La suite finale de vingt-six tests PHPUnit a réussi indépendamment sur SQLite et MySQL, sans modification humaine du code métier.
+## V0.5 — Validation visuelle et fonctionnelle web
 
-Les validations HTTP ont été réalisées via le kernel Laravel. Elles ne constituent pas une validation d'un serveur HTTP externe ni une certification exhaustive de la sécurité de la toolchain.
-
-Les prochaines étapes de la V0.4 concernent la composition des profils techniques et la réalisation d'une application fullstack Laravel + React.
-
-Le durcissement complémentaire des diagnostics, des preuves JUnit et des garanties d'isolation est reporté à la V0.8.
-
-## V0.5 — Validation visuelle et qualité web
-
-- Browser Runner basé sur Chromium et Playwright, après validation de faisabilité.
+- Contrôles navigateur conditionnels, après validation de faisabilité.
 - Captures desktop et mobile.
 - Tests fonctionnels de navigation et d’interaction.
 - Audits de performance, accessibilité et SEO lorsque pertinent.
 - Analyse des erreurs navigateur.
 - Prise en compte facultative de maquettes, images, palettes et instructions graphiques.
-- Visual Reviewer multimodal.
+- Revue visuelle multimodale.
 - Corrections visuelles bornées.
 - Intégration aux budgets et mécanismes de reprise.
 - Expérimentation réelle.
